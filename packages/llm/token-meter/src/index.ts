@@ -4,8 +4,10 @@
  * @module @deepseek-ai/dsh-token-meter
  */
 
+import { performance } from 'node:perf_hooks'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-compaction-image-offload/projection'
+import type {} from '@deepseek-ai/dsh-session-query'
 import z from '@deepseek-ai/schemastery'
 import type { LlmImageRequestPricing, LlmRuntime, Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
@@ -26,6 +28,10 @@ import {
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {
   ContextPressureProjection,
+  DecisionTelemetryRecord,
+  ModelUsageBySessionProjection,
+  TaskRunStart,
+  TaskRunTiming,
   TokenMeasurement,
   TokenMeasurementBaseline,
   TokenMeterConfig,
@@ -39,8 +45,43 @@ import type { MeasurementState } from './measurement-projection.ts'
 import { commitSurfaceTokens, planSurfaceTokens } from './surface-fold.ts'
 import type { MeterSurfaceNode } from './surface-fold.ts'
 import { priceSurface } from './route-pricing.ts'
+import { modelUsageBySessionProjectionDefinition, modelUsageView } from './model-usage-projection.ts'
+import type { ModelUsageState } from './model-usage-projection.ts'
+import {
+  mergeDecisionRecords,
+  TaskRunClock,
+  taskTerminalState,
+  taskTimingProjectionDefinition,
+  taskTimingRuns,
+  validateDecisionTelemetryRecord,
+  validateTaskRunTiming,
+} from './task-timing.ts'
+import type { TaskRunClockOptions, TaskTimingState } from './task-timing.ts'
+import { buildConversationUsage } from './conversation-usage.ts'
+import type { ConversationUsage } from './conversation-usage.ts'
 
 export type * from './types.ts'
+export type { TaskRunClockOptions } from './task-timing.ts'
+
+/** Acceptance and monotonic start captured when one queued message enters the inbox. */
+interface PendingTaskClock {
+  readonly acceptedAt: number
+  readonly startedAt: number
+}
+
+/** Process-local timing state for one Session; durable facts come from its log. */
+interface SessionTaskClocks {
+  /** Queued `next-turn` message ids in inbox order. */
+  readonly pendingIds: string[]
+  /** Insertion facts keyed by message id, until a turn claims the message. */
+  readonly pending: Map<string, PendingTaskClock>
+  /** Running turn clocks keyed by turn number. */
+  readonly active: Map<number, TaskRunClock>
+  /** Aborted queued runs awaiting their microtask append, cancelable by a steer. */
+  readonly scheduled: Map<string, TaskRunTiming>
+  /** Host-declared acceptance that may precede the inbox splice. */
+  readonly host: Map<number, PendingTaskClock>
+}
 
 /** Rebuildable positional prices, excluded from projection checkpoints. */
 interface ReplayState {
@@ -51,6 +92,13 @@ interface ReplayState {
   anchorNodes: readonly MeterSurfaceNode[]
   /** Preserve synchronous construction-time reads before registration completes. */
   pendingMeasurement: MeasurementState
+}
+
+/** Compare optional timestamps, keeping the earliest observed value. */
+function minimum(left: number | undefined, right: number | undefined): number | undefined {
+  if (left === undefined) return right
+  if (right === undefined) return left
+  return Math.min(left, right)
 }
 
 /** Sum disjoint provider usage buckets without double-counting reasoning output. */
@@ -92,8 +140,11 @@ export class TokenMeter extends Service {
   static inject = ['sessionProjections']
 
   private readonly states = new WeakMap<Session, ReplayState>()
+  private readonly taskClocks = new WeakMap<Session, SessionTaskClocks>()
   private measurementProjectionHandle: ProjectionHandle<MeasurementState> | undefined
   private contextPressureProjectionHandle!: ProjectionHandle<ContextPressureState>
+  private modelUsageProjectionHandle!: ProjectionHandle<ModelUsageState>
+  private taskTimingProjectionHandle!: ProjectionHandle<TaskTimingState>
 
   constructor(ctx: Context, config: TokenMeterConfig = {}) {
     super(ctx, 'tokenMeter')
@@ -104,13 +155,16 @@ export class TokenMeter extends Service {
     const ctx = this.ctx
     this.measurementProjectionHandle = await ctx.sessionProjections.register(measurementProjectionDefinition)
     await ctx.sessionProjections.register(tokenUsageProjectionDefinition)
+    this.modelUsageProjectionHandle = await ctx.sessionProjections.register(modelUsageBySessionProjectionDefinition)
+    this.taskTimingProjectionHandle = await ctx.sessionProjections.register(taskTimingProjectionDefinition)
     this.contextPressureProjectionHandle = await ctx.sessionProjections.register(contextPressureProjectionDefinition)
     await ctx.sessionProjections.register(contextBreakdownProjectionDefinition)
 
     // Readers catch up independently, while eager observation bounds ordinary
     // read latency without creating state for sessions no consumer has read.
-    ctx.on('session/event', (session) => {
+    ctx.on('session/event', (session, event) => {
       if (this.states.has(session)) this._sync(session)
+      this._observeTaskClock(session, event)
     })
   }
 
@@ -124,6 +178,283 @@ export class TokenMeter extends Service {
     return {
       ...pressureTokens === undefined ? {} : { pressureTokens },
       ...contextWindow === undefined ? {} : { contextWindow },
+    }
+  }
+
+  /**
+   * Read one Session's settled usage by actual provider/model.
+   * @param session - Session whose own durable log is read; fork-inherited events are excluded.
+   * @returns route rows plus the explicit unattributed row.
+   */
+  modelUsage(session: Session): ModelUsageBySessionProjection {
+    return modelUsageView(this.modelUsageProjectionHandle.stateOf(session))
+  }
+
+  /**
+   * Aggregate one conversation root and its delegated subagent descendants.
+   * Live children read their own projections; completed children that are no
+   * longer live are read through `sessionQuery` when that service is mounted.
+   * @param root - conversation root Session; parent and sibling Sessions are not included.
+   * @param signal - cancellation of persisted child listing and reads.
+   * @returns root/delegated model rows and explicit external/unavailable coverage.
+   */
+  conversationUsage(root: Session, signal?: AbortSignal): Promise<ConversationUsage> {
+    return buildConversationUsage(root, {
+      sessions: this.ctx.get('sessions'),
+      readUsage: session => this.modelUsage(session),
+      projections: this.ctx.sessionProjections,
+      query: this.ctx.get('sessionQuery'),
+    }, signal)
+  }
+
+  /**
+   * Read durable task timing and persisted Decision diagnostics.
+   * @param session - Session whose durable telemetry log is read.
+   * @returns task runs in acceptance order; an open run is marked incomplete.
+   */
+  taskRuns(session: Session): readonly TaskRunTiming[] {
+    return taskTimingRuns(this.taskTimingProjectionHandle.stateOf(session))
+  }
+
+  /**
+   * Persist an entry-level acceptance time that may precede the durable record
+   * of its task. The `turn` form seeds that turn's run; the `messageId` form
+   * seeds the queued input acceptance that `agent/inbox/spliced` and the turn
+   * claiming the message inherit.
+   * @param session - Session that owns the submission.
+   * @param start - turn or message identity, acceptance timestamp, and any monotonic start captured before a pre-turn wait.
+   */
+  recordTaskStart(session: Session, start: TaskRunStart): void {
+    const clocks = this._taskClocks(session)
+    if ('messageId' in start) {
+      const previous = clocks.pending.get(start.messageId)
+      clocks.pending.set(start.messageId, {
+        acceptedAt: minimum(previous?.acceptedAt, start.acceptedAt) ?? start.acceptedAt,
+        startedAt: minimum(previous?.startedAt, start.startedAt ?? this.taskNow()) ?? this.taskNow(),
+      })
+      return
+    }
+    const previous = clocks.host.get(start.turn)
+    const observedStartedAt = start.startedAt ?? this.taskNow()
+    clocks.host.set(start.turn, {
+      acceptedAt: previous === undefined ? start.acceptedAt : Math.min(previous.acceptedAt, start.acceptedAt),
+      startedAt: previous === undefined
+        ? observedStartedAt
+        : Math.min(previous.startedAt, observedStartedAt),
+    })
+    const taskRunId = `turn:${start.turn}`
+    session.appendIgnorable('task/telemetry', {
+      taskRunId,
+      turn: start.turn,
+      acceptedAt: start.acceptedAt,
+      terminalState: 'running',
+      incomplete: true,
+      decisionBlockingMs: { task_start: 0, agent_loop: 0 },
+      decisions: [],
+    })
+  }
+
+  /**
+   * Persist an entry-level task outcome that has no durable turn, such as a
+   * submission cancelled while queued.
+   * @param session - Session that owns the submission.
+   * @param run - caller-measured accepted/ended times and terminal state.
+   */
+  recordTaskOutcome(session: Session, run: TaskRunTiming): void {
+    session.appendIgnorable('task/telemetry', validateTaskRunTiming(run))
+  }
+
+  /**
+   * Persist one Decision diagnostic record. Re-recording the same
+   * `decisionId` replaces the prior record. A record that arrives while its
+   * turn clock is live also joins that clock's final snapshot.
+   * @param session - Session that owns the task run.
+   * @param record - caller-measured route, usage, stage, and blocking facts.
+   */
+  recordDecisionTelemetry(session: Session, record: DecisionTelemetryRecord): void {
+    const validated = validateDecisionTelemetryRecord(record)
+    session.appendIgnorable('decision/telemetry', validated)
+    const clocks = this._taskClocks(session)
+    for (const clock of clocks.active.values()) {
+      if (clock.taskRunId === validated.taskRunId) clock.recordDecision(validated)
+    }
+  }
+
+  /**
+   * Read persisted Decision diagnostics for one Session, including records
+   * that arrived before their task run existed.
+   * @param session - Session whose diagnostic records are read.
+   * @returns records sorted by start time and then decision id.
+   */
+  decisionTelemetry(session: Session): readonly DecisionTelemetryRecord[] {
+    const state = this.taskTimingProjectionHandle.stateOf(session)
+    return [...mergeDecisionRecords([
+      ...taskTimingRuns(state).flatMap(run => run.decisions),
+      ...state.pendingDecisions,
+    ])].sort((left, right) => left.startedAt - right.startedAt || left.decisionId.localeCompare(right.decisionId))
+  }
+
+  /** Monotonic source for live task elapsed; tests override for deterministic clocks. */
+  protected taskNow(): number {
+    return performance.now()
+  }
+
+  /** Wall source for durable task timestamps; tests override to simulate a rollback. */
+  protected taskWallNow(): number {
+    return Date.now()
+  }
+
+  /**
+   * Create the clock for one accepted task.
+   * @param taskRunId - turn or queued-submission identity.
+   * @param options - optional acceptance and monotonic start captured earlier.
+   * @returns a clock bound to this service's timing sources.
+   */
+  protected createTaskClock(taskRunId: string, options: TaskRunClockOptions = {}): TaskRunClock {
+    return new TaskRunClock(taskRunId, {
+      now: () => this.taskNow(),
+      wallNow: () => this.taskWallNow(),
+      ...options,
+    })
+  }
+
+  /** Read or create one Session's process-local clock state. */
+  private _taskClocks(session: Session): SessionTaskClocks {
+    let clocks = this.taskClocks.get(session)
+    if (clocks === undefined) {
+      clocks = {
+        pendingIds: [],
+        pending: new Map(),
+        active: new Map(),
+        scheduled: new Map(),
+        host: new Map(),
+      }
+      this.taskClocks.set(session, clocks)
+    }
+    return clocks
+  }
+
+  /** Advance task clocks from one durable event without appending during its dispatch. */
+  private _observeTaskClock(session: Session, event: SessionEvent): void {
+    if (event.type === 'agent/inbox/spliced') {
+      this._observeInbox(session, event)
+      return
+    }
+    if (event.type === 'turn/start') {
+      this._startTurnClock(session, event.data.turn)
+      return
+    }
+    if (event.type !== 'turn/end' || event.data.reason.kind === 'forked') return
+    const terminal = taskTerminalState(event.data.reason)
+    if (terminal !== 'running') this._finishTurnClock(session, event.data.turn, terminal)
+  }
+
+  /** Track queued acceptance and finish a clock when a queued message is canceled. */
+  private _observeInbox(
+    session: Session,
+    event: SessionEvent & { type: 'agent/inbox/spliced' },
+  ): void {
+    const clocks = this._taskClocks(session)
+    const { target, start, removedCount = 0, inserted, outcome } = event.data
+    const insertedIds = inserted.map(message => message.id as string)
+    if (target === 'next-step') {
+      for (const id of insertedIds) {
+        clocks.scheduled.delete(id)
+        clocks.pending.delete(id)
+      }
+      return
+    }
+
+    const removed = clocks.pendingIds.slice(start, start + removedCount)
+    clocks.pendingIds.splice(start, removedCount, ...insertedIds)
+    for (const id of removed) {
+      if (insertedIds.includes(id)) continue
+      if (outcome !== 'canceled') {
+        clocks.pending.delete(id)
+        clocks.scheduled.delete(id)
+        continue
+      }
+      const pending = clocks.pending.get(id)
+      if (pending === undefined) continue
+      const clock = this.createTaskClock(`submit:${id}`, pending)
+      clock.finish('aborted')
+      this._scheduleQueuedAbort(session, clocks, id, clock.snapshot())
+    }
+    for (const id of insertedIds) {
+      if (clocks.pending.has(id)) {
+        clocks.scheduled.delete(id)
+        continue
+      }
+      const aborted = clocks.scheduled.get(id)
+      if (aborted === undefined) {
+        clocks.pending.set(id, { acceptedAt: this.taskWallNow(), startedAt: this.taskNow() })
+        continue
+      }
+      clocks.scheduled.delete(id)
+      clocks.pending.set(id, { acceptedAt: aborted.acceptedAt, startedAt: this.taskNow() })
+    }
+  }
+
+  /** Open a turn clock, inheriting the queue's acceptance and monotonic start. */
+  private _startTurnClock(session: Session, turn: number): void {
+    const clocks = this._taskClocks(session)
+    if (clocks.active.has(turn)) return
+    const firstId = clocks.pendingIds[0]
+    const pending = firstId === undefined ? undefined : clocks.pending.get(firstId)
+    const host = clocks.host.get(turn)
+    clocks.host.delete(turn)
+    if (firstId !== undefined) clocks.pending.delete(firstId)
+    const acceptedAt = minimum(pending?.acceptedAt, host?.acceptedAt) ?? this.taskWallNow()
+    const startedAt = minimum(pending?.startedAt, host?.startedAt) ?? this.taskNow()
+    clocks.active.set(turn, this.createTaskClock(`turn:${turn}`, { acceptedAt, startedAt }))
+  }
+
+  /** Finish one running turn clock and append its monotonic snapshot after dispatch. */
+  private _finishTurnClock(
+    session: Session,
+    turn: number,
+    terminal: Exclude<TaskRunTiming['terminalState'], 'running'>,
+  ): void {
+    const clocks = this._taskClocks(session)
+    const clock = clocks.active.get(turn)
+    if (clock === undefined) return
+    clocks.active.delete(turn)
+    clock.finish(terminal)
+    this._queueTaskRun(session, { ...clock.snapshot(), turn })
+  }
+
+  /** Schedule an aborted queued run unless the same message is steered first. */
+  private _scheduleQueuedAbort(
+    session: Session,
+    clocks: SessionTaskClocks,
+    messageId: string,
+    run: TaskRunTiming,
+  ): void {
+    clocks.scheduled.set(messageId, run)
+    queueMicrotask(() => {
+      if (clocks.scheduled.get(messageId) !== run) return
+      clocks.scheduled.delete(messageId)
+      clocks.pending.delete(messageId)
+      this._appendTaskRun(session, run)
+    })
+  }
+
+  /** Append a task snapshot after the current dispatch unwinds; reentrant appends are rejected. */
+  private _queueTaskRun(session: Session, run: TaskRunTiming): void {
+    queueMicrotask(() => { this._appendTaskRun(session, run) })
+  }
+
+  /** Persist one task snapshot when its Session is still writable. */
+  private _appendTaskRun(session: Session, run: TaskRunTiming): void {
+    const sessions = this.ctx.get('sessions')
+    if (sessions !== undefined && sessions.get(session.id) !== session) return
+    try {
+      session.appendIgnorable('task/telemetry', validateTaskRunTiming(run))
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `token-meter: task timing for "${run.taskRunId}" was not persisted: `
+        + (error instanceof Error ? error.message : String(error)),
+      )
     }
   }
 

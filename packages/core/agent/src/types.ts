@@ -85,12 +85,32 @@ export interface ModelSelection {
   reasoningEffort?: ReasoningEffortId
 }
 
+/**
+ * Who recorded one durable model selection. `manual` is a user choice and
+ * locks the selection until the user explicitly releases it; `configured`
+ * restores a host default and `automatic` records a router choice. Both
+ * non-manual sources remain eligible for later automatic changes.
+ */
+export type ModelSelectionSource = 'manual' | 'configured' | 'automatic'
+
+/**
+ * Durable `model/selection` payload. An event written before sources existed
+ * omits `source`; readers treat that absence as `manual` so an old recorded
+ * choice stays locked.
+ */
+export interface ModelSelectionRecord extends ModelSelection {
+  /** Who recorded this selection; absent means a pre-source writer, treated as manual. */
+  source?: ModelSelectionSource
+}
+
 /** Client view of the durable model-selection fold. */
 export interface ModelSelectionProjection {
   /** Selection used by the latest recorded model request. */
   readonly lastUsed: ModelSelection | null
   /** Selection the next model step uses; null while the Agent's initial options supply the route. */
   readonly next: ModelSelection | null
+  /** Source of the latest recorded selection; null while only live options supply the route. */
+  readonly source: ModelSelectionSource | null
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -116,8 +136,9 @@ declare module '@deepseek-ai/dsh-session/types' {
     }
     /**
      * Complete model selection that applies from the next model step until a
-     * later selection. Log-only: it never enters derived model history.
+     * later selection, with the source that recorded it. Log-only: it never
+     * enters derived model history. A missing `source` is read as `manual`.
      */
-    'model/selection': ModelSelection
+    'model/selection': ModelSelectionRecord
   }
 }

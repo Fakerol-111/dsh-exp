@@ -50,6 +50,7 @@ type Pane =
   | { kind: 'root' }
   | { kind: 'model' }
   | { kind: 'effort' }
+  | { kind: 'mode' }
   | { kind: 'detail'; pane: ModelMenuPaneRef }
 
 /** Any pane reached by drilling from the root menu. */
@@ -58,6 +59,7 @@ type DrilledPane = Exclude<Pane, { kind: 'root' }>
 const ROOT_PANE: Pane = { kind: 'root' }
 const MODEL_PANE: DrilledPane = { kind: 'model' }
 const EFFORT_PANE: DrilledPane = { kind: 'effort' }
+const MODE_PANE: DrilledPane = { kind: 'mode' }
 
 /** One dynamic effort row; undefined means preserve the provider default. */
 interface EffortChoice {
@@ -73,7 +75,7 @@ interface EffortChoice {
  * @returns the trigger and, while open, the two-level menu.
  */
 export function ModelSelect(
-  { locked, available, directory, load, select, resolveText, t, renderSlot }:
+  { locked, available, directory, load, select, releaseAutomatic = () => Promise.resolve(undefined), resolveText, t, renderSlot }:
   ModelSelectInjected & Pick<PropsRuntime<'conversation.input.model'>, 'locked'> & PropsLocale<'model'>
     & Omit<PropsRenderSlots<'conversation.input.model.label' | 'conversation.input.model.options' | 'conversation.input.model.pane'>, 'SessionProvider'>,
 ) {
@@ -227,7 +229,9 @@ export function ModelSelect(
     const cell = intent.kind === 'detail'
       ? Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[data-model-menu-pane]') ?? [])
         .find(button => button.dataset.modelMenuPane === intent.pane.key)
-      : itemRefs.current[intent.kind === 'effort' ? 1 : 0]
+      : intent.kind === 'mode'
+        ? menuRef.current?.querySelector<HTMLButtonElement>('[data-model-cell="mode"]') ?? triggerRef.current
+        : itemRefs.current[intent.kind === 'effort' ? 1 : 0]
     ;(cell !== null && cell !== undefined && !cell.disabled ? cell : triggerRef.current)?.focus()
   }, [open, pane, showSearch])
 
@@ -314,7 +318,7 @@ export function ModelSelect(
     if (event.key === 'Escape' && open) {
       event.preventDefault()
       // Escape backs out of a drilled pane first, then closes.
-      if (pane.kind === 'detail' || (pane.kind !== 'root' && currentChoice !== undefined)) back(pane)
+      if (pane.kind === 'detail' || (pane.kind !== 'root' && state.current !== null)) back(pane)
       else close(true)
       return
     }
@@ -347,7 +351,7 @@ export function ModelSelect(
     if (event.key === 'Tab') {
       if (event.shiftKey) {
         event.preventDefault()
-        if (pane.kind !== 'root' && currentChoice !== undefined) back(pane)
+        if (pane.kind !== 'root' && state.current !== null) back(pane)
         else close(true)
         return
       }
@@ -415,9 +419,18 @@ export function ModelSelect(
     void select(selection).then(settleSelection)
   }
 
+  const release = (): void => {
+    lastActionRef.current = 'select'
+    setSelectionFocus(true)
+    triggerRef.current?.focus()
+    void releaseAutomatic().then(settleSelection)
+  }
+
   const choose = (selection: ModelSelection): void => {
+    // Re-submitting the current route is meaningful: a manual same-value choice
+    // establishes the lock, so it keeps the current effort instead of clearing it.
     if (state.current?.provider === selection.provider && state.current.model === selection.model) {
-      closeAfterSelection()
+      submit({ ...state.current })
       return
     }
     submit(selection)
@@ -426,7 +439,7 @@ export function ModelSelect(
   const chooseEffort = (effort: string | undefined): void => {
     if (state.current === null) return
     if (effectiveEffort === effort) {
-      closeAfterSelection()
+      submit({ ...state.current })
       return
     }
     const selection: ModelSelection = {
@@ -437,7 +450,18 @@ export function ModelSelect(
     submit(selection)
   }
 
+  const chooseSource = (source: 'manual' | 'automatic'): void => {
+    if (state.current === null) return
+    if ((state.source === 'manual') === (source === 'manual')) {
+      closeAfterSelection()
+      return
+    }
+    if (source === 'automatic') release()
+    else submit({ ...state.current })
+  }
+
   const waiting = currentChoice === undefined && state.status === 'loading'
+  const modeLabel = state.source === 'manual' ? t('mode.manual') : t('mode.automatic')
   const modelLabel = waiting
     ? t('trigger.loading')
     : currentChoice?.model.name
@@ -547,6 +571,13 @@ export function ModelSelect(
                 <button ref={itemRef()} type="button" role="menuitem" className={css.cell} onClick={() => { drill(EFFORT_PANE) }}>
                   <span className={css.cellLabel}>{t('menu.effort')}</span>
                   <span className={css.cellValue}>{effortLabel}</span>
+                  <IconChevronRightOutlineRegular className={css.cellChevron} />
+                </button>
+              )}
+              {state.current !== null && (
+                <button ref={itemRef()} type="button" role="menuitem" data-model-cell="mode" className={css.cell} onClick={() => { drill(MODE_PANE) }}>
+                  <span className={css.cellLabel}>{t('menu.mode')}</span>
+                  <span className={css.cellValue}>{modeLabel}</span>
                   <IconChevronRightOutlineRegular className={css.cellChevron} />
                 </button>
               )}
@@ -692,6 +723,30 @@ export function ModelSelect(
                   ))}
               </div>
             </>
+          )}
+          {pane.kind === 'mode' && (
+            <div className={clsx(css.groups, 'scrollable')}>
+              {(['manual', 'automatic'] as const).map((source) => {
+                const checked = (state.source === 'manual') === (source === 'manual')
+                return (
+                  <button
+                    ref={itemRef()}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={checked}
+                    className={clsx(css.option, checked && css.selected)}
+                    key={source}
+                    disabled={busy}
+                    onClick={() => { chooseSource(source) }}
+                  >
+                    <span className={css.optionCopy}>
+                      <span className={css.modelName}>{t(source === 'manual' ? 'mode.manual' : 'mode.automatic')}</span>
+                    </span>
+                    <span className={css.check}>{checked ? <IconCheckOutlineRegular /> : null}</span>
+                  </button>
+                )
+              })}
+            </div>
           )}
           {pane.kind === 'detail' && (
             <div className={clsx(css.groups, 'scrollable')}>

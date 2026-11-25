@@ -41,6 +41,7 @@ const reasoning = {
 function state(overrides: Partial<ModelDirectoryState> = {}): ModelDirectoryState {
   return {
     current: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+    source: null,
     routable: true,
     groups: [{
       id: 'deepseek-official',
@@ -659,9 +660,10 @@ describe('ModelSelect keyboard walk', () => {
 
   it('a backward step from outside the list enters at the last row, and a closed menu leaves Tab native', () => {
     mountOpen()
-    const [modelRow, effortRow] = screen.getAllByRole('menuitem')
+    const [modelRow, effortRow, modeRow] = screen.getAllByRole('menuitem')
     expect(fireEvent.keyDown(modelRow!, { key: 'ArrowUp' })).toBe(false)
-    expect(document.activeElement).toBe(effortRow)
+    expect(document.activeElement).toBe(modeRow)
+    expect(effortRow).toBeTruthy()
     const trigger = screen.getByRole('button', { name: /选择模型/ })
     fireEvent.keyDown(trigger, { key: 'Escape' })
     expect(screen.queryByRole('menu')).toBeNull()
@@ -924,7 +926,7 @@ describe('ModelSelect search', () => {
   })
 
   it.each(['Enter', 'Tab'])('returns focus silently after %s accepts the current model, without suppressing later focus', async (key) => {
-    const select = vi.fn()
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
     render(<>
       <button type="button">Outside</button>
       <ModelSelect renderSlot={renderLabel} locked={false} available directory={createSnapshotStore(state({ groups: modelGroups(5) }))}
@@ -936,7 +938,8 @@ describe('ModelSelect search', () => {
     fireEvent.keyDown(screen.getByRole('searchbox'), { key })
     await waitFor(() => { expect(document.activeElement).toBe(trigger) })
     expect(trigger.hasAttribute('data-selection-focus')).toBe(true)
-    expect(select).not.toHaveBeenCalled()
+    // A same-value manual choice still submits so it can establish the lock.
+    expect(select).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
     act(() => { screen.getByRole('button', { name: 'Outside' }).focus() })
     expect(trigger.hasAttribute('data-selection-focus')).toBe(false)
     act(() => { trigger.focus() })
@@ -1135,4 +1138,36 @@ it('dismisses contributed options with focus on the trigger before opening anoth
     expect(document.activeElement).toBe(trigger)
   })
   expect(screen.queryByRole('menu')).toBeNull()
+})
+
+describe('ModelSelect selection mode', () => {
+  it('releases a manual lock without resubmitting the model', () => {
+    const directory = createSnapshotStore(state({ source: 'manual' }))
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    const releaseAutomatic = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect renderSlot={renderLabel} locked={false} available directory={directory} load={vi.fn()}
+      resolveText={resolveText} select={select} releaseAutomatic={releaseAutomatic} t={t} />)
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /选择方式/ }))
+    const rows = screen.getAllByRole('menuitemradio')
+    expect(rows.map(row => row.textContent)).toEqual(['手动锁定', '自动'])
+    expect(rows[0]!.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(rows[1]!)
+    expect(releaseAutomatic).toHaveBeenCalledTimes(1)
+    expect(select).not.toHaveBeenCalled()
+  })
+
+  it('locks an automatic selection by resubmitting the current value', () => {
+    const directory = createSnapshotStore(state({ source: 'automatic' }))
+    const select = vi.fn().mockResolvedValue({ ok: true, value: undefined })
+    render(<ModelSelect renderSlot={renderLabel} locked={false} available directory={directory} load={vi.fn()}
+      resolveText={resolveText} select={select} t={t} />)
+    fireEvent.click(screen.getByRole('button', { name: /选择模型/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /选择方式/ }))
+    const rows = screen.getAllByRole('menuitemradio')
+    expect(rows[0]!.getAttribute('aria-checked')).toBe('false')
+    expect(rows[1]!.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(rows[0]!)
+    expect(select).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+  })
 })

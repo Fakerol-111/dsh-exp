@@ -1,0 +1,72 @@
+# Test-only overlay over the shipped headless profile. The base profile owns
+# tools, persistence, token-meter, and the agent loop; this overlay supplies a
+# deterministic execution model, one local Decision endpoint, and the plugin.
+
+- id: headless-startup
+  disabled: true
+
+- id: headless-runner
+  config:
+    task: !!js process.env.DECISION_ROUTING_TASK ?? 'do the thing'
+
+- id: agent-default-model
+  config:
+    provider: decision-routing-test
+    model: baseline-model
+    reasoningEffort: max
+
+- id: session-title-llm
+  disabled: true
+
+- id: compaction-basic
+  disabled: true
+
+- id: session-persistence-jsonl
+  config:
+    root: './.sessions'
+    compression: none
+
+- insert:
+    - id: decision-routing-mock-llm
+      name: './mock-llm.ts'
+
+    - id: decision-routing-step-control
+      name: './step-control.ts'
+
+    - id: decision-routing-request-control
+      name: './request-control.ts'
+
+    - id: decision-routing
+      name: '../../src/index.ts'
+      config:
+        enabled: true
+        mode: !!js process.env.DECISION_ROUTING_MODE ?? 'apply'
+        stages:
+          taskStart: !!js process.env.DECISION_ROUTING_TASK_START !== '0'
+          agentLoop: true
+        decision:
+          provider: alibaba
+          model: decision-model-preview
+          endpoint: !!js process.env.DECISION_ROUTING_ENDPOINT
+          apiKeyEnv: DECISION_ROUTING_API_KEY
+          timeoutMs: !!js Number(process.env.DECISION_ROUTING_TIMEOUT_MS ?? '1000')
+        candidates:
+          - id: candidate_1
+            provider: decision-routing-test
+            model: candidate-model
+            effort: high
+          # Declares an effort the target model does not advertise, so the
+          # catalog rejects it and a native answer naming it stays diagnostic.
+          - id: candidate_2
+            provider: decision-routing-test
+            model: candidate-model
+            effort: ultra
+        effortSelection: !!js process.env.DECISION_ROUTING_EFFORT_MODE ?? 'apply'
+        modelSwitch: !!js process.env.DECISION_ROUTING_ROUTE_MODE ?? 'apply'
+        maxStateBytes: 4096
+        maxToolSummaryBytes: 512
+
+    # Registered after the Decision plugin so this resolver's `next()` result is
+    # the selection Decision receives; inert without its environment variable.
+    - id: decision-routing-step-model-override
+      name: './step-model-override.ts'

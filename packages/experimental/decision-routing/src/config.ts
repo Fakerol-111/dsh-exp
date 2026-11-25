@@ -1,0 +1,434 @@
+/**
+ * Loader configuration and its validation for experimental Decision routing.
+ *
+ * Undecided resource and policy values (deadline, state budget, route-fit
+ * threshold) have no invented defaults: enabling a decision requires them
+ * explicitly, and the route-fit question is omitted unless its threshold is
+ * configured.
+ *
+ * @module @deepseek-ai/dsh-decision-routing/config
+ */
+
+import z from '@deepseek-ai/schemastery'
+import type {
+  DecisionCandidateConfig,
+  DecisionDelegationConfig,
+  DecisionMode,
+} from './types.ts'
+
+/** Native Alibaba Decision route; all fields are required when routing is enabled. */
+export interface DecisionRouteConfig {
+  /** Service identity recorded in Decision telemetry. */
+  readonly provider: string
+  /** Native model id submitted as the request `model`. */
+  readonly model: string
+  /** Complete `POST /compatible-mode/v1/systemone` URL. */
+  readonly endpoint: string
+  /** Environment variable holding the bearer credential; defaults to `DASHSCOPE_API_KEY`. */
+  readonly apiKeyEnv?: string
+  /** Total client deadline for one native call, in milliseconds. */
+  readonly timeoutMs: number
+  /** Optional JSONL audit file receiving one bounded record per native call. */
+  readonly auditPath?: string
+}
+
+/** Limits applied to automatic loop model switching. */
+export interface DecisionModelSwitchLimits {
+  /** Maximum switches in one task run (one turn); defaults to 1. */
+  readonly maxPerTask?: number
+  /** Completed steps that must pass after a switch before another; defaults to 0. */
+  readonly cooldownSteps?: number
+  /** Tokens reserved for output, system prompt, and tools beyond measured history; defaults to 2048. */
+  readonly reserveTokens?: number
+  /**
+   * A candidate applies to one step only. The next step starts from the first
+   * non-candidate baseline unless the Decision selects the candidate again;
+   * defaults to false, which keeps a selected candidate until it is reselected.
+   */
+  readonly oneStep?: boolean
+  /**
+   * When a one-step candidate step produced a failed tool call or a failing
+   * test batch, restore the original model for the next step without a native
+   * call. Defaults to true; ignored when `oneStep` is false.
+   */
+  readonly escalateOnFailure?: boolean
+}
+
+/** Plugin configuration accepted from the Loader. */
+export interface DecisionRoutingConfig {
+  /** Master switch; `false` performs no Decision call. */
+  readonly enabled?: boolean
+  /** Global mode; `shadow` observes, `apply` lets a valid suggestion change the request. */
+  readonly mode?: DecisionMode
+  /** Stage switches. */
+  readonly stages?: {
+    /** Whether a fresh task may consult the Decision service before Agent creation. */
+    readonly taskStart?: boolean
+    /** Whether each Agent Loop step may consult it before its selection is fixed. */
+    readonly agentLoop?: boolean
+  }
+  /** Native Decision route. Required when routing is enabled. */
+  readonly decision?: DecisionRouteConfig
+  /** Allowed execution models; nothing outside this list is submitted. */
+  readonly candidates?: DecisionCandidateConfig[]
+  /** Per-feature mode for the current model's reasoning effort. */
+  readonly effortSelection?: DecisionMode
+  /** Per-feature mode for switching to an allowed candidate. */
+  readonly modelSwitch?: DecisionMode
+  /** Loop route-switch quota, cooldown, and context reserve. */
+  readonly modelSwitchLimits?: DecisionModelSwitchLimits
+  /** Abstain when the companion Noul answer is below this value; omitted means no Noul question. */
+  readonly routeFitThreshold?: number
+  /** Byte budget for the native `state` value. Required when routing is enabled. */
+  readonly maxStateBytes?: number
+  /** Byte budget for the bounded recent-tool-result summary. Required when the Agent Loop stage is enabled. */
+  readonly maxToolSummaryBytes?: number
+  /** Include the latest assistant statement for intent classification and optional delegation. */
+  readonly evidence?: boolean
+  /** Whether a loop step must follow at least one completed tool batch before it may consult the Decision service. */
+  readonly requireToolBatch?: boolean
+  /** Candidate models for private, host-verified execution of declared work segments. */
+  readonly delegation?: DecisionDelegationConfig
+}
+
+const modeSchema = z.union(['off', 'shadow', 'apply'])
+
+/** Loader schema for the experimental Decision routing plugin. */
+export const Config: z<DecisionRoutingConfig> = z.object({
+  enabled: z.boolean(),
+  mode: modeSchema,
+  stages: z.object({
+    taskStart: z.boolean(),
+    agentLoop: z.boolean(),
+  }),
+  decision: z.object({
+    provider: z.string(),
+    model: z.string(),
+    endpoint: z.string(),
+    apiKeyEnv: z.string(),
+    timeoutMs: z.number().step(1).min(1),
+    auditPath: z.string(),
+  }),
+  candidates: z.array(z.object({
+    id: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    effort: z.string(),
+    description: z.string(),
+  })),
+  effortSelection: modeSchema,
+  modelSwitch: modeSchema,
+  modelSwitchLimits: z.object({
+    maxPerTask: z.number().step(1).min(0),
+    cooldownSteps: z.number().step(1).min(0),
+    reserveTokens: z.number().step(1).min(1),
+    oneStep: z.boolean(),
+    escalateOnFailure: z.boolean(),
+  }),
+  routeFitThreshold: z.number().min(0).max(1),
+  maxStateBytes: z.number().step(1).min(1),
+  maxToolSummaryBytes: z.number().step(1).min(1),
+  evidence: z.boolean(),
+  requireToolBatch: z.boolean(),
+  delegation: z.object({
+    mode: modeSchema,
+    provider: z.string(),
+    maxPerTask: z.number().step(1).min(0),
+    offerAfterToolBatches: z.number().step(1).min(0),
+    timeoutMs: z.number().step(1).min(1),
+    acceptanceTimeoutMs: z.number().step(1).min(1),
+    candidates: z.array(z.object({
+      id: z.string(),
+      provider: z.string(),
+      model: z.string(),
+      effort: z.string(),
+      description: z.string(),
+    })),
+    auditPath: z.string(),
+  }) as unknown as z<DecisionDelegationConfig>,
+})
+
+/** Validated routing policy; values that are irrelevant while disabled stay absent. */
+export interface ResolvedDecisionConfig {
+  readonly enabled: boolean
+  readonly mode: DecisionMode
+  readonly taskStart: boolean
+  readonly agentLoop: boolean
+  readonly decision: ResolvedDecisionRoute | undefined
+  readonly candidates: readonly DecisionCandidateConfig[]
+  readonly effortSelection: DecisionMode
+  readonly modelSwitch: DecisionMode
+  readonly modelSwitchLimits: ResolvedModelSwitchLimits
+  readonly routeFitThreshold: number | undefined
+  readonly maxStateBytes: number | undefined
+  readonly maxToolSummaryBytes: number | undefined
+  /** Whether the loop state includes the latest assistant statement and optional delegation paths. */
+  readonly evidence: boolean
+  /** Whether loop steps without a completed tool batch keep the baseline without a native call. */
+  readonly requireToolBatch: boolean
+  /** Resolved delegation policy; absent when delegation is off or unconfigured. */
+  readonly delegation: ResolvedDelegationConfig | undefined
+}
+
+/** Validated delegation policy. */
+export interface ResolvedDelegationConfig {
+  readonly mode: DecisionMode
+  readonly provider: string
+  readonly maxPerTask: number
+  readonly offerAfterToolBatches: number
+  readonly timeoutMs: number
+  readonly acceptanceTimeoutMs: number
+  readonly candidates: readonly DecisionCandidateConfig[]
+  readonly auditPath: string | undefined
+}
+
+/** Validated switch limits with defaults applied. */
+export interface ResolvedModelSwitchLimits {
+  readonly maxPerTask: number
+  readonly cooldownSteps: number
+  readonly reserveTokens: number
+  readonly oneStep: boolean
+  readonly escalateOnFailure: boolean
+}
+
+/** Native route after validation. */
+export interface ResolvedDecisionRoute {
+  readonly provider: string
+  readonly model: string
+  readonly endpoint: string
+  readonly apiKeyEnv: string
+  readonly timeoutMs: number
+  /** JSONL audit file for native calls; absent when not configured. */
+  readonly auditPath?: string
+}
+
+const DEFAULT_API_KEY_ENV = 'DASHSCOPE_API_KEY'
+const DEFAULT_MAX_SWITCHES_PER_TASK = 1
+const DEFAULT_SWITCH_COOLDOWN_STEPS = 0
+const DEFAULT_SWITCH_RESERVE_TOKENS = 2048
+const DEFAULT_ONE_STEP_SWITCH = false
+const DEFAULT_ESCALATE_ON_FAILURE = true
+
+/** Validate one non-negative integer switch limit. */
+function nonNegativeInteger(name: string, value: number): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`decision-routing: modelSwitchLimits.${name} must be a non-negative integer`)
+  }
+  return value
+}
+
+/** Apply documented defaults to the optional switch limits. */
+function resolveSwitchLimits(limits: DecisionModelSwitchLimits | undefined): ResolvedModelSwitchLimits {
+  const reserveTokens = limits?.reserveTokens ?? DEFAULT_SWITCH_RESERVE_TOKENS
+  if (!Number.isInteger(reserveTokens) || reserveTokens <= 0) {
+    throw new Error('decision-routing: modelSwitchLimits.reserveTokens must be a positive integer')
+  }
+  return {
+    maxPerTask: nonNegativeInteger('maxPerTask', limits?.maxPerTask ?? DEFAULT_MAX_SWITCHES_PER_TASK),
+    cooldownSteps: nonNegativeInteger('cooldownSteps', limits?.cooldownSteps ?? DEFAULT_SWITCH_COOLDOWN_STEPS),
+    reserveTokens,
+    oneStep: limits?.oneStep ?? DEFAULT_ONE_STEP_SWITCH,
+    escalateOnFailure: limits?.escalateOnFailure ?? DEFAULT_ESCALATE_ON_FAILURE,
+  }
+}
+
+/** Assert one non-empty trimmed string. */
+function requiredString(name: string, value: string | undefined): string {
+  const trimmed = value?.trim()
+  if (trimmed === undefined || trimmed === '') {
+    throw new Error(`decision-routing: ${name} must be a non-empty string`)
+  }
+  return trimmed
+}
+
+/** Validate the native endpoint as an http(s) URL. */
+function endpointUrl(endpoint: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(endpoint)
+  } catch {
+    throw new Error('decision-routing: decision.endpoint must be an absolute URL')
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('decision-routing: decision.endpoint must use http or https')
+  }
+  return endpoint
+}
+
+/** Reject duplicate, reserved, or empty candidate identities. */
+function candidates(list: readonly DecisionCandidateConfig[]): readonly DecisionCandidateConfig[] {
+  const seen = new Set<string>()
+  return list.map((candidate) => {
+    const id = requiredString('candidate id', candidate.id)
+    if (id === 'current') throw new Error('decision-routing: "current" is reserved for the baseline route')
+    if (seen.has(id)) throw new Error(`decision-routing: duplicate candidate id "${id}"`)
+    seen.add(id)
+    return {
+      id,
+      provider: requiredString(`candidate "${id}" provider`, candidate.provider),
+      model: requiredString(`candidate "${id}" model`, candidate.model),
+      ...candidate.effort === undefined ? {} : { effort: requiredString(`candidate "${id}" effort`, candidate.effort) },
+      ...candidate.description === undefined ? {} : { description: candidate.description },
+    }
+  })
+}
+
+/** Validate the optional delegation policy. */
+function resolveDelegation(
+  config: DecisionDelegationConfig | undefined,
+): ResolvedDelegationConfig | undefined {
+  if (config === undefined) return undefined
+  // Schemastery materializes an omitted nested object as `{}`; that is the
+  // absence of a policy, not an invalid one.
+  if ((config.provider?.trim() ?? '') === '' && (config.candidates?.length ?? 0) === 0) {
+    return undefined
+  }
+  const mode = config.mode ?? 'shadow'
+  if (mode === 'off') return undefined
+  const provider = requiredString('delegation.provider', config.provider)
+  const maxPerTask = nonNegativeInteger('maxPerTask', config.maxPerTask ?? 1)
+  const offerAfterToolBatches = nonNegativeInteger(
+    'offerAfterToolBatches',
+    config.offerAfterToolBatches ?? 1,
+  )
+  const timeoutMs = config.timeoutMs ?? 600_000
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('decision-routing: delegation.timeoutMs must be a positive integer')
+  }
+  const acceptanceTimeoutMs = config.acceptanceTimeoutMs ?? 120_000
+  if (!Number.isInteger(acceptanceTimeoutMs) || acceptanceTimeoutMs <= 0) {
+    throw new Error('decision-routing: delegation.acceptanceTimeoutMs must be a positive integer')
+  }
+  const delegationCandidates = candidates(config.candidates)
+  if (delegationCandidates.length === 0) {
+    throw new Error('decision-routing: delegation.candidates must not be empty')
+  }
+  return {
+    mode,
+    provider,
+    maxPerTask,
+    offerAfterToolBatches,
+    timeoutMs,
+    acceptanceTimeoutMs,
+    candidates: delegationCandidates,
+    auditPath: config.auditPath?.trim() || undefined,
+  }
+}
+
+/**
+ * Validate the untrusted Loader configuration.
+ * @param config - plugin configuration supplied by the Loader.
+ * @returns immutable routing policy.
+ * @throws when an enabled decision lacks a usable native route or resource budget.
+ */
+export function resolveConfig(config: DecisionRoutingConfig): ResolvedDecisionConfig {
+  const enabled = config.enabled ?? false
+  const mode = config.mode ?? 'shadow'
+  const agentLoop = config.stages?.agentLoop ?? false
+  const resolvedCandidates = candidates(config.candidates ?? [])
+  const routeFitThreshold = config.routeFitThreshold
+  if (routeFitThreshold !== undefined && (routeFitThreshold < 0 || routeFitThreshold > 1)) {
+    throw new Error('decision-routing: routeFitThreshold must be between 0 and 1')
+  }
+  const modelSwitchLimits = resolveSwitchLimits(config.modelSwitchLimits)
+  const evidence = config.evidence ?? false
+  const delegation = resolveDelegation(config.delegation)
+
+  const needsRoute = enabled && mode !== 'off'
+  if (!needsRoute) {
+    return {
+      enabled,
+      mode,
+      taskStart: config.stages?.taskStart ?? true,
+      agentLoop,
+      decision: undefined,
+      candidates: resolvedCandidates,
+      effortSelection: config.effortSelection ?? 'shadow',
+      modelSwitch: config.modelSwitch ?? 'shadow',
+      modelSwitchLimits,
+      routeFitThreshold,
+      maxStateBytes: undefined,
+      maxToolSummaryBytes: undefined,
+      evidence,
+      requireToolBatch: config.requireToolBatch ?? false,
+      delegation,
+    }
+  }
+
+  const decision = config.decision
+  if (decision === undefined) {
+    throw new Error('decision-routing: decision is required when routing is enabled')
+  }
+  if (config.maxStateBytes === undefined) {
+    throw new Error('decision-routing: maxStateBytes is required when routing is enabled')
+  }
+  const timeoutMs = decision.timeoutMs
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('decision-routing: decision.timeoutMs must be a positive integer')
+  }
+  const maxToolSummaryBytes = config.maxToolSummaryBytes
+  if (agentLoop) {
+    if (maxToolSummaryBytes === undefined) {
+      throw new Error('decision-routing: maxToolSummaryBytes is required when stages.agentLoop is enabled')
+    }
+    if (!Number.isInteger(maxToolSummaryBytes) || maxToolSummaryBytes <= 0) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be a positive integer')
+    }
+    if (maxToolSummaryBytes >= config.maxStateBytes) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
+    }
+  }
+  return {
+    enabled,
+    mode,
+    taskStart: config.stages?.taskStart ?? true,
+    agentLoop,
+    decision: {
+      provider: requiredString('decision.provider', decision.provider),
+      model: requiredString('decision.model', decision.model),
+      endpoint: endpointUrl(requiredString('decision.endpoint', decision.endpoint)),
+      apiKeyEnv: decision.apiKeyEnv?.trim() || DEFAULT_API_KEY_ENV,
+      timeoutMs,
+      ...(decision.auditPath === undefined || decision.auditPath.trim() === ''
+        ? {}
+        : { auditPath: decision.auditPath.trim() }),
+    },
+    candidates: resolvedCandidates,
+    effortSelection: config.effortSelection ?? 'shadow',
+    modelSwitch: config.modelSwitch ?? 'shadow',
+    modelSwitchLimits,
+    routeFitThreshold,
+    maxStateBytes: config.maxStateBytes,
+    maxToolSummaryBytes: agentLoop ? maxToolSummaryBytes : undefined,
+    evidence,
+    requireToolBatch: config.requireToolBatch ?? false,
+    delegation,
+  }
+}
+
+/**
+ * Whether this policy permits any native call during task start.
+ * @param config - validated routing policy.
+ * @returns whether the task-start stage may call the native service.
+ */
+export function taskStartEnabled(config: ResolvedDecisionConfig): boolean {
+  return config.enabled
+    && config.mode !== 'off'
+    && config.taskStart
+    && config.decision !== undefined
+    && config.maxStateBytes !== undefined
+}
+
+/**
+ * Whether this policy permits a native call while resolving one Agent Loop step.
+ * @param config - validated routing policy.
+ * @returns whether the Agent Loop stage may call the native service.
+ */
+export function agentLoopEnabled(config: ResolvedDecisionConfig): boolean {
+  return config.enabled
+    && config.mode !== 'off'
+    && config.agentLoop
+    && config.decision !== undefined
+    && config.maxStateBytes !== undefined
+    && config.maxToolSummaryBytes !== undefined
+}

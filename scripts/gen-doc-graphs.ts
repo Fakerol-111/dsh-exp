@@ -124,6 +124,13 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Reads the current catalog text of an official plugin card and enables the plugin through the profile plugin manager after a click.',
   },
   {
+    key: 'decisionRouting',
+    pkg: 'decision-routing',
+    title: 'Experimental Decision routing',
+    mode: 'service',
+    note: 'Resolves the task-start selection and each Agent Loop step selection through the native Decision route, and records diagnostics through the token meter.',
+  },
+  {
     key: 'deepseekChatImport',
     pkg: 'deepseek-chat-import',
     title: 'DeepSeek chat export import',

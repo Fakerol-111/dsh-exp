@@ -1,0 +1,88 @@
+{
+  "probe": "alibaba-decision-model-preview-minimal",
+  "scenario": "success",
+  "capturedAt": "2026-11-20T03:42:18.797Z",
+  "endpoint": "https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+  "request": {
+    "model": "decision-model-preview",
+    "state": {
+      "task": "Fix a failing unit test in a small TypeScript package.",
+      "baseline": {
+        "provider": "example-provider",
+        "model": "example-model"
+      },
+      "candidates": [
+        {
+          "id": "candidate_1",
+          "provider": "example-provider",
+          "model": "example-stronger-model"
+        }
+      ],
+      "note": "This is synthetic probe data, not a user task."
+    },
+    "questions": {
+      "effort": {
+        "type": "choice",
+        "instructions": "Which reasoning effort best fits the current step?",
+        "criteria": {
+          "off": "No additional reasoning is needed.",
+          "low": "A small amount of reasoning is enough.",
+          "high": "Use the normal level of reasoning.",
+          "max": "Use the deepest reasoning available."
+        }
+      },
+      "route": {
+        "type": "choice",
+        "instructions": "Which configured route should continue this task?",
+        "criteria": {
+          "current": "Keep the current model.",
+          "candidate_1": "Switch to candidate_1."
+        }
+      },
+      "route_fit": {
+        "type": "noul",
+        "instructions": "Does at least one configured candidate fit this task?",
+        "criteria": {
+          "true": "At least one candidate is suitable.",
+          "false": "No candidate is suitable."
+        }
+      }
+    }
+  },
+  "httpStatus": 200,
+  "elapsedMs": 234.6514,
+  "response": {
+    "model": "decision-model-preview",
+    "request_id": "911f4d18-74a5-9dc4-8473-f3e7099d2875",
+    "answers": {
+      "effort": {
+        "type": "choice",
+        "choice": "low",
+        "confidence": 0.3,
+        "probabilities": {
+          "off": 0.37,
+          "low": 0.47,
+          "high": 0.12,
+          "max": 0.04
+        }
+      },
+      "route": {
+        "type": "choice",
+        "choice": "candidate_1",
+        "confidence": 0.31,
+        "probabilities": {
+          "current": 0.34,
+          "candidate_1": 0.66
+        }
+      },
+      "route_fit": {
+        "type": "noul",
+        "noul": 0.78
+      }
+    },
+    "usage": {
+      "input_tokens": 182
+    },
+    "latency_ms": 76.2
+  }
+}

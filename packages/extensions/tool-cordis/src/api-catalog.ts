@@ -1064,6 +1064,55 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'decisionRouting',
+    summary: 'Chooses a reasoning effort or an allowed execution model before the first task request, records the Decision diagnostics, and retains the one-shot outcome for the later Agent Loop integration.',
+    description: 'Chooses a reasoning effort or an allowed execution model before the first task request, records the Decision diagnostics, and retains the one-shot outcome for the later Agent Loop integration.',
+    methods: [
+      {
+        signature: 'async resolveTaskStart(input: DecisionTaskStartInput): Promise<DecisionTaskStartOutcome>',
+        description: 'Resolve the first task request\'s complete selection.',
+        parameters: [{ name: 'input', description: 'accepted task facts, baseline selection, and cancellation.' }],
+        returns: 'the effective selection plus durable Decision diagnostics.',
+        throws: ['the caller\'s abort reason when the task-start flow is cancelled.'],
+      },
+      {
+        signature: 'async resolveAgentLoopStep(input: DecisionAgentLoopInput): Promise<DecisionAgentLoopOutcome>',
+        description: 'Resolve one Agent Loop step\'s complete selection before the loop fixes its tools, prompt, prepared call, and request header.',
+        parameters: [{ name: 'input', description: 'claimed step facts, baseline selection, and cancellation.' }],
+        returns: 'the selection the step must use plus durable Decision diagnostics.',
+        throws: ['the caller\'s abort reason when the step is cancelled during the wait.'],
+      },
+      {
+        signature: 'claimAdmissionBudget(input: DecisionStepAdmissionInput): StepAdmissionLease | undefined',
+        description: 'Hand the admission budget for one changed route to the Agent Loop. The loop receives the budget\'s signal (fused with the turn signal) and a revalidation callback, and releases both when admission settles.',
+        parameters: [{ name: 'input', description: 'the changed route\'s admission facts.' }],
+        returns: 'the lease, or undefined when no Decision-owned budget applies.',
+      },
+      {
+        signature: 'bindTaskStart(agent: DecisionAgentLoopInput[\'agent\'], outcome: DecisionTaskStartOutcome): void',
+        description: 'Retain one task-start outcome for the Agent\'s first later loop request.',
+        parameters: [{ name: 'agent', description: 'Agent created for the routed task.' }, { name: 'outcome', description: 'resolved selection and diagnostics.' }],
+      },
+      {
+        signature: 'claimTaskStart(agent: DecisionAgentLoopInput[\'agent\']): DecisionTaskStartOutcome | undefined',
+        description: 'Claim the retained task-start outcome exactly once.',
+        parameters: [{ name: 'agent', description: 'Agent whose first request is starting.' }],
+        returns: 'the retained outcome, or undefined when this Agent has none left.',
+      },
+      {
+        signature: 'forgetAgent(agent: DecisionLoopAgent): void',
+        description: 'Forget every staged result for an Agent whose tree is gone. The plugin calls this from `agent/disposed`; a host that disposes outside that event calls it directly.',
+        parameters: [{ name: 'agent', description: 'the disposed Agent; its live Session is no longer valid.' }],
+      },
+      {
+        signature: 'fallbackStepSelection(input: DecisionStepFallbackInput): Readonly<ModelSelection> | undefined',
+        description: 'Revert one step whose adopted automatic switch could not prepare its actual request. Returns the selection the step must use instead when this Decision owns the failed switch; otherwise undefined leaves the failure terminal. The staged fallback is consumed, so a step reverts at most once, and a reverted switch spends no quota and is never recorded as applied.',
+        parameters: [{ name: 'input', description: 'the failed selection and the step that adopted it.' }],
+        returns: 'the fallback selection, or undefined when this Decision cannot safely revert.',
+      },
+    ],
+  },
+  {
     key: 'deepseekAccount',
     summary: 'Account login, credentials, and client-safe Remote operations.',
     description: 'Account login, credentials, and client-safe Remote operations.',
@@ -3450,6 +3499,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'stopping state and bounded assistant output.',
       },
       {
+        signature: '@Remote(\'conversationTelemetry\') conversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): Promise<SessionConversationTelemetryValue>',
+        description: 'Read one conversation\'s token usage, task timing, and Decision diagnostics.',
+        parameters: [{ name: 'request', description: 'root conversation Session; delegated children join it and ordinary forks do not.' }, { name: 'signal', description: 'cancellation of the read.' }],
+        returns: 'the root\'s usage rows, timing runs, and Decision records.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) observeConversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): AsyncIterable<SessionConversationTelemetryFrame>',
+        description: 'Follow one conversation\'s token usage, task timing, and Decision diagnostics. Each frame replaces the prior snapshot; a consumer switching conversations aborts this stream, so a late result never overwrites the newer view.',
+        parameters: [{ name: 'request', description: 'root conversation Session.' }, { name: 'signal', description: 'subscription cancellation.' }],
+        returns: 'one opening snapshot followed by replacement snapshots.',
+      },
+      {
         signature: '@Remote({ mode: \'stream\' }) follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame>',
         description: 'Follow one Session log from its opening or resume cursor.',
         parameters: [{ name: 'request', description: 'durable address and last committed sequence already held by the caller.' }, { name: 'signal', description: 'cancellation owned by the Remote stream carrier.' }],
@@ -4721,6 +4782,45 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'context pressure; fields remain absent until their source events are recorded.',
       },
       {
+        signature: 'modelUsage(session: Session): ModelUsageBySessionProjection',
+        description: 'Read one Session\'s settled usage by actual provider/model.',
+        parameters: [{ name: 'session', description: 'Session whose own durable log is read; fork-inherited events are excluded.' }],
+        returns: 'route rows plus the explicit unattributed row.',
+      },
+      {
+        signature: 'conversationUsage(root: Session, signal?: AbortSignal): Promise<ConversationUsage>',
+        description: 'Aggregate one conversation root and its delegated subagent descendants. Live children read their own projections; completed children that are no longer live are read through `sessionQuery` when that service is mounted.',
+        parameters: [{ name: 'root', description: 'conversation root Session; parent and sibling Sessions are not included.' }, { name: 'signal', description: 'cancellation of persisted child listing and reads.' }],
+        returns: 'root/delegated model rows and explicit external/unavailable coverage.',
+      },
+      {
+        signature: 'taskRuns(session: Session): readonly TaskRunTiming[]',
+        description: 'Read durable task timing and persisted Decision diagnostics.',
+        parameters: [{ name: 'session', description: 'Session whose durable telemetry log is read.' }],
+        returns: 'task runs in acceptance order; an open run is marked incomplete.',
+      },
+      {
+        signature: 'recordTaskStart(session: Session, start: TaskRunStart): void',
+        description: 'Persist an entry-level acceptance time that may precede the durable record of its task. The `turn` form seeds that turn\'s run; the `messageId` form seeds the queued input acceptance that `agent/inbox/spliced` and the turn claiming the message inherit.',
+        parameters: [{ name: 'session', description: 'Session that owns the submission.' }, { name: 'start', description: 'turn or message identity, acceptance timestamp, and any monotonic start captured before a pre-turn wait.' }],
+      },
+      {
+        signature: 'recordTaskOutcome(session: Session, run: TaskRunTiming): void',
+        description: 'Persist an entry-level task outcome that has no durable turn, such as a submission cancelled while queued.',
+        parameters: [{ name: 'session', description: 'Session that owns the submission.' }, { name: 'run', description: 'caller-measured accepted/ended times and terminal state.' }],
+      },
+      {
+        signature: 'recordDecisionTelemetry(session: Session, record: DecisionTelemetryRecord): void',
+        description: 'Persist one Decision diagnostic record. Re-recording the same `decisionId` replaces the prior record. A record that arrives while its turn clock is live also joins that clock\'s final snapshot.',
+        parameters: [{ name: 'session', description: 'Session that owns the task run.' }, { name: 'record', description: 'caller-measured route, usage, stage, and blocking facts.' }],
+      },
+      {
+        signature: 'decisionTelemetry(session: Session): readonly DecisionTelemetryRecord[]',
+        description: 'Read persisted Decision diagnostics for one Session, including records that arrived before their task run existed.',
+        parameters: [{ name: 'session', description: 'Session whose diagnostic records are read.' }],
+        returns: 'records sorted by start time and then decision id.',
+      },
+      {
         signature: 'measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement',
         description: 'Measure current request pressure and surface through the durable tail.\n\nThe effective envelope\'s routed provider/model selects the request-image pricing every node is priced under: a route whose adapter declares image pricing charges each retained image its visual tokens plus its model-visible text, while other routes keep the fixed heuristic. Provider usage is reused only when the latest successful call\'s canonical request envelope matches `requestHeader` and its total is no lower than that call\'s full route-priced anchor; otherwise the complete envelope and surface are repriced. The anchor includes all surface nodes immediately before the assistant message, including inputs admitted after step/start.\n\n`requestHeader` replaces the latest logged envelope for pressure and node pricing; the node set always describes the current session surface. Every call clones those positional nodes, so measurement is O(surface).',
         parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
@@ -5543,12 +5643,36 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'payload', description: '.signal - the turn abort signal. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
   },
   {
+    name: 'agent/resolve-step-model',
+    mode: 'waterfall',
+    signature: '\'agent/resolve-step-model\'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<Readonly<ModelSelection>>): Promise<Readonly<ModelSelection>>',
+    summary: 'Resolve the complete model selection a proposed step will use.',
+    description: 'Resolve the complete model selection a proposed step will use. The loop calls this after claiming the step\'s input and before resolving tools, assembling the system prompt, or deriving any request. `next()` returns the baseline selection captured from the Agent; the returned selection is fixed for the step and flows through tool activation, prompt assembly, `agent/request`, `prepareCall()`, and the logged `request/header`.\n\nA returned selection is not recorded as a user choice: this hook appends no `model/selection`. The next step starts from the Agent\'s then-current selection, which the step\'s own `request/header` may have advanced. The selection must name a provider, model, and optional effort the adapter accepts; the hook performs no capability validation. Retries inside the step reuse the resolved selection without calling this hook again.',
+    parameters: [{ name: 'payload', description: '.modelSelection - baseline selection before this hook; omission of effort uses adapter defaults. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+  },
+  {
     name: 'agent/status',
     mode: 'emit',
     signature: '\'agent/status\'(this: Scoped<Agent>, payload: { agent: Agent; status: AgentStatus }): void',
     summary: 'Agent status changed (`idle` ⇄ `running`).',
     description: 'Agent status changed (`idle` ⇄ `running`). A waking delivery enters `running` synchronously after reserving cancellation; `idle` means no driver remains scheduled or active.',
     parameters: [{ name: 'payload', description: '.status - the status just entered (the transition\'s destination). Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+  },
+  {
+    name: 'agent/step-model-admission',
+    mode: 'waterfall',
+    signature: '\'agent/step-model-admission\'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection> }, next: () => Promise<StepAdmissionLease>): Promise<StepAdmissionLease>',
+    summary: 'Supply the cancellation budget that bounds a changed route\'s final `agent/request` config and admission `prepareCall()`.',
+    description: 'Supply the cancellation budget that bounds a changed route\'s final `agent/request` config and admission `prepareCall()`. The loop dispatches this only when the step\'s provider or model differs from the baseline, before tools, prompt assembly, `agent/pre-step`, `step/start`, input admission, or any request. `next()` yields the turn\'s own signal with no cleanup. A listener that owns a routing deadline returns a lease whose signal also aborts when that budget expires; the loop releases the lease once admission settles, including cancellation, timeout, and failure.\n\nA lease signal that aborts without the turn signal is a preparation timeout: the loop discards the prepared call and dispatches `agent/step-model-fallback` with `reason: \'prepare_timeout\'`. An external cancellation always propagates the turn signal\'s original reason. After a successful preparation the loop calls `revalidate()`; a reselect discards the prepared call and re-derives the final config for the owner\'s current selection under the same lease.',
+    parameters: [{ name: 'payload', description: '.baseline - selection captured before `agent/resolve-step-model`. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+  },
+  {
+    name: 'agent/step-model-fallback',
+    mode: 'waterfall',
+    signature: '\'agent/step-model-fallback\'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection>; reason: \'prepare_failed\' | \'prepare_timeout\' }, next: () => Promise<Readonly<ModelSelection> | undefined>): Promise<Readonly<ModelSelection> | undefined>',
+    summary: 'Provide a fallback selection when a step\'s adopted provider or model cannot prepare its call, including the call prepared for the config `agent/request` proposes for that selection, or when the shared admission budget expires while that call prepares.',
+    description: 'Provide a fallback selection when a step\'s adopted provider or model cannot prepare its call, including the call prepared for the config `agent/request` proposes for that selection, or when the shared admission budget expires while that call prepares. The loop calls this only after the selection differs from the step\'s baseline and `prepareCall()` for that selection fails, before resolving tools, assembling the prompt, dispatching `agent/pre-step`, appending `step/start`, admitting input, or sending a request. `next()` yields `undefined`, which leaves the preparation failure terminal.\n\nA listener that owns the failed selection returns the selection the step should use instead. It must differ from the failed selection; the loop prepares it once, and a second failure is terminal. The returned selection governs tools, prompt assembly, `agent/pre-step`, `agent/request`, `prepareCall()`, and the logged `request/header`, so a fallback never mixes one model\'s tool set or prompt with another\'s request. A failure after the adopted request is dispatched is never replayed on the baseline.',
+    parameters: [{ name: 'payload', description: '.reason - `prepare_timeout` when the shared admission budget expired, or `prepare_failed` when preparation itself failed. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
   },
   {
     name: 'agent/turn-stopping',
@@ -7043,6 +7167,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ContinuableCreateSpec {\n    readonly seed?: readonly SessionEvent[];\n}',
   },
   {
+    name: 'ConversationModelUsage',
+    declaration: 'export interface ConversationModelUsage extends ConversationUsageTotals {\n    readonly provider: string;\n    readonly model: string;\n    readonly root: ConversationUsageTotals;\n    readonly delegated: ConversationUsageTotals;\n}',
+  },
+  {
+    name: 'ConversationUsage',
+    declaration: 'export interface ConversationUsage {\n    readonly rootSessionId: SessionId;\n    readonly models: readonly ConversationModelUsage[];\n    readonly unattributed: {\n        readonly root: ModelUsageBySessionProjection[\'unattributed\'];\n        readonly delegated: ModelUsageBySessionProjection[\'unattributed\'];\n    };\n    readonly children: readonly ConversationUsageChild[];\n    readonly externalUncovered: number;\n    readonly unavailableChildren: number;\n    readonly persistedDiscovery: \'complete\' | \'unavailable\';\n}',
+  },
+  {
+    name: 'ConversationUsageChild',
+    declaration: 'export type ConversationUsageChild = {\n    readonly sessionId: SessionId;\n    readonly depth: number;\n    readonly mode: \'local\';\n    readonly usage: ModelUsageBySessionProjection;\n} | {\n    readonly sessionId: SessionId;\n    readonly depth: number;\n    readonly mode: \'external\';\n    readonly usage: \'uncovered\';\n} | {\n    readonly sessionId: SessionId;\n    readonly depth: number;\n    readonly mode: \'unavailable\';\n    readonly usage: \'unavailable\';\n};',
+  },
+  {
+    name: 'ConversationUsageTotals',
+    declaration: 'export interface ConversationUsageTotals {\n    readonly uncachedInputTokens: number;\n    readonly outputTokens: number;\n    readonly cacheReadTokens?: number | undefined;\n    readonly cacheWriteTokens?: number | undefined;\n    readonly totalTokens?: number | undefined;\n    readonly reasoningTokens?: number | undefined;\n    readonly attempts: number;\n    readonly usageReports: number;\n    readonly missingUsage: number;\n    readonly coverage: ModelUsageCoverage;\n}',
+  },
+  {
     name: 'CordisDynamicPackageId',
     declaration: 'export type CordisDynamicPackageId = Branded<\'CordisDynamicPackageId\'>;',
   },
@@ -7221,6 +7361,50 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'DailyScheduleRecord',
     declaration: 'export interface DailyScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'daily\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly time: string;\n    readonly timeZone: string;\n    readonly scheduledAt: string;\n}',
+  },
+  {
+    name: 'DecisionAgentLoopInput',
+    declaration: 'export interface DecisionAgentLoopInput {\n    readonly agent: DecisionLoopAgent;\n    readonly messages: readonly UserMessage[];\n    readonly turn: number;\n    readonly step: number;\n    readonly selection: Readonly<ModelSelection>;\n    readonly signal: AbortSignal;\n}',
+  },
+  {
+    name: 'DecisionAgentLoopOutcome',
+    declaration: 'export interface DecisionAgentLoopOutcome {\n    readonly selection: Readonly<ModelSelection>;\n    readonly status: \'disabled\' | \'applied\' | \'shadow\' | \'fallback\';\n    readonly decisionId?: string;\n    readonly telemetry?: DecisionTelemetryRecord;\n    readonly suggestions: readonly DecisionSuggestion[];\n    readonly blockingMs: number;\n}',
+  },
+  {
+    name: 'DecisionDiagnostic',
+    declaration: 'export interface DecisionDiagnostic {\n    readonly check: \'effort\' | \'route\';\n    readonly status: \'suggested\' | \'abstained\' | \'unavailable\';\n    readonly optionId?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+  },
+  {
+    name: 'DecisionLoopAgent',
+    declaration: 'export type DecisionLoopAgent = Agent;',
+  },
+  {
+    name: 'DecisionStepAdmissionInput',
+    declaration: 'export interface DecisionStepAdmissionInput {\n    readonly agent: DecisionLoopAgent;\n    readonly turn: number;\n    readonly step: number;\n    readonly signal: AbortSignal;\n    readonly modelSelection: Readonly<ModelSelection>;\n    readonly baseline: Readonly<ModelSelection>;\n}',
+  },
+  {
+    name: 'DecisionStepFallbackInput',
+    declaration: 'export interface DecisionStepFallbackInput {\n    readonly agent: DecisionLoopAgent;\n    readonly messages: readonly UserMessage[];\n    readonly turn: number;\n    readonly step: number;\n    readonly signal: AbortSignal;\n    readonly modelSelection: Readonly<ModelSelection>;\n    readonly baseline: Readonly<ModelSelection>;\n    readonly reason: \'prepare_failed\' | \'prepare_timeout\';\n}',
+  },
+  {
+    name: 'DecisionSuggestion',
+    declaration: 'export type DecisionSuggestion = {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'suggestion\';\n    readonly value: string;\n    readonly provider: string;\n    readonly model: string;\n    readonly effort?: string;\n} | {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'abstain\';\n    readonly reason: \'explicit_keep_current\' | \'route_fit_below_threshold\';\n} | {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'unavailable\';\n    readonly reason: string;\n};',
+  },
+  {
+    name: 'DecisionTaskStartInput',
+    declaration: 'export interface DecisionTaskStartInput {\n    readonly taskRunId: string;\n    readonly requestId: string;\n    readonly task: string;\n    readonly baseline: Readonly<ModelSelection>;\n    readonly acceptedAt: number;\n    readonly signal: AbortSignal;\n}',
+  },
+  {
+    name: 'DecisionTaskStartOutcome',
+    declaration: 'export interface DecisionTaskStartOutcome {\n    readonly selection: Readonly<ModelSelection>;\n    readonly status: \'disabled\' | \'applied\' | \'shadow\' | \'fallback\';\n    readonly decisionId?: string;\n    readonly telemetry?: DecisionTelemetryRecord;\n    readonly suggestions: readonly DecisionSuggestion[];\n    readonly blockingMs: number;\n}',
+  },
+  {
+    name: 'DecisionTelemetryRecord',
+    declaration: 'export interface DecisionTelemetryRecord {\n    readonly decisionId: string;\n    readonly taskRunId: string;\n    readonly stage: \'task_start\' | \'agent_loop\';\n    readonly step?: number | undefined;\n    readonly provider: string;\n    readonly model: string;\n    readonly usage?: DecisionUsage | undefined;\n    readonly usageStatus: \'reported\' | \'missing\';\n    readonly startedAt: number;\n    readonly endedAt: number;\n    readonly blockingMs: number;\n    readonly blocking: boolean;\n    readonly outcome: \'applied\' | \'shadow\' | \'abstained\' | \'unavailable\';\n    readonly rejectionCode?: string | undefined;\n    readonly diagnostics?: readonly DecisionDiagnostic[] | undefined;\n}',
+  },
+  {
+    name: 'DecisionUsage',
+    declaration: 'export interface DecisionUsage {\n    readonly inputTokens: number;\n    readonly outputTokens?: number | undefined;\n    readonly cacheReadTokens?: number | undefined;\n    readonly cacheWriteTokens?: number | undefined;\n    readonly totalTokens?: number | undefined;\n    readonly reasoningTokens?: number | undefined;\n}',
   },
   {
     name: 'DeepSeekApiKeyHeader',
@@ -7979,6 +8163,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface HostConnectionRpc {\n    handle(channel: string, handler: ConnectionRpcHandler): () => Promise<void>;\n    intercept(channel: \'/api\', matches: ConnectionRpcEndpointMatcher, handler: ConnectionRpcHandler): () => Promise<void>;\n}',
   },
   {
+    name: 'IgnorableSessionEventMap',
+    declaration: 'export interface IgnorableSessionEventMap {\n}',
+  },
+  {
     name: 'ImageAttachmentLimits',
     declaration: 'export interface ImageAttachmentLimits {\n    maxImageBytes: number;\n    maxImagesPerMessage: number;\n    maxMessageImageBytes: number;\n    maxImagePixels: number;\n    maxImageDimension: number;\n    mediaTypes: readonly ImageMediaType[];\n}',
   },
@@ -8673,6 +8861,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ModelReasoningEffort',
     declaration: 'export interface ModelReasoningEffort {\n    readonly id: string;\n    readonly name: string;\n    readonly description?: string;\n}',
+  },
+  {
+    name: 'ModelUsageBySessionProjection',
+    declaration: 'export interface ModelUsageBySessionProjection {\n    readonly routes: readonly ModelUsageRouteProjection[];\n    readonly unattributed: ModelUsageUnattributedProjection;\n}',
+  },
+  {
+    name: 'ModelUsageCoverage',
+    declaration: 'export type ModelUsageCoverage = \'complete\' | \'partial\' | \'missing\';',
+  },
+  {
+    name: 'ModelUsageRouteProjection',
+    declaration: 'export interface ModelUsageRouteProjection {\n    readonly provider: string;\n    readonly model: string;\n    readonly uncachedInputTokens: number;\n    readonly outputTokens: number;\n    readonly cacheReadTokens?: number | undefined;\n    readonly cacheWriteTokens?: number | undefined;\n    readonly totalTokens?: number | undefined;\n    readonly reasoningTokens?: number | undefined;\n    readonly attempts: number;\n    readonly usageReports: number;\n    readonly missingUsage: number;\n    readonly coverage: ModelUsageCoverage;\n}',
+  },
+  {
+    name: 'ModelUsageUnattributedProjection',
+    declaration: 'export interface ModelUsageUnattributedProjection {\n    readonly attempts: number;\n    readonly usageReports: number;\n    readonly missingUsage: number;\n    readonly missingRoute: number;\n}',
   },
   {
     name: 'ModEvents',
@@ -9648,7 +9852,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'Session',
-    declaration: 'export class Session {\n    get surface(): SessionSurface;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    get id(): SessionId;\n    readonly firstLiveSeq: SessionLogOffset;\n    readonly firstLifecycleSeq: SessionLogOffset;\n    static create(id: SessionId, seed?: readonly SessionEvent[], header?: SessionHeader, inheritedEventCount?: SessionLogOffset, projections?: readonly SessionMessageProjection[]): Session;\n    static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader, inheritedEventCount: SessionLogOffset, eventState: SessionSeedEventState, projections?: readonly SessionMessageProjection[]): Session;\n    eventAt(seq: SessionSeq): SessionEvent | undefined;\n    snapshotEvents(fromSeq: SessionLogOffset = SessionLogOffset(0), toSeqExclusive: SessionLogOffset = this.seq): readonly SessionEvent[];\n    ownEvents(): readonly SessionEvent[];\n    isOwnSeq(seq: SessionSeq): boolean;\n    get seq(): SessionLogOffset;\n    get currentBatchPublication(): SessionEvent | undefined;\n    append(inputs: readonly SessionEventInput[]): readonly SessionEvent[];\n    append<T extends SessionEventType>(type: T, data: SessionEventMap[T], ...opts: T extends SurfaceEventType ? [\n        opts: SurfaceIntent<T>\n    ] : [\n    ]): SessionEvent<T>;\n    requestHeader(): EpochHeader | undefined;\n    requestContext(): RequestContext | undefined;\n    toolHistory(): ToolHistory;\n    deriveMessages(): Message[];\n    deriveEventMessage(event:  /* …truncated — full shape in source */',
+    declaration: 'export class Session {\n    get surface(): SessionSurface;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    get id(): SessionId;\n    readonly firstLiveSeq: SessionLogOffset;\n    readonly firstLifecycleSeq: SessionLogOffset;\n    static create(id: SessionId, seed?: readonly SessionEvent[], header?: SessionHeader, inheritedEventCount?: SessionLogOffset, projections?: readonly SessionMessageProjection[]): Session;\n    static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader, inheritedEventCount: SessionLogOffset, eventState: SessionSeedEventState, projections?: readonly SessionMessageProjection[]): Session;\n    eventAt(seq: SessionSeq): SessionEvent | undefined;\n    snapshotEvents(fromSeq: SessionLogOffset = SessionLogOffset(0), toSeqExclusive: SessionLogOffset = this.seq): readonly SessionEvent[];\n    ownEvents(): readonly SessionEvent[];\n    isOwnSeq(seq: SessionSeq): boolean;\n    get seq(): SessionLogOffset;\n    get currentBatchPublication(): SessionEvent | undefined;\n    append(inputs: readonly SessionEventInput[]): readonly SessionEvent[];\n    append<T extends SessionEventType>(type: T, data: SessionEventMap[T], ...opts: T extends SurfaceEventType ? [\n        opts: SurfaceIntent<T>\n    ] : [\n    ]): SessionEvent<T>;\n    appendIgnorable<K extends SessionEventType>(type: K, data: K extends keyof IgnorableSessionEventMap ? SessionEventMap[K] : never): SessionEvent;\n    requestHeader(): EpochHeader | undefin /* …truncated — full shape in source */',
   },
   {
     name: 'SessionAccess',
@@ -9725,6 +9929,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionControlFrame',
     declaration: 'export type SessionControlFrame = {\n    readonly type: \'baseline\';\n    readonly value: SessionControlBaseline;\n} | ({\n    readonly type: \'projection\';\n} & SessionProjectionUpdate);',
+  },
+  {
+    name: 'SessionConversationTelemetryFrame',
+    declaration: 'export interface SessionConversationTelemetryFrame {\n    readonly type: \'snapshot\';\n    readonly value: SessionConversationTelemetryValue;\n}',
+  },
+  {
+    name: 'SessionConversationTelemetryRequest',
+    declaration: 'export interface SessionConversationTelemetryRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SessionConversationTelemetryValue',
+    declaration: 'export interface SessionConversationTelemetryValue {\n    readonly sessionId: SessionId;\n    readonly asOfSeq: number;\n    readonly usage: ConversationUsage;\n    readonly taskRuns: readonly TaskRunTiming[];\n    readonly decisions: readonly DecisionTelemetryRecord[];\n}',
   },
   {
     name: 'SessionCreateRequest',
@@ -10168,7 +10384,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSelectModelRequest',
-    declaration: 'export interface SessionSelectModelRequest extends ModelSelection {\n    readonly sessionId: SessionId;\n}',
+    declaration: 'export interface SessionSelectModelRequest extends ModelSelection {\n    readonly sessionId: SessionId;\n    readonly source?: \'manual\' | \'automatic\';\n}',
   },
   {
     name: 'SessionSelectModelValue',
@@ -10599,6 +10815,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type StagedAttachment = {\n    readonly type: \'file\';\n    readonly attachment: FileAttachmentRef;\n} | {\n    readonly type: \'image\';\n    readonly attachment: ImageAttachmentRef;\n    readonly encodedBytes: number;\n};',
   },
   {
+    name: 'StepAdmissionLease',
+    declaration: 'export interface StepAdmissionLease {\n    readonly signal: AbortSignal;\n    revalidate?(selection: Readonly<ModelSelection>): StepAdmissionUpdate;\n    release(): void;\n}',
+  },
+  {
+    name: 'StepAdmissionUpdate',
+    declaration: 'export type StepAdmissionUpdate = {\n    readonly kind: \'current\';\n} | {\n    readonly kind: \'reselect\';\n    readonly selection: Readonly<ModelSelection>;\n} | {\n    readonly kind: \'stale\';\n};',
+  },
+  {
     name: 'StopShareRequest',
     declaration: 'export interface StopShareRequest {\n    readonly shareId: string;\n}',
   },
@@ -10841,6 +11065,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'TableValueOf',
     declaration: 'export type TableValueOf<S extends DomainSpec, N extends keyof S[\'tables\']> = S[\'tables\'][N] extends DomainTableSpec<string, infer V> ? V : never;',
+  },
+  {
+    name: 'TaskRunStart',
+    declaration: 'export type TaskRunStart = {\n    readonly turn: number;\n    readonly acceptedAt: number;\n    readonly startedAt?: number | undefined;\n} | {\n    readonly messageId: string;\n    readonly acceptedAt: number;\n    readonly startedAt?: number | undefined;\n};',
+  },
+  {
+    name: 'TaskRunTiming',
+    declaration: 'export interface TaskRunTiming {\n    readonly taskRunId: string;\n    readonly turn?: number | undefined;\n    readonly acceptedAt: number;\n    readonly endedAt?: number | undefined;\n    readonly terminalState: TaskTerminalState;\n    readonly taskElapsedMs?: number | undefined;\n    readonly incomplete: boolean;\n    readonly decisionBlockingMs: {\n        readonly task_start: number;\n        readonly agent_loop: number;\n    };\n    readonly decisions: readonly DecisionTelemetryRecord[];\n}',
+  },
+  {
+    name: 'TaskTerminalState',
+    declaration: 'export type TaskTerminalState = \'running\' | \'completed\' | \'aborted\' | \'blocked\' | \'error\' | \'max-tokens\' | \'incomplete\';',
   },
   {
     name: 'TeamTaskAction',

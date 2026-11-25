@@ -83,6 +83,14 @@ interface ApiSessionComposition {
   readonly setup: AgentSetup
 }
 
+/** One submission's reserved place in its Session's arrival order. */
+export interface ApiSessionPromptTurn {
+  /** Resolves once every earlier submission finished its critical section. */
+  readonly prior: Promise<void>
+  /** Release the next submission; idempotent. */
+  release(): void
+}
+
 /** Failures produced while resolving one ordinary Session identity to its live Agent. */
 export type ApiSessionAgentError = RemoteError<'session/not-found' | 'session/agent-busy' | 'session/writer-held' | 'gateway/internal'>
 
@@ -117,6 +125,7 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
+  private readonly promptAdmissions = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
 
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
@@ -252,6 +261,35 @@ export class ApiSessionAgentController {
     const result = (this.imageAdmissionChains.get(agent) ?? Promise.resolve()).then(operation)
     this.imageAdmissionChains.set(agent, result.then(() => undefined, () => undefined))
     return result
+  }
+
+  /**
+   * Reserve one submission's place in a Session's arrival order. Attachment
+   * intake may run concurrently with earlier submissions, as a retry's own
+   * preparation does; the caller awaits {@link ApiSessionPromptTurn.prior}
+   * after its intake and before the first-task Decision and inbox insertion.
+   * Model reselection is not part of this order: a user may change the model
+   * while a Decision waits.
+   * @param agent - live Agent whose submissions share one order.
+   * @returns the prior turn's completion and an idempotent release for the next submission.
+   */
+  beginPromptAdmission(agent: Agent): ApiSessionPromptTurn {
+    const prior = this.promptAdmissions.get(agent.id) ?? Promise.resolve()
+    const gate = Promise.withResolvers<void>()
+    const tail = prior.then(() => gate.promise)
+    this.promptAdmissions.set(agent.id, tail)
+    let released = false
+    return {
+      prior,
+      release: () => {
+        if (released) return
+        released = true
+        gate.resolve()
+        void tail.finally(() => {
+          if (this.promptAdmissions.get(agent.id) === tail) this.promptAdmissions.delete(agent.id)
+        })
+      },
+    }
   }
 
   /**

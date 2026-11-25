@@ -1,0 +1,339 @@
+/** Host-side execution of one work-intent segment selected by Decision. */
+
+import { exec } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { promisify } from 'node:util'
+import { createDeveloperMessage } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { ResolvedDelegationConfig } from './config.ts'
+import type { DecisionCandidateConfig, DecisionDelegationOutcome, DecisionIntentClarity } from './types.ts'
+import type { SessionSignals } from './signals.ts'
+
+const runCommand = promisify(exec)
+const IGNORED_DIRECTORIES = new Set(['.git', 'node_modules', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox'])
+const IGNORED_SUFFIXES = ['.pyc', '.pyo']
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'decision-delegation': { kind: 'decision-delegation' }
+  }
+}
+
+interface SubagentRuntimePort {
+  startActivation(spec: Record<string, unknown>): Promise<{
+    readonly childId: string
+    readonly result: Promise<{ readonly output: readonly ContentBlock[]; readonly stopReason: string; readonly diagnostic?: string }>
+    dispose(): Promise<void>
+  }>
+}
+
+export interface DelegationOption {
+  readonly optionKey: string
+  readonly candidate: DecisionCandidateConfig
+}
+
+interface FileState {
+  readonly content: Buffer
+  readonly hash: string
+}
+
+type FileSnapshot = ReadonlyMap<string, FileState>
+
+interface WorkIntent {
+  readonly text: string
+  readonly acceptance: string
+}
+
+/** Build stable option keys for the submitted candidates. */
+export function delegationOptionKey(candidateId: string): string {
+  return `delegate:${candidateId}`
+}
+
+/** Parse one host-issued candidate option key. */
+export function parseDelegationOption(key: string): { readonly candidateId: string } | undefined {
+  const match = /^delegate:([^:]+)$/.exec(key)
+  return match?.[1] === undefined ? undefined : { candidateId: match[1] }
+}
+
+/** Owns candidate eligibility, shared-workspace execution, verification, and audit. */
+export class DelegationController {
+  private readonly budgets = new WeakMap<Session, number>()
+  private readonly disposedAgents = new WeakSet<Agent>()
+
+  constructor(private readonly ctx: Context, private readonly config: ResolvedDelegationConfig) {
+    ctx.on('agent/disposed', ({ agent }) => { this.disposedAgents.add(agent) })
+  }
+
+  /** Return eligible candidates only when the latest assistant text has an executable acceptance command. */
+  available(session: Session, signals: SessionSignals): DelegationOption[] {
+    if (session.header.origin === 'subagent' || (this.budgets.get(session) ?? 0) >= this.config.maxPerTask) return []
+    if (signals.batches.filter(batch => batch.outcomes.length > 0).length < this.config.offerAfterToolBatches) return []
+    if (parseWorkIntent(signals.lastAssistant) === undefined) return []
+    return this.config.candidates.map(candidate => ({ optionKey: delegationOptionKey(candidate.id), candidate }))
+  }
+
+  /** Read the count of completed delegated segments and its per-task limit. */
+  used(session: Session): { readonly used: number; readonly max: number } {
+    return { used: this.budgets.get(session) ?? 0, max: this.config.maxPerTask }
+  }
+
+  /** Record a shadow-mode suggestion without starting a child. */
+  shadow(option: DelegationOption): DecisionDelegationOutcome {
+    return {
+      status: 'shadow', candidateId: option.candidate.id,
+      provider: option.candidate.provider, model: option.candidate.model,
+    }
+  }
+
+  /** Suspend the parent step until the selected segment has finished and passed acceptance. */
+  async spawn(
+    agent: Agent,
+    option: DelegationOption,
+    decisionId: string,
+    turn: number,
+    step: number,
+    signal: AbortSignal,
+    intentClarity?: DecisionIntentClarity,
+    intentText = '',
+    changedFiles: readonly string[] = [],
+  ): Promise<DecisionDelegationOutcome> {
+    const session = agent.session
+    const intent = parseWorkIntent(intentText)
+    if (intent === undefined) return this.blocked(option, 'work_intent_or_acceptance_missing')
+    if ((this.budgets.get(session) ?? 0) >= this.config.maxPerTask) return this.blocked(option, 'delegation_budget_exhausted')
+    const runtime = this.subagents()
+    if (runtime === undefined) return this.blocked(option, 'subagent_runtime_unavailable')
+
+    const cwd = resolve(session.header.cwd ?? process.cwd())
+    const before = snapshot(cwd)
+    const childController = new AbortController()
+    const started = performance.now()
+    const runId = randomUUID()
+    const brief = buildBrief(intent, cwd, changedFiles)
+    this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
+    let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
+    try {
+      activation = await runtime.startActivation({
+        provider: this.config.provider,
+        label: 'decision-work-segment',
+        prompt: [{ type: 'text', text: brief }],
+        parent: agent,
+        signal: childController.signal,
+        agentOptions: selectionOf(option.candidate),
+        cwd,
+        maxDepth: 1,
+        delivery: 'caller',
+        privateFromParent: true,
+      })
+    } catch (error: unknown) {
+      this.budgets.set(session, Math.max(0, (this.budgets.get(session) ?? 1) - 1))
+      this.audit({ kind: 'delegation/blocked', decisionId, turn, step, candidateId: option.candidate.id, reason: messageOf(error) })
+      return this.blocked(option, 'delegation_start_failed')
+    }
+
+    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, ...intentClarity === undefined ? {} : { intentClarity } })
+    let timeout: NodeJS.Timeout | undefined
+    let onAbort: (() => void) | undefined
+    const interrupt = new Promise<'timeout' | 'cancelled'>((resolveInterrupt) => {
+      timeout = setTimeout(() => resolveInterrupt('timeout'), this.config.timeoutMs)
+      onAbort = () => resolveInterrupt('cancelled')
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) resolveInterrupt('cancelled')
+    })
+    let result: Awaited<typeof activation.result> | undefined
+    let failure: string | undefined
+    try {
+      const settled = await Promise.race([
+        activation.result.then(value => ({ kind: 'result' as const, value }), error => ({ kind: 'error' as const, error })),
+        interrupt.then(reason => ({ kind: reason })),
+      ])
+      if (settled.kind === 'result') result = settled.value
+      else if (settled.kind === 'error') failure = messageOf(settled.error)
+      else failure = settled.kind === 'timeout' ? '小模型执行超时' : '父请求已取消'
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout)
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+    }
+
+    if (failure !== undefined || result?.stopReason !== 'completed') {
+      try { await activation.dispose() } catch (error: unknown) { failure = `${failure ?? result?.stopReason}: ${messageOf(error)}` }
+    }
+    const after = snapshot(cwd)
+    const changes = changedSet(before, after)
+    let acceptanceOutput = failure ?? result?.diagnostic ?? `子 Agent 结束状态：${result?.stopReason ?? 'unknown'}`
+    let passed = false
+    if (failure === undefined && result?.stopReason === 'completed') {
+      const acceptance = await runAcceptance(intent.acceptance, cwd, this.config.acceptanceTimeoutMs)
+      passed = acceptance.passed
+      acceptanceOutput = acceptance.output
+    }
+    if (!passed) rollback(cwd, before, changes)
+
+    const elapsedMs = Math.max(0, Math.round(performance.now() - started))
+    const files = changes.map(change => change.path)
+    const message = passed
+      ? completionMessage(intent.acceptance, changes, result?.output ?? [])
+      : failureMessage(intent.acceptance, changes, acceptanceOutput)
+    if (!this.disposedAgents.has(agent)) {
+      session.append('developer/message', {
+        turn,
+        step,
+        message: createDeveloperMessage({ source: { kind: 'decision-delegation' }, content: [{ type: 'text', text: message }] }),
+      }, { surfaceOp: 'append' })
+    }
+    this.audit({ kind: passed ? 'delegation/completed' : 'delegation/failed', decisionId, turn, step, candidateId: option.candidate.id, runId, waitMs: elapsedMs, files, acceptance: passed })
+    return {
+      status: 'completed', candidateId: option.candidate.id,
+      provider: option.candidate.provider, model: option.candidate.model, waitMs: elapsedMs,
+      ...passed ? {} : { reason: 'delegated_segment_failed' },
+    }
+  }
+
+  private blocked(option: DelegationOption, reason: string): DecisionDelegationOutcome {
+    return { status: 'blocked', candidateId: option.candidate.id, provider: option.candidate.provider, model: option.candidate.model, reason }
+  }
+
+  private subagents(): SubagentRuntimePort | undefined {
+    const value: unknown = this.ctx.get('subagents')
+    if (value === null || typeof value !== 'object') return undefined
+    return typeof (value as Record<string, unknown>)['startActivation'] === 'function' ? value as SubagentRuntimePort : undefined
+  }
+
+  private audit(record: Record<string, unknown>): void {
+    if (this.config.auditPath === undefined) return
+    try { appendFileSync(this.config.auditPath, `${JSON.stringify({ time: Date.now(), ...record })}\n`) } catch { /* Audit does not change execution. */ }
+  }
+}
+
+function parseWorkIntent(text: string): WorkIntent | undefined {
+  if (!text.trim()) return undefined
+  const line = text.split(/\r?\n/).find(value => value.trim().startsWith('Work intent:'))
+  if (line === undefined) return undefined
+  const acceptance = /(?:^|;)\s*acceptance\s+(.+)$/i.exec(line.slice(line.indexOf('Work intent:') + 'Work intent:'.length))?.[1]?.trim()
+  if (acceptance === undefined || acceptance === '' || acceptance === 'unknown') return undefined
+  return { text: line.trim(), acceptance }
+}
+
+function buildBrief(intent: WorkIntent, cwd: string, changedFiles: readonly string[]): string {
+  return [
+    'Complete exactly the declared work-intent segment below. You are running as a private one-shot worker; the parent is suspended and will resume after host verification.',
+    '',
+    intent.text,
+    '',
+    `Repository path: ${cwd}`,
+    `Already changed files: ${changedFiles.length === 0 ? '(none reported)' : changedFiles.join(', ')}`,
+    `Acceptance command: ${intent.acceptance}`,
+    'Work directly in this repository path. Do not use parent history or contact other agents. Do not modify files unrelated to this intent. Do not use the network: no curl, wget, pip download, and no fetching upstream patches, tests, or issues; solve the segment from this repository only. Report each changed path with a concise 1-2 line summary, then report the acceptance command and its result.',
+  ].join('\n')
+}
+
+function selectionOf(candidate: DecisionCandidateConfig): ModelSelection {
+  return {
+    provider: candidate.provider,
+    model: candidate.model,
+    ...candidate.effort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(candidate.effort) },
+  }
+}
+
+function snapshot(root: string, prefix = ''): Map<string, FileState> {
+  const files = new Map<string, FileState>()
+  if (!existsSync(root)) return files
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory() && IGNORED_DIRECTORIES.has(entry.name)) continue
+    if (entry.isFile() && IGNORED_SUFFIXES.some(suffix => entry.name.endsWith(suffix))) continue
+    const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    const fullPath = join(root, entry.name)
+    if (entry.isDirectory()) {
+      for (const [childPath, state] of snapshot(fullPath, path)) files.set(childPath, state)
+    } else if (entry.isFile()) {
+      const content = readFileSync(fullPath)
+      files.set(path, { content, hash: createHash('sha256').update(content).digest('hex') })
+    }
+  }
+  return files
+}
+
+interface FileChange {
+  path: string
+  before: FileState | undefined
+  after: FileState | undefined
+}
+
+function changedSet(before: FileSnapshot, after: FileSnapshot): FileChange[] {
+  const paths = [...new Set([...before.keys(), ...after.keys()])].sort()
+  return paths.flatMap((path) => {
+    const oldState = before.get(path)
+    const newState = after.get(path)
+    return oldState?.hash === newState?.hash ? [] : [{ path, before: oldState, after: newState }]
+  })
+}
+
+function rollback(root: string, before: FileSnapshot, changes: readonly { path: string }[]): void {
+  for (const { path } of changes) {
+    const target = resolve(root, path)
+    const rel = relative(root, target)
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) continue
+    const previous = before.get(path)
+    if (previous === undefined) {
+      if (existsSync(target)) unlinkSync(target)
+    } else {
+      mkdirSync(join(target, '..'), { recursive: true })
+      writeFileSync(target, previous.content)
+    }
+  }
+}
+
+async function runAcceptance(command: string, cwd: string, timeout: number): Promise<{ passed: boolean; output: string }> {
+  try {
+    const result = await runCommand(command, { cwd, timeout, windowsHide: true, maxBuffer: 1_000_000 })
+    return { passed: true, output: `${result.stdout}${result.stderr}`.trim().slice(-800) || '命令退出码为 0' }
+  } catch (error: unknown) {
+    const record = error !== null && typeof error === 'object' ? error as Record<string, unknown> : {}
+    const output = `${typeof record['stdout'] === 'string' ? record['stdout'] : ''}${typeof record['stderr'] === 'string' ? record['stderr'] : ''}`.trim()
+    return { passed: false, output: output.slice(-800) || messageOf(error).slice(0, 800) }
+  }
+}
+
+function completionMessage(
+  command: string,
+  changes: readonly { path: string; before: FileState | undefined; after: FileState | undefined }[],
+  output: readonly ContentBlock[],
+): string {
+  const reportLines = extractTextContent(output).trim().split(/\r?\n/)
+  const details = changes.length === 0
+    ? '<无文件变更>'
+    : changes.map((change) => {
+      const summary = reportLines.find(line => line.includes(change.path))
+      const status = change.before === undefined ? '新增' : change.after === undefined ? '删除' : '修改'
+      return `${change.path}：${summary ?? `${status}文件（详见小模型报告）`}`
+    }).join('\n')
+  const childText = extractTextContent(output).trim()
+  return [
+    '你声明的那段工作已经完成。',
+    `改动文件：${changes.map(change => change.path).join(', ') || '<无>'}`,
+    `验收：${command} → 通过`,
+    `每个文件的改动要点：\n${details}${childText === '' ? '' : `\n小模型报告：${childText.slice(0, 1000)}`}`,
+    '这段工作不要重复。你之前读过的这些文件内容已经过期，编辑前重新读取。',
+  ].join('\n')
+}
+
+function failureMessage(command: string, changes: readonly { path: string }[], output: string): string {
+  const paths = changes.map(change => change.path).join(', ') || '<无>'
+  return [
+    `你声明的那段工作没有做成，已回滚本次改动（${paths}）。`,
+    `验收：${command} → 未通过 + ${output.slice(-800) || '<无输出>'}`,
+    '现在由你自己来完成这段工作。',
+  ].join('\n')
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

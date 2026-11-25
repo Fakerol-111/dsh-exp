@@ -488,6 +488,7 @@
       "@deepseek-ai/dsh-credentials-local": ["./packages/credentials/credentials-local/src"],
       "@deepseek-ai/dsh-cua-bundle": ["./packages/experimental/cua-bundle/src"],
       "@deepseek-ai/dsh-cua-mcp": ["./packages/experimental/cua-mcp/src"],
+      "@deepseek-ai/dsh-decision-routing": ["./packages/experimental/decision-routing/src"],
       "@deepseek-ai/dsh-deepseek-auth": ["./packages/account/deepseek-auth/src"],
       "@deepseek-ai/dsh-deepseek-chat-import": ["./packages/experimental/deepseek-chat-import/src"],
       "@deepseek-ai/dsh-deepseek-llm-api-extensions": ["./packages/llm/deepseek-llm-api-extensions/src"],

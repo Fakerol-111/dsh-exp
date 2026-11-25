@@ -15,7 +15,7 @@ import type { Scoped } from '@deepseek-ai/dsh-scope'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
-import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
+import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType, IgnorableSessionEventMap } from './types.ts'
 import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
 import type { SessionSurface, SessionMessageProjection } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
@@ -518,9 +518,9 @@ export function pluginRecordOf(event: SessionEvent): PluginRecord | undefined {
 }
 
 /** Copy live append inputs before sequence assignment. */
-function snapshotAppend(
-  type: SessionEventType,
-  data: SessionEventMap[SessionEventType] | undefined,
+function snapshotAppend<T extends SessionEventType>(
+  type: T,
+  data: SessionEventMap[T] | undefined,
   opts: SurfaceIntent | undefined,
   subject: string,
 ) {
@@ -537,9 +537,20 @@ function snapshotAppend(
 }
 
 /** Construct and validate one live event from detached inputs. */
-function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq): SessionEvent {
+function createAppendEvent(
+  snapshot: ReturnType<typeof snapshotAppend>,
+  seq: SessionSeq,
+  ignorable = false,
+): SessionEvent {
   const { type, data, surface } = snapshot
-  const event = deepFreeze({ type, seq, time: Date.now(), data, ...surface } as SessionEvent)
+  const event = deepFreeze({
+    type,
+    seq,
+    time: Date.now(),
+    data,
+    ...surface,
+    ...ignorable ? { ignorable: true } : {},
+  } as SessionEvent)
   validateSessionEventData(event, `session event "${type}" at seq ${seq}`)
   return event
 }
@@ -866,6 +877,30 @@ export class Session {
     // Payload getters can detach the Session while the snapshots are read.
     const entry = this.publicationEntry()
     const event = createAppendEvent(snapshot, SessionSeq(this.log.length))
+    this.commit(event, entry)
+    return event
+  }
+
+  /**
+   * Append one informational, log-only event marked `ignorable: true`.
+   *
+   * Use only through an owning telemetry package's merge into
+   * {@link IgnorableSessionEventMap}. A reader that does not recognize the
+   * type may skip it without changing model history. The event cannot carry
+   * surface metadata and must be JSON-serializable.
+   * @param type - registered ignorable event type.
+   * @param data - event payload; snapshotted before commit.
+   * @returns the committed event.
+   * @throws when the Session cannot accept writes or the payload is not lossless JSON.
+   */
+  appendIgnorable<K extends SessionEventType>(
+    type: K,
+    data: K extends keyof IgnorableSessionEventMap ? SessionEventMap[K] : never,
+  ): SessionEvent {
+    this.publicationEntry()
+    const snapshot = snapshotAppend(type, data as SessionEventMap[K], undefined, `ignorable session event "${type}"`)
+    const entry = this.publicationEntry()
+    const event = createAppendEvent(snapshot, SessionSeq(this.log.length), true)
     this.commit(event, entry)
     return event
   }

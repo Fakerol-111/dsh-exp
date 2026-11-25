@@ -1,0 +1,46 @@
+{
+  "probe": "alibaba-decision-model-preview-minimal",
+  "scenario": "no-fit",
+  "capturedAt": "2026-11-20T03:43:13.732Z",
+  "endpoint": "https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+  "request": {
+    "model": "decision-model-preview",
+    "state": {
+      "task": "Fix a failing unit test in a small TypeScript package.",
+      "baseline": {
+        "provider": "example-provider",
+        "model": "example-model"
+      },
+      "candidates": [
+        {
+          "id": "candidate_1",
+          "provider": "example-provider",
+          "model": "example-stronger-model"
+        }
+      ],
+      "note": "This is synthetic probe data, not a user task."
+    },
+    "questions": {
+      "route_fit": {
+        "type": "noul",
+        "instructions": "Is this task about billing, refunds, or payment disputes?"
+      }
+    }
+  },
+  "httpStatus": 200,
+  "elapsedMs": 195.9003,
+  "response": {
+    "model": "decision-model-preview",
+    "request_id": "f903cf70-32a0-982f-9cc8-574809829254",
+    "answers": {
+      "route_fit": {
+        "type": "noul",
+        "noul": 0
+      }
+    },
+    "usage": {
+      "input_tokens": 85
+    },
+    "latency_ms": 58.5
+  }
+}

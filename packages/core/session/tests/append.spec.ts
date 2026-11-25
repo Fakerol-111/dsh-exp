@@ -4,6 +4,15 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, type SessionId, SessionSeq, type SessionEventInput } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
+declare module '@deepseek-ai/dsh-session/types' {
+  interface SessionEventMap {
+    'test/telemetry': { value: number }
+  }
+  interface IgnorableSessionEventMap {
+    'test/telemetry': true
+  }
+}
+
 function message(text: string) {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 }
@@ -26,6 +35,14 @@ describe('multiple Session appends', () => {
     const events = session.append([['user/message', next, old]])
     expect(events[0]?.data).toEqual(next)
     expect(session.deriveMessages()).toEqual([old.data, next])
+  })
+
+  it('appends registered ignorable telemetry without a model surface', () => {
+    const session = Session.create(brandString<SessionId>('ignorable-append'))
+    const event = session.appendIgnorable('test/telemetry', { value: 1 })
+    expect(event).toMatchObject({ type: 'test/telemetry', seq: 0, ignorable: true, data: { value: 1 } })
+    expect(session.deriveMessages()).toEqual([])
+    expect(session.eventAt(SessionSeq(0))).toEqual(event)
   })
 
   it('leaves the log unchanged for empty input and accepts a single array member', () => {

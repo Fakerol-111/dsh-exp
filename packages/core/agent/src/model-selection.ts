@@ -3,7 +3,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Model, AgentOptions, PreStepDecision } from './runtime-types.ts'
-import type { ModelSelection } from './types.ts'
+import type { ModelSelection, ModelSelectionSource } from './types.ts'
 import { boundContextSummary, createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/types'
@@ -21,6 +21,8 @@ export interface ModelSelectionProjectionState {
   readonly lastUsed: ModelSelection | null
   /** Later recorded selection not yet used by a matching model request. */
   readonly pending: ModelSelection | null
+  /** Source of the latest recorded selection; null while live options supply the route. */
+  readonly source: ModelSelectionSource | null
 }
 
 /**
@@ -66,27 +68,41 @@ const selectionSchema = z.object({
   reasoningEffort: z.string().min(1).transform(brandString<ReasoningEffortId>).exactOptional(),
 }).nullable()
 
+const sourceSchema = z.enum(['manual', 'configured', 'automatic']).nullable()
+
+/** Detach the selection fields from a recorded event, dropping its source marker. */
+function selectionOfRecord(data: ModelSelection): ModelSelection {
+  return toSelection(data.provider, data.model, data.reasoningEffort)
+}
+
 /**
  * Session selection fold: recorded selections become
  * the pending choice, and each request header retires a matching one.
+ * The latest recorded source survives request headers because a request
+ * records what ran, not who chose it.
  */
 export const modelSelectionProjectionDefinition: Required<ProjectionDefinition<'modelSelection', ModelSelectionProjectionState>> = {
   key: 'modelSelection',
-  stateVersion: 3,
-  stateSchema: z.object({ lastUsed: selectionSchema, pending: selectionSchema }),
-  init: () => ({ lastUsed: null, pending: null }),
+  stateVersion: 4,
+  stateSchema: z.object({ lastUsed: selectionSchema, pending: selectionSchema, source: sourceSchema }),
+  init: () => ({ lastUsed: null, pending: null, source: null }),
   apply: (state, event) => {
     if (event.type === 'model/selection') {
-      return sameModelSelection(state.pending, event.data) ? state : { ...state, pending: event.data }
+      // A record written before sources existed stays locked: absent means manual.
+      const source: ModelSelectionSource = event.data.source ?? 'manual'
+      const selection = selectionOfRecord(event.data)
+      return sameModelSelection(state.pending, selection) && state.source === source
+        ? state
+        : { ...state, pending: selection, source }
     }
     if (event.type !== 'request/header') return state
     const lastUsed = selectionOfHeader(event.data.header)
     const pending = sameModelSelection(state.pending, lastUsed) ? null : state.pending
-    return sameModelSelection(state.lastUsed, lastUsed) && pending === state.pending ? state : { lastUsed, pending }
+    return sameModelSelection(state.lastUsed, lastUsed) && pending === state.pending ? state : { lastUsed, pending, source: state.source }
   },
   wire: {
-    viewSchema: z.object({ lastUsed: selectionSchema, next: selectionSchema }),
-    view: state => ({ lastUsed: state.lastUsed, next: state.pending ?? state.lastUsed }),
+    viewSchema: z.object({ lastUsed: selectionSchema, next: selectionSchema, source: sourceSchema }),
+    view: state => ({ lastUsed: state.lastUsed, next: state.pending ?? state.lastUsed, source: state.source }),
   },
 }
 
@@ -110,9 +126,26 @@ export class AgentModel implements Model {
     return provider && model ? toSelection(provider, model, reasoningEffort) : undefined
   }
 
-  select(selection: Readonly<ModelSelection>): void {
-    if (sameModelSelection(this.recordedSelection(), selection)) return
-    this.session.append('model/selection', toSelection(selection.provider, selection.model, selection.reasoningEffort))
+  /**
+   * Source of the latest recorded selection.
+   * @returns the recorded source, or null while only live options supply the route.
+   */
+  selectionSource(): ModelSelectionSource | null {
+    return this.readState().source
+  }
+
+  select(selection: Readonly<ModelSelection>, options: { source?: ModelSelectionSource } = {}): void {
+    const state = this.readState()
+    const source = options.source ?? 'manual'
+    // A host-configured restore never replaces a manual user choice. An
+    // `automatic` write is the user's explicit release, so it may replace it.
+    if (source === 'configured' && state.source === 'manual') return
+    const recorded = this.recordedSelection()
+    if (sameModelSelection(recorded, selection) && state.source === source) return
+    this.session.append('model/selection', {
+      ...toSelection(selection.provider, selection.model, selection.reasoningEffort),
+      source,
+    })
   }
 
   private recordedSelection(): ModelSelection | null {

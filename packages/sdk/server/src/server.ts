@@ -628,7 +628,9 @@ export class HarnessSdkJsonRpcServer {
           && previous.reasoningEffort !== undefined) {
           selection.reasoningEffort = previous.reasoningEffort
         }
-        agent.model.select(selection)
+        // The initialized route is a config default; a manual lock in the
+        // resumed Session stays authoritative.
+        agent.model.select(selection, { source: 'configured' })
       },
     }) : this.ctx.agents.create({
       sessionId: brandString<SessionId>(sessionId),

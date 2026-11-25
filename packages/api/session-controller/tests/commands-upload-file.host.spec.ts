@@ -625,7 +625,7 @@ describe('Session file uploads', () => {
     expect(followup).toHaveBeenCalledOnce()
   })
 
-  it('acknowledges acceptance when concurrent preparation fails after another call accepts', async () => {
+  it('accepts the queued retry after a concurrent preparation fails', async () => {
     const { ctx, controller, followup } = await uploadHarness()
     const entered = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
@@ -635,15 +635,17 @@ describe('Session file uploads', () => {
       throw new Error('preparation failed')
     })
     const request = promptRequest([{ type: 'text', text: 'once' }])
-    const prompting = controller.prompt(request, USER_SOURCE)
+    const first = controller.prompt(request, USER_SOURCE)
+    await entered.promise
+    // The retry prepares alongside the in-flight call but commits after it.
+    const retry = controller.prompt(request, USER_SOURCE)
     onTestFinished(async () => {
       release.resolve(undefined)
-      await Promise.allSettled([prompting])
+      await Promise.allSettled([first, retry])
     })
-    await entered.promise
-    await expect(controller.prompt(request, USER_SOURCE)).resolves.toEqual({ accepted: true })
     release.resolve(undefined)
-    await expect(prompting).resolves.toEqual({ accepted: true })
+    await expect(first).rejects.toMatchObject({ code: 'session/agent-busy' })
+    await expect(retry).resolves.toEqual({ accepted: true })
     expect(followup).toHaveBeenCalledOnce()
   })
 

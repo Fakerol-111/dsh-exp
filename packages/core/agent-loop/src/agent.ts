@@ -17,6 +17,8 @@ import type {
   InboxState,
   PreStepDecision,
   RequestErrorAction,
+  StepAdmissionLease,
+  StepAdmissionUpdate,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
@@ -62,6 +64,12 @@ type Phase =
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
 
+/** A request config resolved for a step and the adapter bound for it. */
+interface PreparedRequest {
+  readonly config: LlmCallConfig
+  readonly preparedCall?: PreparedLlmCall
+}
+
 type PreparedStep =
   | { kind: 'reject' }
   | {
@@ -72,6 +80,12 @@ type PreparedStep =
     selection: Readonly<ModelSelection>
     /** Admission shared by the step's declarations and dispatch; the turn disposes it after the step. */
     toolSet: ResolvedToolSet
+    /**
+     * Request resolved for a selection that differs from the step's baseline.
+     * Its config already ran through `agent/request` and its adapter is bound,
+     * so the first attempt dispatches it without re-preparing.
+     */
+    request?: PreparedRequest
   }
 
 /** Remove adapter-derived values before plugins propose the next request config. */
@@ -81,6 +95,45 @@ function requestProposal(header: EpochHeader): LlmCallConfig {
   if (header.adapterDefaults.reasoningEffort === true) delete proposal.reasoningEffort
   if (header.adapterDefaults.maxTokens === true) delete proposal.maxTokens
   return proposal
+}
+
+/** Compare the complete route identity a step fixes. */
+function sameRoute(left: Readonly<ModelSelection>, right: Readonly<ModelSelection>): boolean {
+  return left.provider === right.provider
+    && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort
+}
+
+/**
+ * Settle one preparation when its admission budget may abort first. A result
+ * that arrives after the abort is absorbed: it was never dispatched, so a late
+ * adapter completion must not surface or replace the timeout path.
+ */
+function settleWithinBudget<T>(work: Promise<T>, budget: AbortSignal): Promise<T> {
+  if (budget.aborted) {
+    void work.then(() => {}, () => {})
+    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the budget's abort reason.
+    return Promise.reject(budget.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the budget's abort reason.
+    const onAbort = (): void => {
+      void work.then(() => {}, () => {})
+      reject(budget.reason)
+    }
+    budget.addEventListener('abort', onAbort, { once: true })
+    void work.then(
+      (value) => {
+        budget.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        budget.removeEventListener('abort', onAbort)
+        // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Adapter rejections may carry non-Error values.
+        reject(error)
+      },
+    )
+  })
 }
 
 /**
@@ -291,10 +344,21 @@ export class ReactLoopAgent implements Agent {
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
     const signal = this.phase.abort.signal
     const claimed = this.inbox.claim(target, position.turn)
-    const selection = this.model.current()
-    if (selection === undefined) {
+    const baseline = this.model.current()
+    if (baseline === undefined) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
     }
+    const proposed = await this.dispatch.waterfall(
+      'agent/resolve-step-model', { messages: claimed, ...position, signal, modelSelection: baseline },
+      () => Promise.resolve(baseline),
+    )
+    signal.throwIfAborted()
+    // A changed route binds and proves its adapter before tools, prompt, or
+    // step admission commit anything; a target that cannot prepare asks its
+    // resolver for a safe fallback instead of escaping the turn later.
+    const admitted = await this.admitStepSelection(position, baseline, proposed, claimed, signal)
+    signal.throwIfAborted()
+    const selection = admitted.selection
     const toolSet = await this.loopCtx.tools.resolve({ agent: this, modelSelection: selection, signal })
     try {
       const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolSet })
@@ -315,9 +379,237 @@ export class ReactLoopAgent implements Agent {
         toolSet.dispose()
         return decision
       }
-      return { ...decision, assembly, selection, toolSet }
+      return {
+        ...decision,
+        assembly,
+        selection,
+        toolSet,
+        ...admitted.request === undefined ? {} : { request: admitted.request },
+      }
     } catch (error: unknown) {
       toolSet.dispose()
+      throw error
+    }
+  }
+
+  /**
+   * Bind the adapter for a step selection that changes the baseline route,
+   * before tools, prompt assembly, `agent/pre-step`, or `step/start`.
+   *
+   * The final request config is resolved through `agent/request` under the
+   * admission lease's signal, so the preparation that proves this target
+   * carries exactly what the step would dispatch and shares any routing
+   * deadline. After preparation settles, the lease re-reads the owner's
+   * Session identity and selection revision: a manual reselect discards the
+   * prepared call and re-derives the final config for that selection.
+   *
+   * A failed or timed-out preparation dispatches `agent/step-model-fallback`;
+   * without a distinct fallback selection the original failure stays terminal.
+   * The fallback re-derives its own request config from its own seed under the
+   * turn signal, so no control from the failed target reaches the route the
+   * step dispatches and an expired routing budget cannot block the safe
+   * continuation. It is prepared once, and a failure after any dispatch is
+   * never replayed here.
+   * @param position - the step this preparation admits.
+   * @param baseline - selection captured before `agent/resolve-step-model`.
+   * @param selection - selection resolved for the step.
+   * @param messages - messages claimed for the step.
+   * @param signal - the turn's cancellation signal.
+   * @returns the selection the step must use and any request already bound for it.
+   */
+  private async admitStepSelection(
+    position: { turn: number; step: number },
+    baseline: Readonly<ModelSelection>,
+    selection: Readonly<ModelSelection>,
+    messages: readonly UserMessage[],
+    signal: AbortSignal,
+  ): Promise<{ selection: Readonly<ModelSelection>; request?: PreparedRequest }> {
+    if (selection.provider === baseline.provider && selection.model === baseline.model) {
+      return { selection }
+    }
+    const lease = await this.admissionLease(position, baseline, selection, messages, signal)
+    try {
+      let chosen = selection
+      while (true) {
+        signal.throwIfAborted()
+        let config: LlmCallConfig
+        try {
+          config = await this.proposeRequestConfig(position.turn, position.step, chosen, signal, lease.signal)
+        } catch (error: unknown) {
+          // External cancellation keeps its original reason.
+          signal.throwIfAborted()
+          // A config that violates the fixed route is a listener contract
+          // error, not a budget expiry, so it stays outside the fallback.
+          if (!lease.signal.aborted) throw error
+          return await this.fallbackAdmission(
+            position, baseline, chosen, messages, signal, 'prepare_timeout', error,
+          )
+        }
+        let request: PreparedRequest
+        try {
+          request = await this.bindRequest(config, signal, lease.signal)
+        } catch (error: unknown) {
+          signal.throwIfAborted()
+          const reason = lease.signal.aborted ? 'prepare_timeout' : 'prepare_failed'
+          return await this.fallbackAdmission(position, baseline, chosen, messages, signal, reason, error)
+        }
+        const update: StepAdmissionUpdate = lease.revalidate?.(chosen) ?? { kind: 'current' }
+        if (update.kind === 'current') {
+          signal.throwIfAborted()
+          return { selection: chosen, request }
+        }
+        if (update.kind === 'stale') {
+          signal.throwIfAborted()
+          throw new Error(`agent "${this.id}": step ${position.turn}/${position.step} admission is stale`)
+        }
+        // The owner selected another value while this call prepared. The old
+        // prepared call was never dispatched; discard it and bind the new one
+        // under the same budget.
+        chosen = update.selection
+      }
+    } finally {
+      lease.release()
+    }
+  }
+
+  /**
+   * Claim the cancellation budget that bounds this changed route's admission.
+   * @param position - the step this preparation admits.
+   * @param baseline - selection captured before `agent/resolve-step-model`.
+   * @param selection - selection resolved for the step.
+   * @param messages - messages claimed for the step.
+   * @param signal - the turn's cancellation signal.
+   * @returns the lease the loop uses and releases.
+   */
+  private async admissionLease(
+    position: { turn: number; step: number },
+    baseline: Readonly<ModelSelection>,
+    selection: Readonly<ModelSelection>,
+    messages: readonly UserMessage[],
+    signal: AbortSignal,
+  ): Promise<StepAdmissionLease> {
+    const lease = await this.dispatch.waterfall(
+      'agent/step-model-admission', {
+        messages: [...messages],
+        turn: position.turn,
+        step: position.step,
+        signal,
+        modelSelection: selection,
+        baseline,
+      },
+      (): Promise<StepAdmissionLease> => Promise.resolve({ signal, release: () => {} }),
+    )
+    signal.throwIfAborted()
+    return lease
+  }
+
+  /**
+   * Dispatch the safe fallback for a preparation that failed or spent its
+   * admission budget, then derive and bind the fallback route's own request.
+   * @param position - the step this preparation admits.
+   * @param baseline - the step's baseline selection.
+   * @param selection - the selection whose preparation failed.
+   * @param messages - messages claimed for the step.
+   * @param signal - the turn's cancellation signal; the HTTP or routing budget is already spent.
+   * @param reason - whether preparation failed or the shared budget expired.
+   * @param cause - the original failure to keep when no distinct fallback exists.
+   * @returns the fallback selection and its request.
+   */
+  private async fallbackAdmission(
+    position: { turn: number; step: number },
+    baseline: Readonly<ModelSelection>,
+    selection: Readonly<ModelSelection>,
+    messages: readonly UserMessage[],
+    signal: AbortSignal,
+    reason: 'prepare_failed' | 'prepare_timeout',
+    cause: unknown,
+  ): Promise<{ selection: Readonly<ModelSelection>; request?: PreparedRequest }> {
+    const fallback = await this.dispatch.waterfall(
+      'agent/step-model-fallback', {
+        messages: [...messages],
+        turn: position.turn,
+        step: position.step,
+        signal,
+        modelSelection: selection,
+        baseline,
+        reason,
+      },
+      () => Promise.resolve<Readonly<ModelSelection> | undefined>(undefined),
+    )
+    signal.throwIfAborted()
+    // A timeout with no owning fallback still continues on the route the step
+    // would have used without routing; a plain failure stays terminal unless a
+    // listener supplies a distinct selection.
+    const next = fallback ?? (reason === 'prepare_timeout' ? baseline : undefined)
+    if (next === undefined || sameRoute(next, selection)) throw cause
+    try {
+      // The fallback's seed config carries only its own route and the controls
+      // previously logged for the step's baseline route.
+      const config = await this.proposeRequestConfig(position.turn, position.step, next, signal)
+      signal.throwIfAborted()
+      return { selection: next, request: await this.bindRequest(config, signal) }
+    } catch (fallbackError: unknown) {
+      signal.throwIfAborted()
+      throw fallbackError
+    }
+  }
+
+  /**
+   * Resolve the call config `agent/request` proposes for one selection and
+   * enforce the route a step already fixed.
+   * @param turn - the open turn number.
+   * @param step - the step whose request this is.
+   * @param selection - the selection the step must use.
+   * @param signal - the turn's cancellation signal.
+   * @param budget - an admission budget that may abort the waterfall first.
+   * @returns the final config the request will dispatch.
+   */
+  private async proposeRequestConfig(
+    turn: number,
+    step: number,
+    selection: Readonly<ModelSelection>,
+    signal: AbortSignal,
+    budget?: AbortSignal,
+  ): Promise<LlmCallConfig> {
+    signal.throwIfAborted()
+    budget?.throwIfAborted()
+    const seedConfig = this.seedRequestConfig(selection)
+    const work = this.dispatch.waterfall(
+      'agent/request', { turn, step, signal: budget ?? signal },
+      () => Promise.resolve(seedConfig),
+    )
+    const proposedConfig = budget === undefined ? await work : await settleWithinBudget(work, budget)
+    ;(budget ?? signal).throwIfAborted()
+    if (proposedConfig.provider !== selection.provider || proposedConfig.model !== selection.model) {
+      throw new Error(`agent "${this.id}": agent/request proposed "${proposedConfig.provider}/${proposedConfig.model}" after step preparation fixed "${selection.provider}/${selection.model}"; use agent.model.select() before step preparation`)
+    }
+    if (proposedConfig.reasoningEffort !== selection.reasoningEffort) {
+      throw new Error(`agent "${this.id}": agent/request proposed reasoning effort "${proposedConfig.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${selection.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`)
+    }
+    return proposedConfig
+  }
+
+  /**
+   * Prepare the final config a request would dispatch, tolerating a route that
+   * middleware may still serve without a registered adapter.
+   * @param config - the config resolved for this request.
+   * @param signal - the turn's cancellation signal.
+   * @param budget - an admission budget that may abort preparation first.
+   * @returns the bound call, or the config alone when no adapter is registered.
+   */
+  private async bindRequest(
+    config: LlmCallConfig,
+    signal: AbortSignal,
+    budget?: AbortSignal,
+  ): Promise<PreparedRequest> {
+    signal.throwIfAborted()
+    budget?.throwIfAborted()
+    const work = this.loopCtx.llm.prepareCall(config, budget ?? signal)
+    try {
+      const preparedCall = budget === undefined ? await work : await settleWithinBudget(work, budget)
+      return { config: preparedCall.config, preparedCall }
+    } catch (error: unknown) {
+      if (error instanceof LlmError && error.code === 'NO_ADAPTER') return { config }
       throw error
     }
   }
@@ -446,9 +738,15 @@ export class ReactLoopAgent implements Agent {
 
     const { assembly } = decision
     const renderedPrompt = renderPrompt(assembly)
+    // A switched selection already resolved and bound its final request during
+    // admission; only later attempts (and the baseline route) prepare here.
+    let admittedRequest = decision.request
     let firstAttempt = true
     while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+      const { config, preparedCall } = firstAttempt && admittedRequest !== undefined
+        ? admittedRequest
+        : await this.prepareRequest(turn, step, decision.selection, signal)
+      admittedRequest = undefined
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection,
       })
@@ -615,47 +913,46 @@ export class ReactLoopAgent implements Agent {
     }
   }
 
-  /** Resolve request config for the step's selection and bind its adapter before admitting model-visible input. */
+  /**
+   * Resolve an attempt's final request config through `agent/request` and bind
+   * its adapter. This runs after admission for the baseline route and for
+   * retries; a failure here is terminal because a request may already have
+   * been dispatched.
+   * @param turn - the open turn number.
+   * @param step - the step whose request this is.
+   * @param selection - the selection the step must use.
+   * @param signal - the turn's cancellation signal.
+   * @returns the config to dispatch and its bound call, when an adapter exists.
+   */
   private async prepareRequest(
     turn: number,
     step: number,
     selection: Readonly<ModelSelection>,
     signal: AbortSignal,
-  ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
-    const { session } = this
+  ): Promise<PreparedRequest> {
+    const proposedConfig = await this.proposeRequestConfig(turn, step, selection, signal)
+    const request = await this.bindRequest(proposedConfig, signal)
+    signal.throwIfAborted()
+    return request
+  }
 
+  /**
+   * Build the pre-replacement request config for one step selection: the
+   * previous header's controls or the instance's output cap, with the
+   * selection's complete route.
+   * @param selection - the step's resolved selection.
+   * @returns a detached, frozen config for `agent/request` and `prepareCall()`.
+   */
+  private seedRequestConfig(selection: Readonly<ModelSelection>): LlmCallConfig {
+    const maxTokens = this.options.maxTokens
     // A loop instance seeds output controls from its options until it logs its
     // own header; later steps re-resolve marked defaults.
-    const maxTokens = this.options.maxTokens
     const persisted: Partial<LlmCallConfig> = this.requestHeaderLogged
       // oxlint-disable-next-line typescript/no-non-null-assertion -- the instance logged the header it now folds
-      ? requestProposal(session.requestHeader()!)
+      ? requestProposal(this.session.requestHeader()!)
       : maxTokens === undefined ? {} : { maxTokens }
     const { provider: _provider, model: _model, reasoningEffort: _effort, ...controls } = persisted
-    const seedConfig = deepFreeze(structuredClone({ ...controls, ...selection }))
-    const proposedConfig = await this.dispatch.waterfall(
-      'agent/request', { turn, step, signal },
-      () => Promise.resolve(seedConfig),
-    )
-    signal.throwIfAborted()
-    if (proposedConfig.provider !== selection.provider || proposedConfig.model !== selection.model) {
-      throw new Error(`agent "${this.id}": agent/request proposed "${proposedConfig.provider}/${proposedConfig.model}" after step preparation fixed "${selection.provider}/${selection.model}"; use agent.model.select() before step preparation`)
-    }
-    if (proposedConfig.reasoningEffort !== selection.reasoningEffort) {
-      throw new Error(`agent "${this.id}": agent/request proposed reasoning effort "${proposedConfig.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${selection.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`)
-    }
-    let config: LlmCallConfig
-    let preparedCall: PreparedLlmCall | undefined
-    try {
-      preparedCall = await this.loopCtx.llm.prepareCall(proposedConfig, signal)
-      config = preparedCall.config
-    } catch (error: unknown) {
-      // Middleware may serve an unregistered route; terminal dispatch still requires an adapter.
-      if (!(error instanceof LlmError) || error.code !== 'NO_ADAPTER') throw error
-      config = proposedConfig
-    }
-    signal.throwIfAborted()
-    return { config, ...preparedCall === undefined ? {} : { preparedCall } }
+    return deepFreeze(structuredClone({ ...controls, ...selection }))
   }
 
   /** Log the resolved envelope and derive a frozen request from the admitted surface. */

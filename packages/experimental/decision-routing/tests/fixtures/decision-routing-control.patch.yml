@@ -1,0 +1,30 @@
+# Control overlay for the off-mode baseline comparison: the same headless
+# composition without the Decision routing plugin.
+
+- id: headless-startup
+  disabled: true
+
+- id: headless-runner
+  config:
+    task: !!js process.env.DECISION_ROUTING_TASK ?? 'do the thing'
+
+- id: agent-default-model
+  config:
+    provider: decision-routing-test
+    model: baseline-model
+    reasoningEffort: max
+
+- id: session-title-llm
+  disabled: true
+
+- id: compaction-basic
+  disabled: true
+
+- id: session-persistence-jsonl
+  config:
+    root: './.sessions'
+    compression: none
+
+- insert:
+    - id: decision-routing-mock-llm
+      name: './mock-llm.ts'

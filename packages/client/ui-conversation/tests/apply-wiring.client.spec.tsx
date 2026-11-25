@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
+import { provideConversationResources } from './resource-services.client.ts'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -16,6 +17,7 @@ const SID = 'session-1' as SessionId
 
 async function bench(options: { declareConversation?: boolean } = {}) {
   const runtime = await SlotTestRuntime.create()
+  provideConversationResources(runtime)
   const developerTools = createSnapshotStore(true)
   runtime.ctx.provide('uiWorkspace', {
     openWorkspace: vi.fn(async (_workspaceId: unknown, beforeOpen: (id: SessionId) => void) => {

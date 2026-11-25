@@ -1,0 +1,63 @@
+{
+  "probe": "alibaba-decision-model-preview-minimal",
+  "scenario": "success",
+  "capturedAt": "2026-11-20T03:42:20.184Z",
+  "endpoint": "https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+  "request": {
+    "model": "decision-model-preview",
+    "state": {
+      "task": "Fix a failing unit test in a small TypeScript package.",
+      "baseline": {
+        "provider": "example-provider",
+        "model": "example-model"
+      },
+      "candidates": [
+        {
+          "id": "candidate_1",
+          "provider": "example-provider",
+          "model": "example-stronger-model"
+        }
+      ],
+      "note": "This is synthetic probe data, not a user task."
+    },
+    "questions": {
+      "effort": {
+        "type": "choice",
+        "instructions": "Which reasoning effort best fits the current step?",
+        "criteria": {
+          "off": "No additional reasoning is needed.",
+          "low": "A small amount of reasoning is enough.",
+          "high": "Use the normal level of reasoning.",
+          "max": "Use the deepest reasoning available."
+        }
+      },
+      "route": {
+        "type": "choice",
+        "instructions": "Which configured route should continue this task?",
+        "criteria": {
+          "current": "Keep the current model.",
+          "candidate_1": "Switch to candidate_1."
+        }
+      },
+      "route_fit": {
+        "type": "noul",
+        "instructions": "Does at least one configured candidate fit this task?",
+        "criteria": {
+          "true": "At least one candidate is suitable.",
+          "false": "No candidate is suitable."
+        }
+      }
+    }
+  },
+  "httpStatus": 401,
+  "elapsedMs": 153.8468,
+  "response": {
+    "error": {
+      "message": "Invalid API-key provided. For details, see: https://help.aliyun.com/zh/model-studio/error-code#apikey-error",
+      "id": "b55d7cab-e5dc-90ba-9c94-66477340defe",
+      "type": "invalid_request_error",
+      "code": "invalid_api_key"
+    }
+  },
+  "error": "HTTP 401"
+}

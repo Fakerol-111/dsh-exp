@@ -7,3 +7,9 @@
 export type * from './projection.ts'
 export { deriveTurnTokenUsage } from './turn-usage.ts'
 export type { TurnTokenUsage, TurnTokenUsageRoute } from './turn-usage.ts'
+export type {
+  ConversationModelUsage,
+  ConversationUsage,
+  ConversationUsageChild,
+  ConversationUsageTotals,
+} from './conversation-usage-types.ts'

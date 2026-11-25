@@ -1,0 +1,17 @@
+{
+  "probe": "alibaba-decision-model-preview-minimal",
+  "scenario": "invalid",
+  "capturedAt": "2026-11-20T03:42:19.391Z",
+  "endpoint": "https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+  "request": {
+    "model": "decision-model-preview"
+  },
+  "httpStatus": 400,
+  "elapsedMs": 182.9021,
+  "response": {
+    "code": "InvalidParameter",
+    "message": "<400> InternalError.Algo.InvalidParameter: invalid SystemOne request: Field required: state & Field required: questions",
+    "request_id": "c0c1bc15-5731-9c1c-aba6-6401b8d04612"
+  },
+  "error": "HTTP 400"
+}

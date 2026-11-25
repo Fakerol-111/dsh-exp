@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
+import { provideConversationResources } from './resource-services.client.ts'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import { render, cleanup } from '@testing-library/react'
 import { $getRoot, $isTextNode, PASTE_COMMAND } from 'lexical'
@@ -54,6 +55,7 @@ function sessionFakeFor() {
 
 async function bench(renderQuote = false) {
   const runtime = await SlotTestRuntime.create()
+  provideConversationResources(runtime)
   const rootUpload = vi.fn(() => Promise.resolve({
     ok: true as const,
     value: {

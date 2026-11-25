@@ -13,7 +13,7 @@ afterEach(cleanup)
 
 function setup(autoFocus = true) {
   const directory = createSnapshotStore<ModelDirectoryState>({
-    current: { provider: 'fixture', model: 'fixture' }, routable: true,
+    current: { provider: 'fixture', model: 'fixture' }, source: null, routable: true,
     groups: [{ id: 'fixture', name: 'Fixture', models: [{ id: 'fixture', name: 'Fixture' }] }],
     failures: [], status: 'ready', pending: null, error: null,
   })

@@ -1,0 +1,55 @@
+{
+  "probe": "alibaba-decision-model-preview-minimal",
+  "scenario": "keep-current-multi",
+  "capturedAt": "2026-11-20T03:46:06.516Z",
+  "endpoint": "https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+  "request": {
+    "model": "decision-model-preview",
+    "state": {
+      "task": "Fix a failing unit test in a small TypeScript package.",
+      "baseline": {
+        "provider": "example-provider",
+        "model": "example-model"
+      },
+      "candidates": [
+        {
+          "id": "candidate_1",
+          "provider": "example-provider",
+          "model": "example-stronger-model"
+        }
+      ],
+      "note": "This is synthetic probe data, not a user task."
+    },
+    "questions": {
+      "route": {
+        "type": "choice",
+        "instructions": "For this synthetic probe, keep the current model; do not switch.",
+        "criteria": {
+          "current": "Keep the current model.",
+          "candidate_1": "Switch to candidate_1."
+        }
+      }
+    }
+  },
+  "httpStatus": 200,
+  "elapsedMs": 184.15019999999998,
+  "response": {
+    "model": "decision-model-preview",
+    "request_id": "c25d6f87-21ab-97f5-9457-18e857738343",
+    "answers": {
+      "route": {
+        "type": "choice",
+        "choice": "current",
+        "confidence": 0.81,
+        "probabilities": {
+          "current": 0.91,
+          "candidate_1": 0.09
+        }
+      }
+    },
+    "usage": {
+      "input_tokens": 102
+    },
+    "latency_ms": 40.3
+  }
+}

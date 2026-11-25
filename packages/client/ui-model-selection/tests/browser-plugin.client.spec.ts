@@ -93,7 +93,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
         },
       })
     },
-    selectModel: (payload: { sessionId: SessionId; provider: string; model: string; reasoningEffort?: string }) => {
+    selectModel: (payload: { sessionId: SessionId; provider: string; model: string; reasoningEffort?: string; source?: 'manual' | 'automatic' }) => {
       calls.select += 1
       if (selectionFailure !== undefined) return Promise.resolve({ ok: false as const, error: selectionFailure })
       selected = {
@@ -103,7 +103,11 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
           ? {}
           : { reasoningEffort: brandString<ReasoningEffortId>(payload.reasoningEffort) },
       }
-      projections.get(payload.sessionId)?.set({ lastUsed: null, next: selected })
+      projections.get(payload.sessionId)?.set({
+        lastUsed: null,
+        next: selected,
+        source: payload.source ?? 'manual',
+      })
       return Promise.resolve({ ok: true as const, value: { selected } })
     },
   }
@@ -168,6 +172,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     const projection = createSnapshotStore<ModelSelectionProjection | undefined>({
       lastUsed: null,
       next: null,
+      source: null,
     })
     projections.set(id, projection)
     const binding = {
@@ -267,6 +272,22 @@ describe('ui-model-selection dual entry', () => {
     } finally {
       await b.ctx.fiber.dispose()
     }
+  })
+
+  it('releases a manual lock from the popup and sends the automatic source', async () => {
+    const b = await bench()
+    b.mint('s1')
+    const current = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }
+    b.setProjected(sid('s1'), { lastUsed: null, next: current, source: 'manual' })
+    const options = await b.popup().options(projection('s1'), new AbortController().signal)
+    const automatic = options.find(option => option.label === zh['option.automatic'])
+    expect(automatic).toBeDefined()
+    await b.popup().onSelect(automatic!, projection('s1'))
+    const directory = b.ctx.modelDirectories.directoryFor(sid('s1'))
+    expect(directory.store.getSnapshot().source).toBe('automatic')
+    // A released selection no longer shows the release row.
+    const after = await b.popup().options(projection('s1'), new AbortController().signal)
+    expect(after.some(option => option.label === zh['option.automatic'])).toBe(false)
   })
 
   it('a seat selection is the current the popup marks active next — one shared state', async () => {
@@ -424,6 +445,7 @@ describe('ui-model-selection dual entry', () => {
     b.setProjected(sid('s1'), {
       lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
       next: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+      source: 'manual',
     })
     expect(face.directory.getSnapshot()).toMatchObject({
       current: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
@@ -482,7 +504,8 @@ describe('ui-model-selection dual entry', () => {
       const existing = b.ctx.modelDirectories.directoryFor(sid('existing'))
       await existing.load()
       b.setProjected(sid('existing'), { lastUsed: null,
-        next: { provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: brandString<ReasoningEffortId>('high') } })
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: brandString<ReasoningEffortId>('high') },
+        source: 'manual' })
       b.setRoutable(false)
       b.remote.emit('settings/document-updated', ['llm-deepseek', 1])
       expect(existing.store.getSnapshot().retainedEffort).toBe('High')
@@ -530,7 +553,7 @@ describe('ui-model-selection dual entry', () => {
     b.mint('s1')
     const face = b.seat().inject!(sid('s1'))
     const intended = { provider: 'deepseek-official', model: 'unlisted' }
-    b.setProjected(sid('s1'), { lastUsed: intended, next: intended })
+    b.setProjected(sid('s1'), { lastUsed: intended, next: intended, source: 'manual' })
     await vi.waitFor(() => { expect(face.directory.getSnapshot().status).toBe('ready') })
     expect(face.directory.getSnapshot().current).toEqual(intended)
     expect(b.blockOf('s1')).toBeUndefined()

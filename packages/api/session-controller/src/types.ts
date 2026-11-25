@@ -9,6 +9,9 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { LlmModelBadge, TextBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
+import type {
+  ConversationUsage, DecisionTelemetryRecord, TaskRunTiming,
+} from '@deepseek-ai/dsh-token-meter/client'
 import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -279,6 +282,13 @@ export interface SessionCreateValue {
 /** Session model-selection request. */
 export interface SessionSelectModelRequest extends ModelSelection {
   readonly sessionId: SessionId
+  /**
+   * Who records the selection. `manual` (default) is a user choice that locks
+   * the selection; `automatic` is the user explicitly releasing that lock so
+   * routing may switch later. `configured` restores stay host-owned and are
+   * never accepted from this request.
+   */
+  readonly source?: 'manual' | 'automatic'
 }
 
 /** Accepted model selection after Host resolution. */
@@ -615,6 +625,33 @@ export interface SessionState {
 /** Session identity for a passive state read or subscription. */
 export interface SessionStateRequest {
   readonly sessionId: SessionId
+}
+
+/** Request for one conversation's token usage and task timing. */
+export interface SessionConversationTelemetryRequest {
+  /** Root conversation Session; delegated subagent children join it, ordinary forks do not. */
+  readonly sessionId: SessionId
+}
+
+/**
+ * One conversation root's model usage, task runs, and Decision diagnostics.
+ * Usage rows are split by the provider/model that actually ran, with root and
+ * delegated descendants kept apart; a fork prefix is never billed twice.
+ */
+export interface SessionConversationTelemetryValue {
+  readonly sessionId: SessionId
+  /** Root Session seq covered by the usage and timing reads. */
+  readonly asOfSeq: number
+  readonly usage: ConversationUsage
+  readonly taskRuns: readonly TaskRunTiming[]
+  /** Persisted Decision records for this root, including shadow calls. */
+  readonly decisions: readonly DecisionTelemetryRecord[]
+}
+
+/** Complete conversation telemetry snapshot; each frame replaces the prior value. */
+export interface SessionConversationTelemetryFrame {
+  readonly type: 'snapshot'
+  readonly value: SessionConversationTelemetryValue
 }
 
 /** Wait bounds and assistant output window; timeout omission uses the fixed 30-second default. */

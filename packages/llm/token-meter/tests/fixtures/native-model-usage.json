@@ -1,0 +1,26 @@
+{
+  "source": "DashScope compatible-mode chat/completions probe, 2026-11-20",
+  "note": "Keyless replay fixture. The provider response contained no prompt text here; only model and usage are retained.",
+  "provider": "alibaba",
+  "model": "deepseek-v4.1-flash",
+  "native": {
+    "prompt_tokens": 33,
+    "completion_tokens": 8,
+    "total_tokens": 41,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "text_tokens": 33
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 8,
+      "text_tokens": 0
+    }
+  },
+  "tokenUsage": {
+    "inputTokens": 33,
+    "outputTokens": 8,
+    "cacheReadTokens": 0,
+    "totalTokens": 41,
+    "reasoningTokens": 8
+  }
+}

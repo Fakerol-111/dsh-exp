@@ -139,6 +139,8 @@ function failureMessage(error: unknown): string {
 export class SubagentManager {
   /** Child session id → its live Activation. Process-local, never durable. */
   private readonly resident = new Map<SessionId, Activation>()
+  /** Caller-owned local activations that are intentionally not model-addressable. */
+  private readonly privateMembers = new Set<SessionId>()
   /** Root identities retain their pool across child settlement without retaining dead roots. */
   private readonly rootPools = new WeakMap<Agent, ActivationPool>()
   /** Materializations admitted before drain, tracked through publication or rollback. */
@@ -195,6 +197,9 @@ export class SubagentManager {
     targetSessionId: SessionId,
     authority: SubagentInterruptAuthority,
   ): void {
+    if (authority.kind === 'ancestor' && this.privateMembers.has(targetSessionId)) {
+      throw new SubagentError(`subagent "${targetSessionId}" is private to its caller`, 'UNAUTHORIZED')
+    }
     if (authority.kind === 'ancestor') {
       const caller = authority.agent
       if (this.ctx.agents.get(caller.id) !== caller) {
@@ -331,6 +336,9 @@ export class SubagentManager {
   ): Promise<SubagentActivation & { messageId: MessageId }> {
     const parent = spec.parent
     return this.trackStartup(ancestry.root, spec.signal, async (signal) => {
+      if (spec.privateFromParent === true && spec.delivery !== 'caller') {
+        throw new SubagentError('private subagents require caller delivery', 'UNSUPPORTED_CAPABILITY')
+      }
       const persistence = spec.delivery === 'caller' ? this.ctx.get('sessionPersistence') : this.requirePersistence()
       const childId = spec.childId ?? brandString<SessionId>(randomUUID())
       this.assertChildIdAvailable(childId)
@@ -401,6 +409,7 @@ export class SubagentManager {
           outputSchema: spec.outputSchema,
         })
         established = activation
+        if (spec.privateFromParent === true) this.privateMembers.add(activation.childId)
         const child = requireLocalActivation(activation).handle.agent
         const childHeader = child.session.header
         const task = createAgentMessage(parent, agentAddress(this.pathOf(parent, ancestry.root), parent.id), spec.prompt)
@@ -413,7 +422,7 @@ export class SubagentManager {
           ancestry.root,
           () => {
             this.assertAdmitting(parent)
-            establishCatalogChild(parent.session, childHeader, descriptor, reservation.name)
+            if (spec.privateFromParent !== true) establishCatalogChild(parent.session, childHeader, descriptor, reservation.name)
           },
         )
       })
@@ -568,6 +577,9 @@ export class SubagentManager {
   async sendMessage(sender: Agent, targetId: SessionId, content: ContentBlock[], options: SubagentSendMessageOptions): Promise<MessageId> {
     options.signal.throwIfAborted()
     const root = this.rootOf(sender)
+    if (this.privateMembers.has(targetId)) {
+      throw new SubagentError(`subagent "${targetId}" is private to its caller`, 'UNAUTHORIZED')
+    }
     if (sender.id === targetId) throw new SubagentError('send_message requires another agent in the subagent tree', 'UNAUTHORIZED')
     this.assertAdmitting(sender)
     const message = createAgentMessage(sender, agentAddress(this.pathOf(sender, root), sender.id), content)
@@ -1105,6 +1117,7 @@ export class SubagentManager {
       result = { ...result, stopReason: 'error' }
     }
     this.resident.delete(childId)
+    this.privateMembers.delete(childId)
     activation.releaseSlot()
     const terminal: SubagentResult = failure === undefined ? result : { output: [], stopReason: 'error' }
     this.notifySettlement(activation, result)

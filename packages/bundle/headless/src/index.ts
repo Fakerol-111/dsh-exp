@@ -11,15 +11,17 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-fs'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { DecisionTelemetryRecord } from '@deepseek-ai/dsh-token-meter'
 import { APPROVAL_POLICIES, setApprovalPolicy, type ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
@@ -32,6 +34,8 @@ import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-subagent'
+// Optional decision-routing and token-meter peers stay type-only or dynamic.
+import type {} from '@deepseek-ai/dsh-token-meter'
 // Optional service peers stay type-only so profiles can omit their packages.
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
@@ -302,6 +306,90 @@ async function resolveAgent(
   }
 }
 
+/** One pre-Agent routing request; structurally compatible with the experimental plugin service. */
+interface DecisionRoutingInput {
+  readonly taskRunId: string
+  readonly requestId: string
+  readonly task: string
+  readonly baseline: ModelSelection
+  readonly acceptedAt: number
+  readonly signal: AbortSignal
+}
+
+/** Effective routing result consumed only through this structural port. */
+interface DecisionRoutingOutcome {
+  readonly selection: ModelSelection
+  readonly status: 'disabled' | 'applied' | 'shadow' | 'fallback'
+  readonly decisionId?: string
+  readonly telemetry?: DecisionTelemetryRecord
+}
+
+/**
+ * Optional task-start routing seam. The experimental plugin owns this service;
+ * this release bundle reads it only when mounted and never depends on it.
+ */
+interface DecisionRoutingPort {
+  resolveTaskStart(input: DecisionRoutingInput): Promise<DecisionRoutingOutcome>
+  bindTaskStart(agent: Agent, outcome: DecisionRoutingOutcome): void
+}
+
+/** Read the optional routing service through the global service store. */
+function decisionRoutingPort(ctx: Context): DecisionRoutingPort | undefined {
+  const value: unknown = ctx.get('decisionRouting')
+  if (value === null || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  const resolve = record['resolveTaskStart']
+  const bind = record['bindTaskStart']
+  if (typeof resolve !== 'function' || typeof bind !== 'function') return undefined
+  return {
+    resolveTaskStart: async (input: DecisionRoutingInput): Promise<DecisionRoutingOutcome> =>
+      await resolve.call(value, input) as DecisionRoutingOutcome,
+    bindTaskStart: (agent: Agent, outcome: DecisionRoutingOutcome): void => {
+      bind.call(value, agent, outcome)
+    },
+  }
+}
+
+/**
+ * Resolve the first task's selection before the Agent exists. A fresh Session
+ * always starts at turn 1; a resumed Session is not a task start.
+ * @param ctx - plugin context carrying the optional routing service.
+ * @param sessionId - preallocated Session identity for the decision record.
+ * @param task - accepted task text.
+ * @param baseline - configured selection without routing.
+ * @param signal - runner lifecycle cancellation.
+ * @returns the outcome to bind after creation, or undefined when routing is absent or this is a resume.
+ */
+async function resolveTaskStart(
+  ctx: Context,
+  sessionId: SessionId,
+  task: string,
+  baseline: ModelSelection,
+  signal: AbortSignal,
+): Promise<{
+  routing: DecisionRoutingPort
+  outcome: DecisionRoutingOutcome
+  acceptedAt: number
+  startedAt: number
+} | undefined> {
+  const routing = decisionRoutingPort(ctx)
+  if (routing === undefined) return undefined
+  // Both marks precede the Decision call so the persisted task elapsed covers
+  // the decision and the subsequent Agent-creation wait.
+  const acceptedAt = Date.now()
+  const startedAt = performance.now()
+  const outcome = await routing.resolveTaskStart({
+    taskRunId: 'turn:1',
+    requestId: sessionId,
+    task,
+    baseline,
+    acceptedAt,
+    signal,
+  })
+  signal.throwIfAborted()
+  return { routing, outcome, acceptedAt, startedAt }
+}
+
 /** Report an unexpected direct-driver failure and request a failing exit. */
 function fail(io: HeadlessIo, error: unknown, json: boolean): void {
   const message = error instanceof Error ? error.message : String(error)
@@ -316,8 +404,9 @@ function fail(io: HeadlessIo, error: unknown, json: boolean): void {
  * @param ctx - plugin context carrying the Agent, default model, Session, and launcher IO services.
  * @param config - task, exact Session identity, output mode, permission preset, and approval policy.
  * @param io - process-facing effects.
+ * @param signal - runner lifecycle cancellation; aborting a pre-Agent decision stops the run.
  */
-async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> {
+async function run(ctx: Context, config: Config, io: HeadlessIo, signal: AbortSignal): Promise<void> {
   // Loader siblings mount concurrently. Await the complete application before
   // creating an Agent so its scoped tools and adapters are not half-composed.
   await ctx.get('loader')?.await()
@@ -361,7 +450,15 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
   }
 
   const selection = defaultModel.currentSelection()
-  const agentOptions: AgentOptions = { ...selection }
+  const sessionId = brandString<SessionId>(config.sessionId ?? `session-${randomUUID()}`)
+  // A fresh task resolves its first selection before the Agent exists; the
+  // accepted time therefore covers the decision and Agent-creation wait.
+  const taskStart = config.sessionId === undefined
+    ? await resolveTaskStart(ctx, sessionId, task, selection, signal)
+    : undefined
+  const agentOptions: AgentOptions = taskStart === undefined
+    ? { ...selection }
+    : { ...taskStart.outcome.selection }
   // This bundle composes no preset roster, so the model-facing rows sit in the
   // host plane and the agent reads them from the global layer. A deployment
   // that DOES configure one has to join it here first
@@ -376,11 +473,12 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
         && previous.reasoningEffort !== undefined) {
         configured.reasoningEffort = previous.reasoningEffort
       }
-      agent.model.select(configured)
+      // A resumed Session continues with this run's configured model unless the
+      // user left a manual lock, which a configured restore must not replace.
+      agent.model.select(configured, { source: 'configured' })
     }
     installModelSelection(agentCtx)
   }
-  const sessionId = brandString<SessionId>(config.sessionId ?? `session-${randomUUID()}`)
   const fs = ctx.get('fs')
   const cwd = fs === undefined ? process.cwd() : fs.processPath(await fs.resolve('.'))
   const agent = config.sessionId === undefined
@@ -391,6 +489,19 @@ async function run(ctx: Context, config: Config, io: HeadlessIo): Promise<void> 
       setup,
     })).agent
     : await resolveAgent(ctx, agents, sessionId, agentOptions, setup, cwd)
+  if (taskStart !== undefined) {
+    // Bind even a disabled or fallback outcome so the later loop never reclassifies this first task.
+    taskStart.routing.bindTaskStart(agent, taskStart.outcome)
+    const meter = ctx.get('tokenMeter')
+    if (meter !== undefined && taskStart.outcome.telemetry !== undefined) {
+      meter.recordTaskStart(agent.session, {
+        turn: 1,
+        acceptedAt: taskStart.acceptedAt,
+        startedAt: taskStart.startedAt,
+      })
+      meter.recordDecisionTelemetry(agent.session, taskStart.outcome.telemetry)
+    }
+  }
   await agent.whenIdle()
   if (config.sessionId !== undefined) {
     // The resume-time check read a snapshot; an overlay can still append a
@@ -459,5 +570,9 @@ export function apply(ctx: Context, config: Config): void {
     throw new Error('headless-runner: the launcher must provide ctx.appExit before the tree mounts')
   }
   const io: HeadlessIo = { stdout: internals.stdout, stderr: internals.stderr, exit }
-  void run(ctx, config, io).catch((error: unknown) => { fail(io, error, config.json === true) })
+  const lifecycle = new AbortController()
+  ctx.effect(() => () => {
+    lifecycle.abort(new Error('headless-runner lifecycle ended'))
+  }, 'headless-runner lifecycle')
+  void run(ctx, config, io, lifecycle.signal).catch((error: unknown) => { fail(io, error, config.json === true) })
 }

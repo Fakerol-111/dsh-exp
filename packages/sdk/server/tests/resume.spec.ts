@@ -165,19 +165,20 @@ describe('SDK persisted session resume', () => {
   })
 
   it.each([
-    { model: 'mock', effort: undefined, expected: 'high' },
-    { model: 'other', effort: undefined, expected: undefined },
-    { model: 'mock', effort: 'low', expected: 'low' },
-  ])('applies the initialized route and effort on resume: $model / $effort', async ({ model, effort, expected }) => {
+    { model: 'mock', effort: undefined, expected: 'high', first: 'configured' as const },
+    { model: 'other', effort: undefined, expected: undefined, first: 'configured' as const },
+    { model: 'mock', effort: 'low', expected: 'low', first: 'configured' as const },
+    { model: 'other', effort: 'low', expected: 'high', first: 'manual' as const },
+  ])('applies the initialized route and effort on resume: $model / $effort ($first)', async ({ model, effort, expected, first }) => {
     const root = await storageRoot()
-    const first = await initialized(root)
-    await first.server.prompt({ sessionId: 'saved-effort', contentBlocks: [{ type: 'text', text: 'remember' }] })
-    await first.server.wait({ sessionId: 'saved-effort' })
-    first.ctx.agents.get(brandString<SessionId>('saved-effort'))!.model.select({
+    const firstServer = await initialized(root)
+    await firstServer.server.prompt({ sessionId: 'saved-effort', contentBlocks: [{ type: 'text', text: 'remember' }] })
+    await firstServer.server.wait({ sessionId: 'saved-effort' })
+    firstServer.ctx.agents.get(brandString<SessionId>('saved-effort'))!.model.select({
       provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('high'),
-    })
-    await first.server.shutdown()
-    await first.ctx.fiber.dispose()
+    }, { source: first })
+    await firstServer.server.shutdown()
+    await firstServer.ctx.fiber.dispose()
 
     const second = await runtime(root, true, {
       efforts: [{ id: brandString<ReasoningEffortId>('high'), name: 'High' }, { id: brandString<ReasoningEffortId>('low'), name: 'Low' }],
@@ -188,8 +189,9 @@ describe('SDK persisted session resume', () => {
     })
     await second.server.resume({ sessionId: 'saved-effort' })
     expect(second.ctx.agents.get(brandString<SessionId>('saved-effort'))!.model.current()).toEqual({
-      provider: 'mock', model,
-      ...expected === undefined ? {} : { reasoningEffort: expected },
+      provider: 'mock',
+      model: first === 'manual' ? 'mock' : model,
+      reasoningEffort: first === 'manual' ? 'high' : expected,
     })
   })
 

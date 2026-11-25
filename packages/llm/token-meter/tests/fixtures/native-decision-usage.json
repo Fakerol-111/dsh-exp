@@ -1,0 +1,15 @@
+{
+  "source": "docs/DSH决策模型插件实施方案/probes/fixtures/alibaba-decision-success.json",
+  "note": "Keyless replay fixture from a real decision-model-preview response.",
+  "provider": "alibaba",
+  "model": "decision-model-preview",
+  "native": {
+    "usage": {
+      "input_tokens": 182
+    },
+    "latency_ms": 76.2
+  },
+  "tokenUsage": {
+    "inputTokens": 182
+  }
+}

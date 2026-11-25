@@ -489,10 +489,11 @@ describe('config-driven session id', () => {
   })
 
   it.each([
-    { label: 'preserves the recorded effort on the same configured route', route: { provider: 'mock', model: 'mock' }, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'high' }, appended: 0 },
-    { label: 'applies an explicit configured effort', route: { provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('low') }, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'low' }, appended: 1 },
-    { label: 'keeps the recorded choice without a configured route', route: {}, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'high' }, appended: 0 },
-  ])('config-driven resume $label', async ({ route, expected, appended }) => {
+    { label: 'preserves the recorded effort on the same configured route', route: { provider: 'mock', model: 'mock' }, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'high' }, appended: 0, first: 'configured' as const },
+    { label: 'keeps a manual lock over a configured effort', route: { provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('low') }, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'high' }, appended: 0, first: 'manual' as const },
+    { label: 'applies an explicit configured effort after a configured choice', route: { provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('low') }, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'low' }, appended: 1, first: 'configured' as const },
+    { label: 'keeps the recorded choice without a configured route', route: {}, expected: { provider: 'mock', model: 'mock', reasoningEffort: 'high' }, appended: 0, first: 'manual' as const },
+  ])('config-driven resume $label', async ({ route, expected, appended, first }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-cfg-resume-route-'))
     dirs.push(root)
     const ctx1 = await makeCoreContext()
@@ -502,7 +503,7 @@ describe('config-driven session id', () => {
     const h1 = await ctx1.agents.create({ sessionId: brandString<SessionId>('sticky-route'), agentOptions: { provider: 'mock', model: 'mock' } })
     h1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'remember me' }], source: { kind: 'user' } }))
     await waitForIdle(ctx1, h1.agent)
-    h1.agent.model.select({ provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('high') })
+    h1.agent.model.select({ provider: 'mock', model: 'mock', reasoningEffort: brandString<ReasoningEffortId>('high') }, { source: first })
     await h1.dispose()
     await ctx1.fiber.dispose()
 

@@ -47,6 +47,8 @@ import { ConversationHeader } from './skeleton/ConversationHeader.tsx'
 import { ConversationSession, ConversationSessionHeader } from './skeleton/ConversationSession.tsx'
 import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
+import { ConversationUsageAction } from './usage/ConversationUsageAction.tsx'
+import { conversationTelemetryResourceProvider } from './usage/telemetry.ts'
 import { installStopShortcut } from './stop-shortcut.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
@@ -66,6 +68,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
  */
 export const inject = [
   'slots', 'sessions', 'fileUpload', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'locale', 'configForms',
+  'resources', 'remote', 'remote.session',
 ]
 
 
@@ -183,6 +186,10 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   })
 
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-conversation: dictionaries')
+  ctx.effect(
+    () => ctx.resources.register(conversationTelemetryResourceProvider(ctx.remote.session)),
+    'ui-conversation: conversation telemetry resource',
+  )
   const t = ctx.locale.bind(NS)
   const conversationStore = createConversationStore()
   const submissionPolicy = new ComposerSubmissionPolicy(
@@ -591,6 +598,13 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     yield registerConversationSession()
     yield registerHeader()
     yield registerSessionHeader()
+    yield slots.inject('conversation.session.header.utilities', () => slots.register({
+      name: 'conversation.session.header.utilities',
+      id: 'conversation-usage',
+      // Right of the Session reminder catalog (order -5) and left of the overflow menu (order 0).
+      order: -4,
+      locale: NS,
+    }, ConversationUsageAction))
     yield registerComposerBar()
   })
 

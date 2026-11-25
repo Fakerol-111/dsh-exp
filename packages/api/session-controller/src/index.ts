@@ -22,6 +22,7 @@ import {
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
+import { ConversationTelemetryController } from './telemetry.ts'
 import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
 import { HistoryController } from './history/controller.ts'
@@ -41,6 +42,9 @@ import type {
   SessionCancelRequest,
   SessionCancelValue,
   SessionControlFrame,
+  SessionConversationTelemetryFrame,
+  SessionConversationTelemetryRequest,
+  SessionConversationTelemetryValue,
   SessionCreateRequest,
   SessionCreateValue,
   SessionFollowFrame,
@@ -133,6 +137,7 @@ export class SessionController extends TypertRemoteService {
 
   private agents!: ApiSessionAgentController
   private commands!: SessionCommandController
+  private telemetry!: ConversationTelemetryController
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly openPath: (path: string, signal: AbortSignal) => Promise<void>
@@ -165,6 +170,7 @@ export class SessionController extends TypertRemoteService {
     this.agents = new ApiSessionAgentController(ctx)
     this.agents.initialize()
     this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
+    this.telemetry = new ConversationTelemetryController(ctx, this.agents)
     ctx.effect(() => ctx.fileUploads.registerAgentResolver(async (sessionId) => {
       const result = await this.agents.resolveAgent(sessionId)
       if ('error' in result) throw result.error
@@ -462,7 +468,7 @@ export class SessionController extends TypertRemoteService {
       ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
       ...(principal === undefined ? {} : { principal }),
     }
-    return this.commands.prompt(request, source)
+    return this.commands.prompt(request, source, signal)
   }
 
   /**
@@ -571,6 +577,36 @@ export class SessionController extends TypertRemoteService {
   @Remote
   wait(request: SessionWaitRequest, signal: AbortSignal): Promise<SessionWaitValue> {
     return this.stateController.wait(request, signal)
+  }
+
+  /**
+   * Read one conversation's token usage, task timing, and Decision diagnostics.
+   * @param request - root conversation Session; delegated children join it and ordinary forks do not.
+   * @param signal - cancellation of the read.
+   * @returns the root's usage rows, timing runs, and Decision records.
+   */
+  @Remote('conversationTelemetry')
+  conversationTelemetry(
+    request: SessionConversationTelemetryRequest,
+    signal: AbortSignal,
+  ): Promise<SessionConversationTelemetryValue> {
+    return this.telemetry.read(request, signal)
+  }
+
+  /**
+   * Follow one conversation's token usage, task timing, and Decision diagnostics.
+   * Each frame replaces the prior snapshot; a consumer switching conversations
+   * aborts this stream, so a late result never overwrites the newer view.
+   * @param request - root conversation Session.
+   * @param signal - subscription cancellation.
+   * @returns one opening snapshot followed by replacement snapshots.
+   */
+  @Remote({ mode: 'stream' })
+  observeConversationTelemetry(
+    request: SessionConversationTelemetryRequest,
+    signal: AbortSignal,
+  ): AsyncIterable<SessionConversationTelemetryFrame> {
+    return this.telemetry.observe(request, signal)
   }
 
   /**

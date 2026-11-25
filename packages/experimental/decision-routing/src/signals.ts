@@ -1,0 +1,349 @@
+/**
+ * Structured, bounded evidence derived from one Session's durable events.
+ *
+ * The tracker reads only typed event fields and extracts whitelisted facts:
+ * tool names and statuses, changed paths, command categories, test counts,
+ * repeated error identities, the latest todo plan, and the last assistant
+ * claim. Raw tool arguments, stdout, file contents, and diffs never enter the
+ * native Decision state.
+ *
+ * @module @deepseek-ai/dsh-decision-routing/signals
+ */
+
+import { isAbsolute, relative } from 'node:path'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+
+/** One tool invocation paired with its result. */
+export interface ToolOutcome {
+  /** Tool name. */
+  readonly tool: string
+  /** Whether the tool result carried an error. */
+  readonly ok: boolean
+  /** Durable error code when the tool failed. */
+  readonly errorCode?: string
+  /** Whitelisted category of a shell command; never the command text. */
+  readonly commandClass?: 'test' | 'build' | 'install' | 'git' | 'other'
+  /** Path a file tool wrote or edited; never file content. */
+  readonly path?: string
+  /** Test counts parsed from the result text. */
+  readonly tests?: { readonly passed: number; readonly failed: number }
+}
+
+/** One tool batch (all results claimed by the same step). */
+export interface ToolBatch {
+  readonly step: number
+  readonly outcomes: readonly ToolOutcome[]
+}
+
+/** One todo item the Agent declared. */
+export interface PlanItem {
+  readonly content: string
+  readonly status: 'pending' | 'in_progress' | 'completed'
+}
+
+/** Facts observed for one Session. */
+export interface SessionSignals {
+  turn: number
+  step: number
+  batches: ToolBatch[]
+  changedFiles: string[]
+  plan: PlanItem[]
+  /** Step whose tool batch last wrote the plan; 0 when no plan was written. */
+  planStep: number
+  lastAssistant: string
+  /** Step whose assistant text last replaced the claim; 0 when none exists. */
+  claimStep: number
+  lastTestOutcome: ToolOutcome | undefined
+  /** Most recent error outcome, for consecutive-error detection. */
+  lastError: { readonly tool: string; readonly code: string } | undefined
+  /** Consecutive errors with the same tool and code. */
+  repeatedErrors: number
+}
+
+/** A tool call's whitelisted facts, held until its result arrives. */
+interface PendingCall {
+  readonly tool: string
+  readonly path?: string
+  readonly commandClass?: ToolOutcome['commandClass']
+  /** Whether this call can change file contents; reads never count as changes. */
+  readonly mutates?: boolean
+}
+
+/** Tool names whose call can change a file's content. */
+const MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
+
+/** Create an empty signal record. */
+function emptySignals(): SessionSignals {
+  return {
+    turn: 0,
+    step: 0,
+    batches: [],
+    changedFiles: [],
+    plan: [],
+    planStep: 0,
+    lastAssistant: '',
+    claimStep: 0,
+    lastTestOutcome: undefined,
+    lastError: undefined,
+    repeatedErrors: 0,
+  }
+}
+
+/** Parse a tool-call argument object without exposing it to the Decision. */
+function argumentObject(argumentsText: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(argumentsText)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Read the first declared path-like argument. */
+function filePathOf(tool: string, args: Record<string, unknown> | undefined): string | undefined {
+  if (args === undefined) return undefined
+  if (!['write', 'edit', 'apply_patch', 'read'].includes(tool)) return undefined
+  for (const key of ['path', 'file_path', 'filePath']) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim() !== '') return value.slice(0, 240)
+  }
+  return undefined
+}
+
+/** Workspace-relative POSIX path for decision evidence, bounded in length. */
+function workspaceRelative(session: Session, path: string): string {
+  const cwd = session.header.cwd
+  const normalized = (cwd === undefined || cwd === '' || !isAbsolute(path) ? path : relative(cwd, path))
+    .replaceAll('\\', '/')
+  return (normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, 240)
+}
+
+/** Classify a shell command without retaining its text. */
+function commandClassOf(tool: string, args: Record<string, unknown> | undefined): ToolOutcome['commandClass'] {
+  if (args === undefined) return undefined
+  if (!['bash', 'pwsh', 'shell', 'sh'].includes(tool)) return undefined
+  const command = args['command']
+  if (typeof command !== 'string') return undefined
+  // oxlint-disable-next-line @stylistic/max-len -- Keep the full command boundary in one expression.
+  const testCommand = /(?:^|[\s;&|])(?:node\s+--test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|vitest|jest|pytest|python\s+-m\s+unittest)\b/
+  if (testCommand.test(command)) {
+    return 'test'
+  }
+  if (/(?:^|[\s;&|])(?:npm|pnpm|yarn)\s+(?:run\s+)?build\b|tsc\b|vite\s+build\b/.test(command)) return 'build'
+  if (/(?:^|[\s;&|])(?:npm|pnpm|yarn)\s+(?:add|install|i)\b|pip\s+install\b/.test(command)) return 'install'
+  if (/(?:^|[\s;&|])git\b/.test(command)) return 'git'
+  return 'other'
+}
+
+/** Parse common test-runner summaries into pass/fail counts. */
+function testCounts(text: string): ToolOutcome['tests'] {
+  const passPatterns = [
+    /^# pass (\d+)$/m,
+    /(\d+)\s+passing\b/i,
+    /Tests:\s+(\d+) passed\b/i,
+    /Tests\s+(\d+) passed/i,
+  ]
+  const failPatterns = [
+    /^# fail (\d+)$/m,
+    /(\d+)\s+failing\b/i,
+    /Tests:\s+\d+ passed,\s+(\d+) failed\b/i,
+    /Tests\s+\d+ passed \|\s+(\d+) failed/i,
+  ]
+  let passed: number | undefined
+  let failed: number | undefined
+  for (const pattern of passPatterns) {
+    const match = pattern.exec(text)
+    if (match?.[1] !== undefined) { passed = Number(match[1]); break }
+  }
+  for (const pattern of failPatterns) {
+    const match = pattern.exec(text)
+    if (match?.[1] !== undefined) { failed = Number(match[1]); break }
+  }
+  if (passed === undefined && failed === undefined) return pytestCounts(text)
+  return { passed: passed ?? 0, failed: failed ?? 0 }
+}
+
+/**
+ * Parse a pytest summary line such as `3 failed, 20 passed in 1.24s`. Python
+ * projects are a large part of the evaluated work, and their runner reports
+ * counts only in this trailing form.
+ */
+function pytestCounts(text: string): ToolOutcome['tests'] {
+  const lines = text.trimEnd().split(/\r?\n/)
+  for (let index = lines.length - 1; index >= 0 && index >= lines.length - 6; index -= 1) {
+    const line = lines[index]
+    if (line === undefined || !/\bin \d+(?:\.\d+)?s\b/.test(line)) continue
+    if (!/\d+ (?:passed|failed|errors?)\b/.test(line)) continue
+    const counts = new Map<string, number>()
+    for (const match of line.matchAll(/(\d+) (passed|failed|errors?)/g)) {
+      const label = match[2]
+      if (label === undefined) continue
+      counts.set(label, Number(match[1]))
+    }
+    const failed = (counts.get('failed') ?? 0) + (counts.get('error') ?? 0) + (counts.get('errors') ?? 0)
+    const passed = counts.get('passed') ?? 0
+    if (passed === 0 && failed === 0) continue
+    return { passed, failed }
+  }
+  return undefined
+}
+
+/** Read the textual content of a tool result without retaining it. */
+function resultText(content: readonly ContentBlock[]): string {
+  return extractTextContent(content)
+}
+
+/**
+ * Incrementally tracks the bounded facts one Session makes durable. A tracker
+ * never holds model-facing bodies beyond the latest assistant claim.
+ */
+export class SessionSignalTracker {
+  private readonly bySession = new WeakMap<Session, SessionSignals>()
+  private readonly calls = new WeakMap<Session, Map<string, PendingCall>>()
+
+  /**
+   * Read the current facts for one Session.
+   * @param session - Session whose facts to read.
+   * @returns the current facts, creating an empty record on first use.
+   */
+  of(session: Session): SessionSignals {
+    let signals = this.bySession.get(session)
+    if (signals === undefined) {
+      signals = emptySignals()
+      this.bySession.set(session, signals)
+    }
+    return signals
+  }
+
+  /**
+   * Drop one Session's facts when its Agent is disposed.
+   * @param session - Session whose facts to drop.
+   */
+  forget(session: Session): void {
+    this.bySession.delete(session)
+    this.calls.delete(session)
+  }
+
+  /**
+   * Observe one durable Session event.
+   * @param session - Session that published the event.
+   * @param event - the durable event to fold.
+   */
+  observe(session: Session, event: SessionEvent): void {
+    const signals = this.of(session)
+    // The todo tool declares its own ignorable event outside the core map.
+    if ((event.type as string) === 'todo/write') {
+      const todos = (event.data as { todos?: readonly { content: string; status: string }[] }).todos
+      signals.plan = (todos ?? []).slice(0, 8).map(todo => ({
+        content: todo.content.slice(0, 160),
+        status: todo.status === 'in_progress' || todo.status === 'completed' ? todo.status : 'pending',
+      }))
+      signals.planStep = signals.step
+      return
+    }
+    switch (event.type) {
+      case 'turn/start':
+        signals.turn = event.data.turn
+        signals.step = 0
+        signals.batches = []
+        signals.plan = []
+        signals.planStep = 0
+        signals.lastAssistant = ''
+        signals.claimStep = 0
+        this.calls.set(session, new Map())
+        return
+      case 'step/start':
+        signals.step = event.data.step
+        return
+      case 'assistant/message': {
+        const text = extractTextContent(event.data.message.content)
+        if (text.trim() !== '') {
+          signals.lastAssistant = text.slice(0, 480)
+          signals.claimStep = signals.step
+        }
+        return
+      }
+      case 'tool/call':
+        this.observeToolCall(session, signals, event)
+        return
+      case 'tool/result':
+        this.observeToolResult(session, signals, event)
+        return
+      default:
+        return
+    }
+  }
+
+  private observeToolCall(
+    session: Session,
+    signals: SessionSignals,
+    event: Extract<SessionEvent, { type: 'tool/call' }>,
+  ): void {
+    void signals
+    const args = argumentObject(event.data.arguments)
+    const rawPath = filePathOf(event.data.name, args)
+    const path = rawPath === undefined ? undefined : workspaceRelative(session, rawPath)
+    const commandClass = commandClassOf(event.data.name, args)
+    const mutates = MUTATING_TOOLS.has(event.data.name)
+      && !(event.data.name === 'str_replace_editor' && args?.['command'] === 'view')
+    let calls = this.calls.get(session)
+    if (calls === undefined) {
+      calls = new Map()
+      this.calls.set(session, calls)
+    }
+    calls.set(event.data.callId, {
+      tool: event.data.name,
+      ...path === undefined ? {} : { path },
+      ...commandClass === undefined ? {} : { commandClass },
+      mutates,
+    })
+  }
+
+  private observeToolResult(
+    session: Session,
+    signals: SessionSignals,
+    event: Extract<SessionEvent, { type: 'tool/result' }>,
+  ): void {
+    // A compacted result is history, not this run's newest evidence.
+    if (event.surfaceOp !== 'append') return
+    const message = event.data.message
+    const pending = this.calls.get(session)?.get(message.toolCallId)
+    const text = resultText(message.content)
+    const tests = testCounts(text)
+    const outcome: ToolOutcome = {
+      tool: pending?.tool ?? 'unknown',
+      ok: message.isError !== true,
+      ...event.data.error === undefined ? {} : { errorCode: event.data.error.code.slice(0, 64) },
+      ...pending?.commandClass === undefined ? {} : { commandClass: pending.commandClass },
+      ...pending?.path === undefined ? {} : { path: pending.path },
+      ...tests === undefined ? {} : { tests },
+    }
+    const batch = signals.batches.find(entry => entry.step === event.data.step)
+    if (batch === undefined) {
+      signals.batches.push({ step: event.data.step, outcomes: [outcome] })
+    } else {
+      signals.batches = signals.batches.map(entry => entry.step === event.data.step
+        ? { step: entry.step, outcomes: [...entry.outcomes, outcome] }
+        : entry)
+    }
+    if (outcome.path !== undefined && pending?.mutates === true && !signals.changedFiles.includes(outcome.path)) {
+      signals.changedFiles = [...signals.changedFiles.slice(-11), outcome.path]
+    }
+    if (outcome.tests !== undefined) signals.lastTestOutcome = outcome
+    if (outcome.ok) {
+      signals.repeatedErrors = 0
+      signals.lastError = undefined
+    } else {
+      const code = outcome.errorCode ?? `${outcome.tool}:error`
+      signals.repeatedErrors = signals.lastError?.tool === outcome.tool
+        && signals.lastError.code === code
+        ? signals.repeatedErrors + 1
+        : 1
+      signals.lastError = { tool: outcome.tool, code }
+    }
+  }
+}

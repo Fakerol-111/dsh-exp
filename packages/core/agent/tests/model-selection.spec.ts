@@ -12,6 +12,7 @@ import { createUserMessage, type ReasoningEffortId, type UserMessage } from '@de
 import SessionStore, { Session, type SessionId, type EpochHeader } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { AgentModel, modelSelectionProjectionDefinition } from '../src/model-selection.ts'
+import type { ModelSelectionSource } from '../src/types.ts'
 
 const INITIAL = { provider: 'alpha', model: 'a0' }
 const SIGNAL = new AbortController().signal
@@ -36,11 +37,14 @@ async function harness(options: AgentOptions = INITIAL) {
     send: unused, followup: unused, steer: unused, inject: unused,
   }
   const current = () => agent.model.current()
-  const record = (selection: ModelSelection) => { agent.model.select(selection) }
+  const record = (selection: ModelSelection, source?: ModelSelectionSource) => {
+    agent.model.select(selection, source === undefined ? {} : { source })
+  }
+  const source = () => agent.model.selectionSource()
   const header = (config: ModelSelection, adapterDefaults?: EpochHeader['adapterDefaults']) => session.append('request/header', {
     header: { config, ...adapterDefaults === undefined ? {} : { adapterDefaults } }, reason: 'initial',
   })
-  return { ctx, agent, session, current, record, header, state: () => projection.stateOf(session) }
+  return { ctx, agent, session, current, record, source, header, state: () => projection.stateOf(session) }
 }
 
 function expectedNotice(from: string, to: string) {
@@ -75,7 +79,7 @@ describe('Session model selection', () => {
     expect(h.current()).toBeUndefined()
     h.agent.options.model = 'a0'
     expect(h.current()).toEqual(INITIAL)
-    expect(h.ctx.sessionProjections.snapshot(h.session).values.modelSelection).toEqual({ lastUsed: null, next: null })
+    expect(h.ctx.sessionProjections.snapshot(h.session).values.modelSelection).toEqual({ lastUsed: null, next: null, source: null })
 
     h.record(INITIAL)
     expect(h.session.snapshotEvents()).toMatchObject([{ type: 'model/selection', data: INITIAL }])
@@ -109,7 +113,7 @@ describe('Session model selection', () => {
     const restoredModel = new AgentModel(() => projection.stateOf(restored), restored, {})
     expect(restoredModel.current()).toEqual(selected)
     h.header(selected)
-    expect(h.state()).toEqual({ lastUsed: selected, pending: null })
+    expect(h.state()).toEqual({ lastUsed: selected, pending: null, source: 'manual' })
     expect(h.current()).toEqual(selected)
     const state = h.state()
     h.header(selected)
@@ -121,9 +125,11 @@ describe('Session model selection', () => {
     const selected = { provider: 'beta', model: 'b1' }
     h.record(selected)
     h.header({ ...selected, reasoningEffort: brandString<ReasoningEffortId>('high') }, { reasoningEffort: true })
-    expect(h.state()).toEqual({ lastUsed: selected, pending: null })
+    expect(h.state()).toEqual({ lastUsed: selected, pending: null, source: 'manual' })
     expect(h.current()).toEqual(selected)
-    expect(h.ctx.sessionProjections.snapshot(h.session).values.modelSelection).toEqual({ lastUsed: selected, next: selected })
+    expect(h.ctx.sessionProjections.snapshot(h.session).values.modelSelection).toEqual({
+      lastUsed: selected, next: selected, source: 'manual',
+    })
     h.header({ ...selected, reasoningEffort: brandString<ReasoningEffortId>('low') })
     expect(h.current()).toEqual({ ...selected, reasoningEffort: 'low' })
   })
@@ -146,6 +152,50 @@ describe('Session model selection', () => {
     expect(h.session.snapshotEvents()).toHaveLength(2)
     h.record(INITIAL)
     expect(h.session.snapshotEvents()).toHaveLength(2)
+  })
+})
+
+describe('Session model selection source', () => {
+  it('records a same-value manual choice as a lock that configured and automatic writes cannot replace', async () => {
+    const h = await harness()
+    h.record(INITIAL)
+    expect(h.source()).toBe('manual')
+    expect(h.session.snapshotEvents()).toHaveLength(1)
+    // The same manual value is already locked, so it needs no second event.
+    h.record(INITIAL)
+    expect(h.session.snapshotEvents()).toHaveLength(1)
+    h.record({ provider: 'alpha', model: 'a9' }, 'configured')
+    expect(h.current()).toEqual(INITIAL)
+    expect(h.source()).toBe('manual')
+    expect(h.session.snapshotEvents()).toHaveLength(1)
+    // Selecting automatic is the explicit release, even for the same value.
+    h.record(INITIAL, 'automatic')
+    expect(h.source()).toBe('automatic')
+    expect(h.current()).toEqual(INITIAL)
+    expect(h.session.snapshotEvents()).toHaveLength(2)
+    h.record({ provider: 'alpha', model: 'a9' }, 'automatic')
+    expect(h.current()).toEqual({ provider: 'alpha', model: 'a9' })
+  })
+
+  it('treats a record written without a source as a manual lock', async () => {
+    const h = await harness()
+    h.session.append('model/selection', INITIAL)
+    expect(h.source()).toBe('manual')
+    h.record({ provider: 'beta', model: 'b1' }, 'configured')
+    expect(h.current()).toEqual(INITIAL)
+    expect(h.source()).toBe('manual')
+  })
+
+  it('keeps the recorded source across request headers and reconstruction', async () => {
+    const h = await harness()
+    h.record(INITIAL, 'automatic')
+    h.header(INITIAL)
+    expect(h.state()).toEqual({ lastUsed: INITIAL, pending: null, source: 'automatic' })
+    const restored = Session.create(brandString<SessionId>('restored-source'), h.session.snapshotEvents())
+    const projection = await h.ctx.sessionProjections.register(modelSelectionProjectionDefinition)
+    const model = new AgentModel(() => projection.stateOf(restored), restored, {})
+    expect(model.selectionSource()).toBe('automatic')
+    expect(model.current()).toEqual(INITIAL)
   })
 })
 

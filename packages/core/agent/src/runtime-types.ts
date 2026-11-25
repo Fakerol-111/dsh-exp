@@ -12,7 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { AgentCancelCause, Session, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
 export type { AgentCancelCause } from '@deepseek-ai/dsh-session'
-import type { Agent, InboxTarget, ModelSelection } from './types.ts'
+import type { Agent, InboxTarget, ModelSelection, ModelSelectionSource } from './types.ts'
 export type { Agent } from './types.ts'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 declare module '@deepseek-ai/dsh-system-prompt' {
@@ -61,14 +61,28 @@ export interface Model {
   current(): Readonly<ModelSelection> | undefined
 
   /**
+   * Source of the latest recorded selection. An event written before sources
+   * existed is reported as `manual`, so an old recorded choice stays locked.
+   * @returns the recorded source, or null while only the Agent's live options supply the route.
+   */
+  selectionSource(): ModelSelectionSource | null
+
+  /**
    * Replace the next step's complete selection. Omitted effort follows adapter
    * defaults without inheriting a previous effort or resolving defaults here.
-   * An equal recorded choice is a no-op; an options-only fallback is
-   * always recorded. Callers own model availability and capability validation.
-   * The append uses the Session's existing persistence and failure guarantees.
+   * A `manual` choice (the default) is a user decision and locks the
+   * selection: it is recorded even when its value equals the current one, so a
+   * same-value user choice establishes the lock. A `configured` host restore
+   * is ignored while the latest recorded source is `manual`. `automatic` is
+   * the user's explicit release to routing, so it records and may replace a
+   * manual lock; routing itself never records a selection this way. An equal
+   * recorded choice with the same source is a no-op. Callers own model
+   * availability and capability validation; the append uses the Session's
+   * existing persistence and failure guarantees.
    * @param selection - complete provider, model, and optional explicit effort.
+   * @param options - who records the selection; defaults to `manual`.
    */
-  select(selection: Readonly<ModelSelection>): void
+  select(selection: Readonly<ModelSelection>, options?: { source?: ModelSelectionSource }): void
 }
 
 /** Agent-owned access to pending work; concrete storage belongs to the driver. */
@@ -147,6 +161,37 @@ export type PreStepDecision =
 
 /** Action returned by a listener that owns model-request recovery. */
 export type RequestErrorAction = { kind: 'retry' } | undefined
+
+/** Result of re-reading the owner after a step's admission preparation. */
+export type StepAdmissionUpdate =
+  /** The prepared selection is still the owner's current choice. */
+  | { readonly kind: 'current' }
+  /** The owner selected another value; discard the prepared call and use this one. */
+  | { readonly kind: 'reselect'; readonly selection: Readonly<ModelSelection> }
+  /** The owning Agent or Session is gone; the prepared call must not dispatch. */
+  | { readonly kind: 'stale' }
+
+/**
+ * Cancellation budget and post-preparation revalidation for one step's
+ * admission preparation. Returned by `agent/step-model-admission`.
+ */
+export interface StepAdmissionLease {
+  /**
+   * Bounds the final `agent/request` config and the admission `prepareCall()`.
+   * A routing listener may fuse its own deadline with the turn signal.
+   */
+  readonly signal: AbortSignal
+  /**
+   * Re-read the owner's Session identity and model-selection revision after
+   * `prepareCall()` settles and before the step starts. A reselect discards the
+   * prepared call instead of dispatching it.
+   * @param selection - the selection whose request preparation just settled.
+   * @returns whether that prepared selection is still current.
+   */
+  revalidate?(selection: Readonly<ModelSelection>): StepAdmissionUpdate
+  /** Release the budget's timer and retained state. Safe to call once. */
+  release(): void
+}
 
 /** Why a session lifecycle began; seeded creates are `startup`, while persisted loads are `resume`. */
 export type SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact'
@@ -350,13 +395,101 @@ declare module '@deepseek-ai/cordis' {
      */
     'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
     /**
+     * Resolve the complete model selection a proposed step will use. The loop
+     * calls this after claiming the step's input and before resolving tools,
+     * assembling the system prompt, or deriving any request. `next()` returns
+     * the baseline selection captured from the Agent; the returned selection is
+     * fixed for the step and flows through tool activation, prompt assembly,
+     * `agent/request`, `prepareCall()`, and the logged `request/header`.
+     *
+     * A returned selection is not recorded as a user choice: this hook appends
+     * no `model/selection`. The next step starts from the Agent's then-current
+     * selection, which the step's own `request/header` may have advanced. The
+     * selection must name a provider, model, and optional effort the adapter
+     * accepts; the hook performs no capability validation. Retries inside the
+     * step reuse the resolved selection without calling this hook again.
+     * @param payload.agent - the agent proposing the step.
+     * @param payload.messages - messages claimed for this step, before pre-step rewriting.
+     * @param payload.turn - the turn that will own the step.
+     * @param payload.step - the step proposed by the loop.
+     * @param payload.signal - the current turn's explicit abort signal.
+     * @param payload.modelSelection - baseline selection before this hook; omission of effort uses adapter defaults.
+     * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+     * @mode waterfall
+     */
+    'agent/resolve-step-model'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<Readonly<ModelSelection>>): Promise<Readonly<ModelSelection>>
+    /**
+     * Provide a fallback selection when a step's adopted provider or model
+     * cannot prepare its call, including the call prepared for the config
+     * `agent/request` proposes for that selection, or when the shared admission
+     * budget expires while that call prepares. The loop calls this only
+     * after the selection differs from the step's baseline and `prepareCall()`
+     * for that selection fails, before resolving tools, assembling the prompt,
+     * dispatching `agent/pre-step`, appending `step/start`, admitting input, or
+     * sending a request. `next()` yields `undefined`, which leaves the
+     * preparation failure terminal.
+     *
+     * A listener that owns the failed selection returns the selection the step
+     * should use instead. It must differ from the failed selection; the loop
+     * prepares it once, and a second failure is terminal. The returned
+     * selection governs tools, prompt assembly, `agent/pre-step`,
+     * `agent/request`, `prepareCall()`, and the logged `request/header`, so a
+     * fallback never mixes one model's tool set or prompt with another's
+     * request. A failure after the adopted request is dispatched is never
+     * replayed on the baseline.
+     * @param payload.agent - the agent proposing the step.
+     * @param payload.messages - messages claimed for this step.
+     * @param payload.turn - the turn that will own the step.
+     * @param payload.step - the proposed step.
+     * @param payload.signal - the current turn's explicit abort signal.
+     * @param payload.modelSelection - the adopted selection whose preparation failed.
+     * @param payload.baseline - the step's baseline selection captured before `agent/resolve-step-model`.
+     * @param payload.reason - `prepare_timeout` when the shared admission budget
+     *   expired, or `prepare_failed` when preparation itself failed.
+     * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+     * @mode waterfall
+     */
+    'agent/step-model-fallback'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection>; reason: 'prepare_failed' | 'prepare_timeout' }, next: () => Promise<Readonly<ModelSelection> | undefined>): Promise<Readonly<ModelSelection> | undefined>
+    /**
+     * Supply the cancellation budget that bounds a changed route's final
+     * `agent/request` config and admission `prepareCall()`. The loop dispatches
+     * this only when the step's provider or model differs from the baseline,
+     * before tools, prompt assembly, `agent/pre-step`, `step/start`, input
+     * admission, or any request. `next()` yields the turn's own signal with no
+     * cleanup. A listener that owns a routing deadline returns a lease whose
+     * signal also aborts when that budget expires; the loop releases the lease
+     * once admission settles, including cancellation, timeout, and failure.
+     *
+     * A lease signal that aborts without the turn signal is a preparation
+     * timeout: the loop discards the prepared call and dispatches
+     * `agent/step-model-fallback` with `reason: 'prepare_timeout'`. An external
+     * cancellation always propagates the turn signal's original reason. After
+     * a successful preparation the loop calls `revalidate()`; a reselect
+     * discards the prepared call and re-derives the final config for the
+     * owner's current selection under the same lease.
+     * @param payload.agent - the agent preparing the step.
+     * @param payload.messages - messages claimed for this step.
+     * @param payload.turn - the turn that will own the step.
+     * @param payload.step - the proposed step.
+     * @param payload.signal - the current turn's explicit abort signal.
+     * @param payload.modelSelection - selection the step adopted for the changed route.
+     * @param payload.baseline - selection captured before `agent/resolve-step-model`.
+     * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+     * @mode waterfall
+     */
+    'agent/step-model-admission'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection> }, next: () => Promise<StepAdmissionLease>): Promise<StepAdmissionLease>
+    /**
      * Replace the frozen call configuration. `await next()` yields the config
      * the machine would use (the step's model selection with agent options on
      * the first request, the logged header's controls afterwards); a
      * replacement may adjust controls but must keep the provider, model, and
-     * reasoning effort selection. On step admission,
-     * this runs after assembly and `step/start`, before the system prompt and
-     * accepted user batch are committed. Cancellation here or during subsequent
+     * reasoning effort selection. On step admission it runs before the system
+     * prompt and accepted user batch are committed. For a selection that
+     * changes the step's baseline route it runs before tools, assembly,
+     * `agent/pre-step`, and `step/start`, so the final config is what the
+     * target's admission preparation binds and a preparation failure can still
+     * fall back safely; otherwise it runs after assembly and `step/start`.
+     * Cancellation here or during subsequent
      * `prepareCall()` resolution commits neither. The prepared call capability
      * governs prompt admission. Model-visible content must use logged channels;
      * this waterfall cannot mutate messages.

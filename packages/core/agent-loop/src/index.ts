@@ -379,7 +379,9 @@ export class AgentLoop extends Service implements AgentFactory {
       && previous.reasoningEffort !== undefined) {
       selection.reasoningEffort = previous.reasoningEffort
     }
-    agent.model.select(selection)
+    // The run's configured route is a default, not a user decision: a manual
+    // lock recorded in the Session stays authoritative across resume.
+    agent.model.select(selection, { source: 'configured' })
   }
 
   /** Report a contained declarative-start failure to identity-bound consumers. */

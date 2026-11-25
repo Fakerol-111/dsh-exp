@@ -101,9 +101,15 @@ export interface ModelSelectInjected {
    */
   resolveText: (text: NonNullable<ModelCatalogModel['badge']>['text']) => string
   /**
-   * Select a complete provider/model/reasoning selection.
+   * Select a complete provider/model/reasoning selection as a manual choice.
    * @param selection - model selection and optional adapter-owned effort.
    * @returns the Host outcome, or undefined when this Session cannot select a model.
    */
   select: (selection: ModelSelection) => Promise<RemoteResult<void> | undefined>
+  /**
+   * Release the manual lock so routing may change the step selection again.
+   * Keeps the current selection's value. Omitted by faces that expose no lock.
+   * @returns the Host outcome, or undefined when this Session cannot select a model.
+   */
+  releaseAutomatic?: () => Promise<RemoteResult<void> | undefined>
 }

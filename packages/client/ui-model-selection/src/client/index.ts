@@ -48,9 +48,19 @@ function rowId(providerId: string, modelId: string): string {
   return `${providerId}/${modelId}`
 }
 
+/** Popup row that releases a manual lock so routing may switch again. */
+const AUTOMATIC_ROW_ID = 'automatic'
+
 /** Flatten the directory into popup rows; failure rows are listed for visibility but never selectable. */
 function optionsOf(directory: ModelDirectoryState, t: TranslateNS<'model'>): SelectOption[] {
   const rows: SelectOption[] = []
+  // The release row is meaningful only while a manual lock is in effect.
+  if (directory.current !== null && directory.source === 'manual') {
+    rows.push({
+      id: AUTOMATIC_ROW_ID,
+      label: t('option.automatic'),
+    })
+  }
   for (const group of orderModelProviders(directory.groups)) {
     const name = group.id === 'deepseek-account' ? t('provider.account') : group.name
     for (const model of group.models) {
@@ -150,6 +160,17 @@ export function apply(ctx: ClientContext): void {
             throw new Error('model selection is unavailable for addressed subagent sessions')
           }
           const directory = models.directoryFor(session.sessionId)
+          if (option.id === AUTOMATIC_ROW_ID) {
+            const current = directory.store.getSnapshot().current
+            if (current !== null) {
+              const released = await directory.select(current, 'automatic')
+              if (!released.ok) {
+                if (released.error.code === 'session/writer-held') throw new Error(t('error.sessionInUse'))
+                throw released.error
+              }
+            }
+            return
+          }
           const selection = selectionOf(directory.store.getSnapshot(), option.id)
           if (selection === undefined) {
             throw new Error('this provider\'s catalog failed to load — pick a model from a loaded group')
@@ -189,6 +210,12 @@ export function apply(ctx: ClientContext): void {
           select: (selection: ModelSelection) => available
             ? directory.select(selection)
             : Promise.resolve(undefined),
+          releaseAutomatic: () => {
+            const current = directory.store.getSnapshot().current
+            return available && current !== null
+              ? directory.select(current, 'automatic')
+              : Promise.resolve(undefined)
+          },
         }
       },
     }, ModelSelect))

@@ -26,6 +26,8 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { createSessionTestRemote } from './test-remote.ts'
 
 const SUMMARY_EXCLUDED_KEYS = ['turnOutline', 'sessionStats', 'todos', 'imageLimits', 'contextPressure', 'contextBreakdown'] as const
+/** Additional units the list omits whose live values are timing-dependent. */
+const SUMMARY_HIDDEN_KEYS = [...SUMMARY_EXCLUDED_KEYS, 'modelUsageBySession', 'taskTiming'] as const
 
 const ownedContexts = new Set<Context>()
 afterEach(async () => {
@@ -98,7 +100,7 @@ describe('session.list summary payload', () => {
     if (session === undefined) throw new Error('session was not created')
     const everyWireKey = Object.keys(ctx.sessionProjections.snapshot(session).values)
     // The fixture must actually exercise the excluded units.
-    for (const key of SUMMARY_EXCLUDED_KEYS) expect(everyWireKey).toContain(key)
+    for (const key of SUMMARY_HIDDEN_KEYS) expect(everyWireKey).toContain(key)
 
     expect([...ctx.sessionProjections.summaryKeys()]).not.toContain('turnOutline')
 
@@ -106,10 +108,10 @@ describe('session.list summary payload', () => {
     if (!response.ok) throw new Error('unreachable')
     const row = response.value.items.find(item => item.sessionId === id)
     const served = Object.keys(row?.projections?.values ?? {})
-    expect(served.sort()).toEqual(everyWireKey.filter(key => !SUMMARY_EXCLUDED_KEYS.includes(
-      key as (typeof SUMMARY_EXCLUDED_KEYS)[number],
+    expect(served.sort()).toEqual(everyWireKey.filter(key => !SUMMARY_HIDDEN_KEYS.includes(
+      key as (typeof SUMMARY_HIDDEN_KEYS)[number],
     )).sort())
-    for (const key of SUMMARY_EXCLUDED_KEYS) expect(served).not.toContain(key)
+    for (const key of SUMMARY_HIDDEN_KEYS) expect(served).not.toContain(key)
     // An ordinary wire unit is still there with its value.
     expect(row?.projections?.values.sessionListMetadata).toMatchObject({ blank: false })
   })

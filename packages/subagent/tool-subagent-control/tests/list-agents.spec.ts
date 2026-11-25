@@ -129,6 +129,30 @@ describe('list_agents', () => {
     ])
   })
 
+  it('keeps caller-owned private activations undiscoverable and unaddressable', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const { ctx, parent } = await setupWith(new GatedAdapter([{ chunks: textResponse('private result'), gate: gate.promise }]))
+    const started = await ctx.subagents.startActivation({
+      delivery: 'caller', privateFromParent: true, provider: 'spawn', label: 'private work segment',
+      prompt: [{ type: 'text', text: 'complete this segment' }], parent, signal: testToolSignal,
+    })
+
+    const listed = await callTool(ctx, 'list_agents', {}, parent)
+    expect(text(listed)).toBe('lead [inactive] — root agent')
+    const messaged = await callTool(ctx, 'send_message', {
+      agent: started.childId,
+      message: 'continue this private work',
+    }, parent)
+    expect(messaged.isError).toBe(true)
+    const waitSchema = ctx.tools.schemas().find(schema => schema.name === 'wait_agent')
+    expect(Object.keys((waitSchema?.parameters as { properties?: Record<string, unknown> }).properties ?? {}))
+      .toEqual(['timeout_ms'])
+
+    gate.resolve(undefined)
+    await started.result
+    await started.dispose()
+  })
+
   it('omits external leaves without diagnostics', async () => {
     const { ctx, parent } = await setup([])
     parent.session.append('subagent/catalog', {

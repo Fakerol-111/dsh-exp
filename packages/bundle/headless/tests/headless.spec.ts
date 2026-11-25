@@ -1,6 +1,7 @@
 /** Direct one-shot Agent driving, exact Session adoption, machine-readable projection, and exit mapping. */
 
 import { Readable } from 'node:stream'
+import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -894,7 +895,44 @@ describe('headless runner', () => {
     })
     try {
       const session = test.ctx.sessions.create(brandString<SessionId>('session-effort'), { meta: { cwd: process.cwd() } })
-      session.append('model/selection', { provider: 'test-provider', model: savedModel, reasoningEffort: brandString<ReasoningEffortId>('high') })
+      session.append('model/selection', {
+        provider: 'test-provider',
+        model: savedModel,
+        reasoningEffort: brandString<ReasoningEffortId>('high'),
+        // A configured selection may be replaced by the resume-time default;
+        // a manual one is covered by the lock test below.
+        source: 'configured',
+      })
+      expect(await test.run()).toMatchObject({ code: 0, out: 'resumed answer\n', err: '' })
+    } finally {
+      await test.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps a manual selection across resume instead of the configured route', async () => {
+    const test = await bench({
+      afterPrompt(session, message, agent) {
+        expect(agent.model.current()).toEqual({
+          provider: 'test-provider', model: 'other-model', reasoningEffort: 'high',
+        })
+        appendTurn(session, 1, message, 'resumed answer', true)
+      },
+    }, {
+      sessionId: 'session-locked',
+      observe: () => Promise.resolve({
+        header: { cwd: process.cwd(), origin: 'user' },
+        events: [],
+        [Symbol.dispose]() {},
+      }),
+    })
+    try {
+      const session = test.ctx.sessions.create(brandString<SessionId>('session-locked'), { meta: { cwd: process.cwd() } })
+      session.append('model/selection', {
+        provider: 'test-provider',
+        model: 'other-model',
+        reasoningEffort: brandString<ReasoningEffortId>('high'),
+        source: 'manual',
+      })
       expect(await test.run()).toMatchObject({ code: 0, out: 'resumed answer\n', err: '' })
     } finally {
       await test.ctx.fiber.dispose()
@@ -1331,6 +1369,162 @@ describe('headless runner', () => {
   it('fails loud without the launcher-provided exit request', () => {
     const ctx = new Context()
     expect(() => { apply(ctx, { task: 't' }) }).toThrow('must provide ctx.appExit')
+  })
+
+  it('resolves and records the first task selection before creating the Agent', async () => {
+    const order: string[] = []
+    let outcome: unknown
+    let decisionEntry = 0
+    let recordedStartedAt: number | undefined
+    const test = await bench({
+      afterPrompt(session, message, agent) {
+        order.push('prompt')
+        expect(agent.options).toEqual({
+          provider: 'routed-provider',
+          model: 'routed-model',
+          reasoningEffort: 'high',
+        })
+        appendTurn(session, 1, message, 'done', true)
+      },
+    })
+    const decision = {
+      async resolveTaskStart(input: {
+        taskRunId: string
+        task: string
+        baseline: { provider: string; model: string }
+        acceptedAt: number
+      }) {
+        decisionEntry = performance.now()
+        order.push('decision')
+        expect(test.ctx.sessions.list()).toHaveLength(0)
+        expect(input.taskRunId).toBe('turn:1')
+        expect(input.task).toBe('do the thing')
+        expect(input.baseline).toEqual({ provider: 'test-provider', model: 'test-model' })
+        expect(input.acceptedAt).toBeGreaterThan(0)
+        outcome = {
+          selection: { provider: 'routed-provider', model: 'routed-model', reasoningEffort: 'high' },
+          status: 'applied',
+          decisionId: 'decision:1',
+          telemetry: {
+            decisionId: 'decision:1',
+            taskRunId: 'turn:1',
+            stage: 'task_start',
+            provider: 'alibaba',
+            model: 'decision-model-preview',
+            usage: { inputTokens: 5 },
+            usageStatus: 'reported',
+            startedAt: 1,
+            endedAt: 2,
+            blockingMs: 1,
+            blocking: true,
+            outcome: 'applied',
+          },
+        }
+        return outcome
+      },
+      bindTaskStart(agent: Agent, bound: unknown) {
+        order.push('bind')
+        expect(bound).toBe(outcome)
+        expect(agent.options.model).toBe('routed-model')
+      },
+    }
+    test.ctx.provide('decisionRouting', decision as never)
+    test.ctx.provide('tokenMeter', {
+      recordTaskStart: (_session: Session, start: { turn: number; acceptedAt: number; startedAt?: number }) => {
+        order.push('task-start')
+        expect(start.turn).toBe(1)
+        expect(start.acceptedAt).toBeGreaterThan(0)
+        recordedStartedAt = start.startedAt
+      },
+      recordDecisionTelemetry: (_session: Session, record: { decisionId: string }) => {
+        order.push('telemetry')
+        expect(record.decisionId).toBe('decision:1')
+      },
+    } as never)
+    try {
+      const result = await test.run()
+      expect(result.code).toBe(0)
+      expect(order).toEqual(['decision', 'bind', 'task-start', 'telemetry', 'prompt'])
+      // The monotonic start precedes the Decision call, so the persisted task
+      // elapsed covers the decision wait instead of starting at Agent creation.
+      expect(recordedStartedAt).toBeDefined()
+      expect(recordedStartedAt ?? 0).toBeLessThanOrEqual(decisionEntry)
+    } finally { await test.ctx.fiber.dispose() }
+  })
+
+  it('ignores an incomplete decision routing service', async () => {
+    const test = await bench({
+      afterPrompt(session, message, agent) {
+        expect(agent.options).toEqual({ provider: 'test-provider', model: 'test-model' })
+        appendTurn(session, 1, message, 'done', true)
+      },
+    })
+    test.ctx.provide('decisionRouting', {
+      resolveTaskStart: async () => ({ selection: { provider: 'other-provider', model: 'other-model' }, status: 'applied' }),
+    } as never)
+    try {
+      const result = await test.run()
+      expect(result.code).toBe(0)
+    } finally { await test.ctx.fiber.dispose() }
+  })
+
+  it('binds a disabled outcome without recording decision telemetry', async () => {
+    let bound = false
+    const test = await bench({
+      afterPrompt(session, message) {
+        appendTurn(session, 1, message, 'done', true)
+      },
+    })
+    test.ctx.provide('decisionRouting', {
+      resolveTaskStart: async () => ({
+        selection: { provider: 'test-provider', model: 'test-model' },
+        status: 'disabled',
+        suggestions: [],
+        blockingMs: 0,
+      }),
+      bindTaskStart: () => { bound = true },
+    } as never)
+    test.ctx.provide('tokenMeter', {
+      recordTaskStart: () => { throw new Error('must not record a task start') },
+      recordDecisionTelemetry: () => { throw new Error('must not record a decision') },
+    } as never)
+    try {
+      const result = await test.run()
+      expect(result.code).toBe(0)
+      expect(bound).toBe(true)
+    } finally { await test.ctx.fiber.dispose() }
+  })
+
+  it('stops before creating an Agent when the pre-Agent decision is cancelled', async () => {
+    const test = await bench({ afterPrompt() { throw new Error('must not run') } })
+    test.ctx.provide('decisionRouting', {
+      resolveTaskStart: async () => { throw new Error('Task cancelled') },
+      bindTaskStart: () => { throw new Error('must not bind') },
+    } as never)
+    try {
+      const result = await test.run()
+      expect(result.code).toBe(1)
+      expect(result.err).toContain('Task cancelled')
+      expect(test.ctx.sessions.list()).toHaveLength(0)
+    } finally { await test.ctx.fiber.dispose() }
+  })
+
+  it('does not reclassify a resumed Session as a task start', async () => {
+    let calls = 0
+    const test = await bench({ afterPrompt() { throw new Error('must not run') } }, { sessionId: 'session-missing' })
+    test.ctx.provide('decisionRouting', {
+      resolveTaskStart: async () => {
+        calls += 1
+        throw new Error('must not decide')
+      },
+      bindTaskStart: () => { calls += 1 },
+    } as never)
+    try {
+      const result = await test.run()
+      expect(result.code).toBe(1)
+      expect(result.err).toContain('does not exist')
+      expect(calls).toBe(0)
+    } finally { await test.ctx.fiber.dispose() }
   })
 
   it('validates config: the task and run options are optional', () => {

@@ -443,6 +443,18 @@ export interface SessionEventMap {
 export type SessionEventType = keyof SessionEventMap
 
 /**
+ * Merge-extensible registry of event types that may be written with
+ * `ignorable: true`. Only informational, log-only records belong here: a
+ * reader that does not know the type may safely skip them without changing
+ * model history or request reconstruction. `Session.appendIgnorable()` is the
+ * only writer allowed to set the marker.
+ */
+export interface IgnorableSessionEventMap {}
+
+/** The merge-extensible event types accepted by {@link Session.appendIgnorable}. */
+export type IgnorableSessionEventType = keyof IgnorableSessionEventMap
+
+/**
  * The subset of {@link SessionEventType} values whose events produce LLM
  * messages and are eligible to appear on the ordered surface. Only these
  * event types may carry {@link SurfaceOp}; system, user, and tool events may also cite

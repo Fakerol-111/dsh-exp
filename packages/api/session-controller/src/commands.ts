@@ -2,14 +2,23 @@
 
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { continuationProjectionDefinition, type ContinuationState } from './continuation.ts'
+import {
+  acceptedClock,
+  attemptOutcome,
+  promptText,
+  routeFirstTask,
+  type FirstTaskRoutingResult,
+} from './first-prompt.ts'
 
 import { modelAvailable } from './catalog.ts'
 import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
 import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import type {
+  AdmittedPromptContentPart,
   AttachmentAdmissionPart,
 } from '@deepseek-ai/dsh-attachment'
 import type { FileUploadReceiptId, StagedAttachment } from '@deepseek-ai/dsh-client-file-upload/types'
@@ -93,6 +102,12 @@ export class SessionCommandController {
     requests: Set<SessionRequestId>
   }>()
 
+  /** Incremental first-task scan per Session; the log remains the recovery source. */
+  private readonly firstTaskScans = new WeakMap<Session, {
+    offset: SessionLogOffset
+    first: boolean
+  }>()
+
   private continuation!: ProjectionHandle<ContinuationState>
 
   /** Register complete-history empty-prompt eligibility. @returns when command admission is ready. */
@@ -164,6 +179,10 @@ export class SessionCommandController {
    * @returns the normalized selection recorded for the Session, without waiting for default persistence.
    */
   async selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+    const requestedSource: string | undefined = request.source
+    if (requestedSource !== undefined && requestedSource !== 'manual' && requestedSource !== 'automatic') {
+      throw new RemoteError('gateway/bad-request', 'model selection source must be "manual" or "automatic"', {})
+    }
     const agent = await this.resolveAgent(request.sessionId)
     return this.agents.serializeImageAdmission(agent, async () => {
       try {
@@ -176,12 +195,15 @@ export class SessionCommandController {
             : { reasoningEffort: brandString<ReasoningEffortId>(request.reasoningEffort) }),
         }
         await this.ctx.llm.resolveCallConfig(selected)
-        agent.model.select(selected)
-        void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
-          this.ctx.logger.warn(
-            `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
-          )
-        })
+        agent.model.select(selected, { source: request.source ?? 'manual' })
+        // Releasing the lock to automatic is not a new deployment default.
+        if (request.source !== 'automatic') {
+          void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
+            this.ctx.logger.warn(
+              `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
+            )
+          })
+        }
         return { selected: { ...selected } }
       } catch (error) {
         if (remoteErrorOf(error) !== undefined) throw error
@@ -316,11 +338,21 @@ export class SessionCommandController {
   /**
    * Admit one prompt after Agent and attachment validation; the Remote method
    * has already validated the content and built the durable message source.
+   * Submissions of one Session run in arrival order. A fresh conversation's
+   * first non-empty submission resolves its task-start Decision before the
+   * message enters the inbox; every later submission goes straight to the
+   * Agent Loop.
    * @param request - Session identity, prompt content, and delivery mode.
    * @param source - caller metadata recorded on the accepted ordinary or retry user message.
+   * @param signal - caller cancellation; aborting before insertion admits nothing.
    * @returns acknowledgement that the Agent accepted the prompt.
    */
-  async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
+  async prompt(
+    request: SessionPromptRequest,
+    source: MessageSource,
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<SessionPromptValue> {
+    signal.throwIfAborted()
     const agent = await this.resolveAgent(request.sessionId)
     if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
@@ -345,47 +377,186 @@ export class SessionCommandController {
     )
     // Encoded images and image upload receipts both make an image prompt.
     const hasImage = admission.content.some(part => part.type === 'image')
-    const admit = async (): Promise<SessionPromptValue> => {
-      try {
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
-        if (hasImage) {
-          const current = agent.model.current()
-          if (current !== undefined) {
-            const model = await this.ctx.llm.resolveModelInfo(current.provider, current.model)
-            if (model.inputModalities !== undefined && !model.inputModalities.includes('image')) {
-              throw new RemoteError(
-                'session/attachment-invalid',
-                `Model "${current.model}" does not support image input.`,
-                { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
-              )
-            }
-          }
-        }
-        const content = await this.ctx.attachments.admitPromptContent(admission.content)
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
-        const message: UserMessage = createUserMessage({ content, source })
-        if (this.ctx.agents.get(agent.id) !== agent) {
-          throw new RemoteError(
-            'session/not-found',
-            `session "${agent.id}" was disposed during prompt admission`,
-            { sessionId: agent.id },
-          )
-        }
-        using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        if (request.mode === 'steer') agent.steer(message)
-        else agent.followup(message)
-        binding.commit()
-      } catch (error) {
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
-        if (remoteErrorOf(error) !== undefined) throw error
-        if (error instanceof AttachmentError) {
-          throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
-        }
-        throw new RemoteError('session/agent-busy', 'prompt rejected', { reason: String(error) })
+    // The validated submission reserves its arrival position now. Intake may
+    // run concurrently with earlier submissions, as a retry's preparation
+    // does; the Decision and inbox insertion wait for the earlier turn.
+    const turn = this.agents.beginPromptAdmission(agent)
+    // Acceptance covers attachment intake and the task Decision, so a first
+    // task reports the whole wait a user experienced.
+    const accepted = acceptedClock()
+    // Submission-scoped identity for a settlement when no turn ever opens.
+    const attemptId = `submit:${request.requestId}:${randomUUID()}`
+    let content: readonly AdmittedPromptContentPart[] | undefined
+    try {
+      content = hasImage
+        // Image admission shares its lock with model selection, so the route
+        // checked for image input is still the route the message is admitted under.
+        ? await this.agents.serializeImageAdmission(agent, async () => {
+          // A serialized retry waits for the earlier turn to insert, then
+          // reuses that acceptance instead of preparing the image again.
+          await turn.prior
+          if (this.hasPromptRequest(agent.session, request.requestId)) return undefined
+          await this.requireImageModel(agent)
+          return await this.ctx.attachments.admitPromptContent(admission.content)
+        })
+        : await this.ctx.attachments.admitPromptContent(admission.content)
+    } catch (error) {
+      if (!this.hasPromptRequest(agent.session, request.requestId)) {
+        this.settleAttempt(agent, attemptId, accepted, signal.aborted, undefined, undefined)
       }
+      turn.release()
+      return this.promptError(agent, request, signal, error)
+    }
+    if (content === undefined || this.hasPromptRequest(agent.session, request.requestId)) {
+      turn.release()
       return { accepted: true }
     }
-    return hasImage ? this.agents.serializeImageAdmission(agent, admit) : admit()
+    await turn.prior
+    let routed: FirstTaskRoutingResult | undefined
+    let decisionStartedAt: number | undefined
+    try {
+      if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+      if (this.isFirstTask(agent.session)) {
+        decisionStartedAt = performance.now()
+        routed = await routeFirstTask(
+          this.ctx,
+          agent,
+          {
+            requestId: request.requestId,
+            task: promptText(admission.content),
+            acceptedAt: accepted.acceptedAt,
+            attemptId,
+            signal,
+          },
+          hasImage,
+        )
+      }
+      signal.throwIfAborted()
+      const message: UserMessage = createUserMessage({ content, source })
+      if (this.ctx.agents.get(agent.id) !== agent) {
+        throw new RemoteError(
+          'session/not-found',
+          `session "${agent.id}" was disposed during prompt admission`,
+          { sessionId: agent.id },
+        )
+      }
+      // The entry acceptance reaches the turn this input opens or joins, so
+      // admission and Decision waits count toward the task's elapsed time.
+      this.ctx.get('tokenMeter')?.recordTaskStart(agent.session, {
+        messageId: message.id,
+        acceptedAt: accepted.acceptedAt,
+        startedAt: accepted.startedAt,
+      })
+      using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
+      if (request.mode === 'steer') agent.steer(message)
+      else agent.followup(message)
+      binding.commit()
+    } catch (error) {
+      if (!this.hasPromptRequest(agent.session, request.requestId)) {
+        this.settleAttempt(agent, attemptId, accepted, signal.aborted, decisionStartedAt, routed)
+      }
+      return this.promptError(agent, request, signal, error)
+    } finally {
+      turn.release()
+    }
+    return { accepted: true }
+  }
+
+  /**
+   * Settle a submission that never became durable, so no task row stays
+   * running and the next submission starts from its own acceptance.
+   */
+  private settleAttempt(
+    agent: Agent,
+    attemptId: string,
+    accepted: { readonly acceptedAt: number; readonly startedAt: number },
+    aborted: boolean,
+    decisionStartedAt: number | undefined,
+    routed: FirstTaskRoutingResult | undefined,
+  ): void {
+    const meter = this.ctx.get('tokenMeter')
+    if (meter === undefined) return
+    const measured = decisionStartedAt === undefined
+      ? 0
+      : Math.max(0, performance.now() - decisionStartedAt)
+    const telemetry = routed?.decision.telemetry
+    if (telemetry !== undefined) {
+      // The Decision named turn 1 before any turn existed; this attempt never
+      // opened one, so its known usage moves to the settled submission run.
+      meter.recordDecisionTelemetry(agent.session, { ...telemetry, taskRunId: attemptId })
+    }
+    meter.recordTaskOutcome(agent.session, attemptOutcome(
+      accepted,
+      attemptId,
+      aborted ? 'aborted' : 'error',
+      // Routing already measured the complete wait through its final image
+      // check; only a route that never returned falls back to the entry's own
+      // measurement. A record's pre-validation blocking is never preferred.
+      routed?.blockingMs ?? measured,
+    ))
+  }
+
+  /** Translate one prompt-admission failure, preserving acceptance and cancellation. */
+  private promptError(
+    agent: Agent,
+    request: SessionPromptRequest,
+    signal: AbortSignal,
+    error: unknown,
+  ): SessionPromptValue {
+    if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+    // Cancellation keeps the caller's own reason instead of becoming a busy failure.
+    if (signal.aborted) throw signal.reason
+    if (remoteErrorOf(error) !== undefined) throw error
+    if (error instanceof AttachmentError) {
+      throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
+    }
+    throw new RemoteError('session/agent-busy', 'prompt rejected', { reason: String(error) })
+  }
+
+  /** Reject an image prompt whose current route cannot receive images. */
+  private async requireImageModel(agent: Agent): Promise<void> {
+    const current = agent.model.current()
+    if (current === undefined) return
+    const model = await this.ctx.llm.resolveModelInfo(current.provider, current.model)
+    if (model.inputModalities !== undefined && !model.inputModalities.includes('image')) {
+      throw new RemoteError(
+        'session/attachment-invalid',
+        `Model "${current.model}" does not support image input.`,
+        { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
+      )
+    }
+  }
+
+  /**
+   * Whether one submission opens a fresh conversation's first task. The scan
+   * advances with the durable log: a started turn or any earlier admitted user
+   * or retry message ends the first-task window, including after a restart.
+   */
+  private isFirstTask(session: Session): boolean {
+    let scan = this.firstTaskScans.get(session)
+    if (scan === undefined) {
+      scan = { offset: SessionLogOffset(0), first: true }
+      this.firstTaskScans.set(session, scan)
+    }
+    if (!scan.first) return false
+    if (scan.offset !== session.seq) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing durable-log scan, retained for first-task recovery.
+      for (const event of session.snapshotEvents(scan.offset)) {
+        if (event.type === 'turn/start') {
+          scan.first = false
+          break
+        }
+        const admitted = event.type === 'user/message'
+          ? [event.data]
+          : event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+        if (admitted.some(message => message.source.kind === 'user' || message.source.kind === 'retry')) {
+          scan.first = false
+          break
+        }
+      }
+      scan.offset = SessionLogOffset(session.seq)
+    }
+    return scan.first
   }
 
   /** Recover first input acceptance, including claimed or removed messages, from unseen log entries. */
