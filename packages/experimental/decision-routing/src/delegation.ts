@@ -35,8 +35,11 @@ interface SubagentRuntimePort {
   }>
 }
 
+/** One candidate the parent may hand the declared segment to. */
 export interface DelegationOption {
+  /** Option key carried by the Decision suggestion. */
   readonly optionKey: string
+  /** The allowlisted candidate a chosen option starts. */
   readonly candidate: DecisionCandidateConfig
 }
 
@@ -52,12 +55,20 @@ interface WorkIntent {
   readonly acceptance: string
 }
 
-/** Build stable option keys for the submitted candidates. */
+/**
+ * Build the stable option key for one submitted candidate.
+ * @param candidateId - candidate id exactly as the plugin configuration declares it.
+ * @returns the key a Decision suggestion carries for that candidate.
+ */
 export function delegationOptionKey(candidateId: string): string {
   return `delegate:${candidateId}`
 }
 
-/** Parse one host-issued candidate option key. */
+/**
+ * Read the candidate id back out of a host-issued option key.
+ * @param key - option key from a Decision suggestion.
+ * @returns the candidate id, or undefined when the key is not one this host issued.
+ */
 export function parseDelegationOption(key: string): { readonly candidateId: string } | undefined {
   const match = /^delegate:([^:]+)$/.exec(key)
   return match?.[1] === undefined ? undefined : { candidateId: match[1] }
@@ -147,7 +158,12 @@ export class DelegationController {
     this.deliverNotice(session)
   }
 
-  /** Return eligible candidates only when the latest assistant text has an executable acceptance command. */
+  /**
+   * List the candidates this step may hand off to.
+   * @param session - parent Session whose origin and budget gate delegation.
+   * @param signals - the claimed step's tool batches and latest assistant text.
+   * @returns the eligible options; empty when the step may not delegate.
+   */
   available(session: Session, signals: SessionSignals): DelegationOption[] {
     if (session.header.origin === 'subagent' || (this.budgets.get(session) ?? 0) >= this.config.maxPerTask) return []
     if (signals.batches.filter(batch => batch.outcomes.length > 0).length < this.config.offerAfterToolBatches) return []
@@ -155,12 +171,20 @@ export class DelegationController {
     return this.config.candidates.map(candidate => ({ optionKey: delegationOptionKey(candidate.id), candidate }))
   }
 
-  /** Read the count of completed delegated segments and its per-task limit. */
+  /**
+   * Report how many segments this task run already delegated.
+   * @param session - parent Session holding the budget.
+   * @returns the used count and its per-task limit, `Infinity` when the configuration sets no cap.
+   */
   used(session: Session): { readonly used: number; readonly max: number } {
     return { used: this.budgets.get(session) ?? 0, max: this.config.maxPerTask }
   }
 
-  /** Record a shadow-mode suggestion without starting a child. */
+  /**
+   * Report a suggestion without starting a child.
+   * @param option - candidate the Decision suggested.
+   * @returns the shadow outcome carrying that candidate's identity.
+   */
   shadow(option: DelegationOption): DecisionDelegationOutcome {
     return {
       status: 'shadow', candidateId: option.candidate.id,
@@ -168,7 +192,19 @@ export class DelegationController {
     }
   }
 
-  /** Suspend the parent step until the selected segment has finished and passed acceptance. */
+  /**
+   * Suspend the parent step until the selected segment has finished and passed acceptance.
+   * @param agent - parent Agent whose step is suspended.
+   * @param option - the selected candidate.
+   * @param decisionId - native Decision id recorded in the audit line.
+   * @param turn - parent turn the segment belongs to.
+   * @param step - parent step the segment belongs to.
+   * @param signal - cancels the wait and disposes the child.
+   * @param intentClarity - the Decision's classification of the declared intent.
+   * @param intentText - assistant text that declared the work intent.
+   * @param changedFiles - paths already changed before this segment started.
+   * @returns the outcome the parent records for this step.
+   */
   async spawn(
     agent: Agent,
     option: DelegationOption,
