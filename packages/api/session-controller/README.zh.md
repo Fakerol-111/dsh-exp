@@ -31,6 +31,10 @@ fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次
 
 提示重试按首次已提交入队记录中的请求标识去重，消息被领取或删除后仍然有效。异步附件准备结束后再次检查，因此并发重试只接受一条输入。接受确认入队，不代表执行或完成。
 
+新建空会话时不会发出 Decision 调用。首个非空提交在写入 inbox 前解析可选的实验性首任务路由服务。每个 Session 的准入顺序为每次提交保留位置：附件接纳可与更早的提交重叠，而去重、首任务判定、选模记录、计时与入队按顺序串行。并发提交保持到达顺序；同一 requestId 只入队一次，同一新会话最多触发一次 task_start Decision。用户手动选择会锁定路由，因此跳过路由；Decision 等待期间的手动改选优先于迟到的结果。自动应用的路由必须能接收本次提交的图片，否则保留基线；不兼容的手动选择会拒绝该提示词。取消或 Agent 销毁会丢弃迟到的 Decision，既不入队也不改写选模。取消会立即结束等待，即使图片能力查询仍未返回，并释放该次提交的准入顺序；Decision 的实测阻塞包含图片能力查询与改选重查的等待，被取消的 Decision 记为 unavailable，拒绝码为 `cancelled`。未挂载路由服务的部署保持原提交路径。每次受理的提交都会把入口受理时间关联到本轮将领取的消息，因此附件接纳与 Decision 等待都计入任务耗时。没有开启 turn 的提交在入口结算为已取消或失败的提交记录；已取得的 Decision 用量与实测阻塞保留在该记录上，下一次提交使用自己的起点，因此 off 模式仍能查看任务耗时。
+
+`session.conversationTelemetry` 读取当前对话根 Session 的 provider/model 用量行、任务运行与 Decision 记录；`session.observeConversationTelemetry` 在该根或其在线委派后代提交相关事件后发布完整替换快照。两者都受访问控制，并需要 token-meter 服务。返回值就是 token-meter 的投影：委派子会话归入所属根对话，普通 fork 独立，fork 继承前缀不重复计费，Decision 用量单列，外部或不可读的子会话保持显式标记而不是计为 0。切换对话的消费方会中止旧流，迟到的结果不会覆盖新视图。
+
 控制器通过可选服务方法 `agentPresets.presetForSession(session)` 读取 Session 已记录的预设。null 结果表示未记录预设；服务缺席表示控制器无法获知预设身份。
 
 历史页与 follow opening 快照为每个持久 Session 事件携带一条 `{ type: 'event', event: SessionWireEvent }` record。Client 把每条已接受 record 保留为一个持久 `SessionEventLikeEntry`；Assistant token 边界保留在 `assistant/message` 或 `assistant/attempt` 的紧凑流内。工具参数、结果内容、失败信息和 `tool/result.data.meta` 原样通过；控制器不解析工具定义、不运行展示转换器，也不附加 UI 数据。

@@ -114,6 +114,65 @@ Replay owner for one service-wide estimator and isolated per-session folds.
 contextPressure(session: Session): Pick<ContextPressureProjection, 'pressureTokens' | 'contextWindow'>
 
 /**
+ * Read one Session's settled usage by actual provider/model.
+ * @param session - Session whose own durable log is read; fork-inherited events are excluded.
+ * @returns route rows plus the explicit unattributed row.
+ */
+modelUsage(session: Session): ModelUsageBySessionProjection
+
+/**
+ * Aggregate one conversation root and its delegated subagent descendants.
+ * Live children read their own projections; completed children that are no
+ * longer live are read through `sessionQuery` when that service is mounted.
+ * @param root - conversation root Session; parent and sibling Sessions are not included.
+ * @param signal - cancellation of persisted child listing and reads.
+ * @returns root/delegated model rows and explicit external/unavailable coverage.
+ */
+conversationUsage(root: Session, signal?: AbortSignal): Promise<ConversationUsage>
+
+/**
+ * Read durable task timing and persisted Decision diagnostics.
+ * @param session - Session whose durable telemetry log is read.
+ * @returns task runs in acceptance order; an open run is marked incomplete.
+ */
+taskRuns(session: Session): readonly TaskRunTiming[]
+
+/**
+ * Persist an entry-level acceptance time that may precede the durable record
+ * of its task. The `turn` form seeds that turn's run; the `messageId` form
+ * seeds the queued input acceptance that `agent/inbox/spliced` and the turn
+ * claiming the message inherit.
+ * @param session - Session that owns the submission.
+ * @param start - turn or message identity, acceptance timestamp, and any monotonic start captured before a pre-turn wait.
+ */
+recordTaskStart(session: Session, start: TaskRunStart): void
+
+/**
+ * Persist an entry-level task outcome that has no durable turn, such as a
+ * submission cancelled while queued.
+ * @param session - Session that owns the submission.
+ * @param run - caller-measured accepted/ended times and terminal state.
+ */
+recordTaskOutcome(session: Session, run: TaskRunTiming): void
+
+/**
+ * Persist one Decision diagnostic record. Re-recording the same
+ * `decisionId` replaces the prior record. A record that arrives while its
+ * turn clock is live also joins that clock's final snapshot.
+ * @param session - Session that owns the task run.
+ * @param record - caller-measured route, usage, stage, and blocking facts.
+ */
+recordDecisionTelemetry(session: Session, record: DecisionTelemetryRecord): void
+
+/**
+ * Read persisted Decision diagnostics for one Session, including records
+ * that arrived before their task run existed.
+ * @param session - Session whose diagnostic records are read.
+ * @returns records sorted by start time and then decision id.
+ */
+decisionTelemetry(session: Session): readonly DecisionTelemetryRecord[]
+
+/**
  * Measure current request pressure and surface through the durable tail.
  *
  * The effective envelope's routed provider/model selects the request-image

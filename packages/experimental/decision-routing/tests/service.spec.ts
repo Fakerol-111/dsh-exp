@@ -994,6 +994,25 @@ describe('routing configuration', () => {
     expect(enabled.effortSelection).toBe('shadow')
     expect(enabled.modelSwitch).toBe('shadow')
   })
+
+  it('leaves delegation uncapped unless the configuration sets a limit', () => {
+    const route = { provider: 'a', model: 'm', endpoint: 'https://example.test', timeoutMs: 10 }
+    const candidates = [{ id: 'sub_1', provider: 'qwen', model: 'small' }]
+    const uncapped = resolveConfig({
+      enabled: true,
+      maxStateBytes: 100,
+      decision: route,
+      delegation: { mode: 'apply', provider: 'spawn', candidates },
+    })
+    expect(uncapped.delegation?.maxPerTask).toBe(Number.POSITIVE_INFINITY)
+    const capped = resolveConfig({
+      enabled: true,
+      maxStateBytes: 100,
+      decision: route,
+      delegation: { mode: 'apply', provider: 'spawn', maxPerTask: 3, candidates },
+    })
+    expect(capped.delegation?.maxPerTask).toBe(3)
+  })
 })
 
 describe('plugin mount', () => {

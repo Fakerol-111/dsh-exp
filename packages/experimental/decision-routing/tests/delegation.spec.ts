@@ -44,11 +44,20 @@ function harness(
   const appended: unknown[] = []
   const session = { header: { cwd }, append: (...args: unknown[]) => { appended.push(args) } }
   const agent = { id: 'parent', session } as unknown as Agent
+  const listeners = new Map<string, ((...args: unknown[]) => void)[]>()
   const ctx = {
-    on: () => undefined,
+    on: (name: string, handler: (...args: unknown[]) => void) => {
+      const registered = listeners.get(name) ?? []
+      registered.push(handler)
+      listeners.set(name, registered)
+    },
     get: (key: string) => key === 'subagents' ? { startActivation } : undefined,
   } as unknown as Context
-  return { cwd, appended, session: agent.session, agent, controller: new DelegationController(ctx, config(overrides)) }
+  /** Deliver one Host event to the controller's listeners. */
+  const emit = (name: string, ...args: unknown[]): void => {
+    for (const handler of listeners.get(name) ?? []) handler(...args)
+  }
+  return { cwd, appended, session: agent.session, agent, emit, controller: new DelegationController(ctx, config(overrides)) }
 }
 
 describe('delegation options', () => {
@@ -94,6 +103,10 @@ describe('shared workspace execution', () => {
     expect(String(JSON.stringify(specSeen?.['prompt']))).toContain('Already changed files: src/existing.ts')
     expect(readFileSync(join(h.cwd, 'src', 'parser.ts'), 'utf8')).toContain('fixed')
     expect(existsSync(join(h.cwd, '.dsh-delegation'))).toBe(false)
+    // The segment finishes between steps, so the notice waits for its step.
+    expect(h.appended).toHaveLength(0)
+    h.emit('session/event', h.session, { type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
     expect(h.appended).toHaveLength(1)
     const message = JSON.stringify(h.appended[0])
     expect(message).toContain('你声明的那段工作已经完成。')
@@ -122,6 +135,9 @@ describe('shared workspace execution', () => {
     expect(readFileSync(join(h.cwd, 'src', 'parser.ts'), 'utf8')).toBe('before\n')
     expect(existsSync(join(h.cwd, 'src', 'new.ts'))).toBe(false)
     expect(readFileSync(join(h.cwd, 'user-change.txt'), 'utf8')).toBe('keep me\n')
+    expect(h.appended).toHaveLength(0)
+    h.emit('session/event', h.session, { type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
     expect(h.appended).toHaveLength(1)
     const message = JSON.stringify(h.appended[0])
     expect(message).toContain('你声明的那段工作没有做成')
@@ -140,6 +156,9 @@ describe('shared workspace execution', () => {
     expect(outcome.status).toBe('completed')
     expect(disposed).toBe(1)
     expect(existsSync(join(h.cwd, 'partial.txt'))).toBe(false)
+    expect(h.appended).toHaveLength(0)
+    h.emit('session/event', h.session, { type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
     expect(JSON.stringify(h.appended[0])).toContain('小模型执行超时')
   }, 3_000)
 })

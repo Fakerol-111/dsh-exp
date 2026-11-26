@@ -49,9 +49,9 @@ await handle.dispose()   // stops the loop, unregisters, removes the session, un
 
 `agent.model` 实现 `Model` 接口，与 `agent.inbox` 并列。`current()` 返回选择的独立副本：依次读取待生效选择、最近请求的选择和实时 `agent.options`；没有来源同时提供 provider 与 model 时返回 `undefined`。读取不会固定选择，也不会改变已经准备的步骤。
 
-`select({ provider, model, reasoningEffort? })` 完整赋值，从下一个尚未开始准备的步骤生效。省略强度表示使用适配器默认值；选择操作既不继承旧强度，也不查询默认值。与已记录选择相同则不重复记录，但仅与初始 options 相同仍会记录 `model/selection`。调用方负责校验可用性与能力；追加失败沿用 Session 现有的失败保证。
+`select({ provider, model, reasoningEffort? }, { source? })` 完整赋值，从下一个尚未开始准备的步骤生效。省略强度表示使用适配器默认值；选择操作既不继承旧强度，也不查询默认值。`source` 为 `manual`（默认）、`configured` 或 `automatic`。手动选择会锁定该选择：即使值与当前相同也会记录，因此同值用户选择同样能建立锁定；配置的宿主恢复在该锁定存在时会被忽略。`automatic` 是用户显式把选择交还路由，因此会记录并可以替换手动锁定；路由自身绝不通过该 API 记录。`selectionSource()` 返回已记录的来源；在引入来源之前写入的事件按 `manual` 读取，旧记录因此保持锁定。值与来源都相同的记录是无操作。调用方负责校验可用性与能力；追加失败沿用 Session 现有的失败保证。
 
-普通恢复保留持久化选择。明确覆盖模型的入口先形成完整选择：仅在配置未指定强度且路由不变时保留旧的显式强度，然后调用 `select()`。Web 与 ACP 用户选择直接调用 `select()`，因此省略强度表示 Auto。选择 Session 模型不会改变部署默认值。
+普通恢复保留持久化选择。恢复部署默认值的入口调用 `select(..., { source: 'configured' })`，手动锁定会覆盖它；仅在配置未指定强度且路由不变时保留旧的显式强度。Web 与 ACP 用户选择直接调用 `select()`，因此省略强度表示 Auto。选择 Session 模型不会改变部署默认值。
 
 要启用作用域内的切换提示，在 Agent setup 中调用 `dsh-agent` 的 `installModelSelection(agentCtx)`。作用域拥有监听器，并在释放时移除它。
 
@@ -97,7 +97,7 @@ await handle.agent.whenIdle()
 
 ### 步骤准入
 
-`PreStepDecision` 要么是 `{ kind: 'reject' }`，要么是 `{ kind: 'enter', messages, startsRequestSeries? }`。enter 分支包含完整、带标识且冻结的消息批次。接纳不等于提交：组装与 `step/start` 之后，已弃用的 `agent/request` hook 在不改变步骤模型选择的前提下调整控制参数，`prepareCall()` 绑定适配器，循环随后才提交系统提示词与用户批次。在任一异步阶段取消都不会提交这两者。`startsRequestSeries: true` 声明一个独立的模型消息序列；包装下游 enter 的监听器会保留该声明与批次，除非有意替换其中一项。领取会从 inbox 移除候选消息，领取后插入的消息则等待后续边界。
+`PreStepDecision` 要么是 `{ kind: 'reject' }`，要么是 `{ kind: 'enter', messages, startsRequestSeries? }`。enter 分支包含完整、带标识且冻结的消息批次。接纳不等于提交：组装与 `step/start` 之后，已弃用的 `agent/request` hook 在不改变步骤模型选择的前提下调整控制参数，`prepareCall()` 绑定适配器，循环随后才提交系统提示词与用户批次。与基线 provider 或 model 不同的步骤则会先在 `agent/step-model-admission` 租约下解析 `agent/request` 并绑定调用，早于工具、组装、`agent/pre-step` 与 `step/start`；该租约可以携带路由 deadline，并在准备结束后重新校验 owner 的 Session 身份与选择修订，手动改选会丢弃已准备的调用并重新生成配置。在任一异步阶段取消都不会提交这两者。`startsRequestSeries: true` 声明一个独立的模型消息序列；包装下游 enter 的监听器会保留该声明与批次，除非有意替换其中一项。领取会从 inbox 移除候选消息，领取后插入的消息则等待后续边界。
 
 ### 持久 inbox
 
@@ -107,7 +107,7 @@ await handle.agent.whenIdle()
 
 ### 持久模型选择
 
-`Model` 和 `modelSelection` 投影类型在本包定义。默认驱动器与 inbox 一起创建每个 `AgentModel` 并拥有投影注册。每个实例绑定 Session、实时选项和投影读取器，不维护选择的第二份副本。循环在步骤准备前捕获独立选择，并在重试间保留它。
+`Model` 和 `modelSelection` 投影类型在本包定义。默认驱动器与 inbox 一起创建每个 `AgentModel` 并拥有投影注册。每个实例绑定 Session、实时选项和投影读取器，不维护选择的第二份副本。投影在 `lastUsed` 与 `pending` 旁保留最新记录选择的来源，因此手动锁定能跨请求头和恢复存活。循环在步骤准备前捕获独立选择，并在重试间保留它。
 
 ### 源码地图
 

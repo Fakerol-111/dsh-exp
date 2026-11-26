@@ -10,20 +10,25 @@
  */
 
 import z from '@deepseek-ai/schemastery'
+import type { Volatile } from '@deepseek-ai/cosmokit'
 import type {
   DecisionCandidateConfig,
   DecisionDelegationConfig,
   DecisionMode,
 } from './types.ts'
 
-/** Native Alibaba Decision route; all fields are required when routing is enabled. */
+/**
+ * Native Alibaba Decision route; `provider`, `model`, and `endpoint` are required
+ * when routing is enabled. Schemastery materializes an omitted nested object as
+ * `{}`, so they stay optional here and are validated where the route is resolved.
+ */
 export interface DecisionRouteConfig {
   /** Service identity recorded in Decision telemetry. */
-  readonly provider: string
+  readonly provider?: string
   /** Native model id submitted as the request `model`. */
-  readonly model: string
+  readonly model?: string
   /** Complete `POST /compatible-mode/v1/systemone` URL. */
-  readonly endpoint: string
+  readonly endpoint?: string
   /** Environment variable holding the bearer credential; defaults to `DASHSCOPE_API_KEY`. */
   readonly apiKeyEnv?: string
   /** Total client deadline for one native call, in milliseconds. */
@@ -91,12 +96,45 @@ export interface DecisionRoutingConfig {
   readonly delegation?: DecisionDelegationConfig
 }
 
+/**
+ * A Loader field the Plugins page may edit while the plugin runs. Schemastery
+ * materializes a `.volatile()` field as a live reference, so the runtime reads
+ * its current value at the point of use instead of the value it was parsed with.
+ */
+export type Live<T> = T | Volatile<T | undefined>
+
+/** Loader configuration as `apply` receives it: the editable switches are live references. */
+export interface DecisionRoutingRuntimeConfig
+  extends Omit<DecisionRoutingConfig, 'enabled' | 'mode' | 'evidence' | 'requireToolBatch'> {
+  /** Master switch; `false` performs no Decision call. */
+  readonly enabled?: Live<boolean>
+  /** Global mode; `shadow` observes, `apply` lets a valid suggestion change the request. */
+  readonly mode?: Live<DecisionMode>
+  /** Include the latest assistant statement for intent classification and optional delegation. */
+  readonly evidence?: Live<boolean>
+  /** Whether a loop step must follow at least one completed tool batch before it may consult the Decision service. */
+  readonly requireToolBatch?: Live<boolean>
+}
+
+/**
+ * Read one Loader field, whether it was parsed as a live reference or a value.
+ * @param value - field value from the Loader's parsed configuration.
+ * @returns the current value, or undefined when the field is absent.
+ */
+export function readLive<T>(value: Live<T> | undefined): T | undefined {
+  if (value === undefined) return undefined
+  const candidate = value as { readonly get?: () => T | undefined }
+  return typeof candidate.get === 'function' ? candidate.get() : value as T
+}
+
 const modeSchema = z.union(['off', 'shadow', 'apply'])
 
-/** Loader schema for the experimental Decision routing plugin. */
-export const Config: z<DecisionRoutingConfig> = z.object({
-  enabled: z.boolean(),
-  mode: modeSchema,
+/** Loader schema for the experimental Decision routing plugin. The four switches the
+ * Plugins page edits are volatile, which is what makes the Host serve this namespace
+ * to the configuration form and keeps their new values live without a reload. */
+export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.object({
+  enabled: z.boolean().volatile(),
+  mode: modeSchema.volatile(),
   stages: z.object({
     taskStart: z.boolean(),
     agentLoop: z.boolean(),
@@ -128,8 +166,8 @@ export const Config: z<DecisionRoutingConfig> = z.object({
   routeFitThreshold: z.number().min(0).max(1),
   maxStateBytes: z.number().step(1).min(1),
   maxToolSummaryBytes: z.number().step(1).min(1),
-  evidence: z.boolean(),
-  requireToolBatch: z.boolean(),
+  evidence: z.boolean().volatile(),
+  requireToolBatch: z.boolean().volatile(),
   delegation: z.object({
     mode: modeSchema,
     provider: z.string(),
@@ -174,6 +212,7 @@ export interface ResolvedDecisionConfig {
 export interface ResolvedDelegationConfig {
   readonly mode: DecisionMode
   readonly provider: string
+  /** Segments one task run may delegate; `Infinity` when the configuration sets no cap. */
   readonly maxPerTask: number
   readonly offerAfterToolBatches: number
   readonly timeoutMs: number
@@ -286,7 +325,11 @@ function resolveDelegation(
   const mode = config.mode ?? 'shadow'
   if (mode === 'off') return undefined
   const provider = requiredString('delegation.provider', config.provider)
-  const maxPerTask = nonNegativeInteger('maxPerTask', config.maxPerTask ?? 1)
+  // Delegation has no default cap: omitting the field lets a task run delegate
+  // as many verified segments as the Decision asks for.
+  const maxPerTask = config.maxPerTask === undefined
+    ? Number.POSITIVE_INFINITY
+    : nonNegativeInteger('maxPerTask', config.maxPerTask)
   const offerAfterToolBatches = nonNegativeInteger(
     'offerAfterToolBatches',
     config.offerAfterToolBatches ?? 1,
@@ -321,9 +364,9 @@ function resolveDelegation(
  * @returns immutable routing policy.
  * @throws when an enabled decision lacks a usable native route or resource budget.
  */
-export function resolveConfig(config: DecisionRoutingConfig): ResolvedDecisionConfig {
-  const enabled = config.enabled ?? false
-  const mode = config.mode ?? 'shadow'
+export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDecisionConfig {
+  const enabled = readLive(config.enabled) ?? false
+  const mode = readLive(config.mode) ?? 'shadow'
   const agentLoop = config.stages?.agentLoop ?? false
   const resolvedCandidates = candidates(config.candidates ?? [])
   const routeFitThreshold = config.routeFitThreshold
@@ -331,14 +374,26 @@ export function resolveConfig(config: DecisionRoutingConfig): ResolvedDecisionCo
     throw new Error('decision-routing: routeFitThreshold must be between 0 and 1')
   }
   const modelSwitchLimits = resolveSwitchLimits(config.modelSwitchLimits)
-  const evidence = config.evidence ?? false
   const delegation = resolveDelegation(config.delegation)
+  // The four editable switches stay live references, so the Plugins page can
+  // turn routing on or off without reloading the profile.
+  const liveSwitches = {
+    get enabled(): boolean { return readLive(config.enabled) ?? false },
+    get mode(): DecisionMode { return readLive(config.mode) ?? 'shadow' },
+    get evidence(): boolean { return readLive(config.evidence) ?? false },
+    get requireToolBatch(): boolean { return readLive(config.requireToolBatch) ?? false },
+  }
 
-  const needsRoute = enabled && mode !== 'off'
-  if (!needsRoute) {
+  const active = enabled && mode !== 'off'
+  const decision = config.decision
+  const routeConfigured = decision !== undefined
+    && ((decision.provider?.trim() ?? '') !== ''
+      || (decision.model?.trim() ?? '') !== ''
+      || (decision.endpoint?.trim() ?? '') !== '')
+  if (!routeConfigured) {
+    if (active) throw new Error('decision-routing: decision is required when routing is enabled')
     return {
-      enabled,
-      mode,
+      ...liveSwitches,
       taskStart: config.stages?.taskStart ?? true,
       agentLoop,
       decision: undefined,
@@ -349,38 +404,30 @@ export function resolveConfig(config: DecisionRoutingConfig): ResolvedDecisionCo
       routeFitThreshold,
       maxStateBytes: undefined,
       maxToolSummaryBytes: undefined,
-      evidence,
-      requireToolBatch: config.requireToolBatch ?? false,
       delegation,
     }
   }
 
-  const decision = config.decision
-  if (decision === undefined) {
-    throw new Error('decision-routing: decision is required when routing is enabled')
-  }
-  if (config.maxStateBytes === undefined) {
+  if (active && config.maxStateBytes === undefined) {
     throw new Error('decision-routing: maxStateBytes is required when routing is enabled')
   }
   const timeoutMs = decision.timeoutMs
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
     throw new Error('decision-routing: decision.timeoutMs must be a positive integer')
   }
-  const maxToolSummaryBytes = config.maxToolSummaryBytes
-  if (agentLoop) {
+  const maxStateBytes = config.maxStateBytes
+  const maxToolSummaryBytes = agentLoop ? config.maxToolSummaryBytes : undefined
+  if (agentLoop && maxStateBytes !== undefined) {
     if (maxToolSummaryBytes === undefined) {
-      throw new Error('decision-routing: maxToolSummaryBytes is required when stages.agentLoop is enabled')
-    }
-    if (!Number.isInteger(maxToolSummaryBytes) || maxToolSummaryBytes <= 0) {
+      if (active) throw new Error('decision-routing: maxToolSummaryBytes is required when stages.agentLoop is enabled')
+    } else if (!Number.isInteger(maxToolSummaryBytes) || maxToolSummaryBytes <= 0) {
       throw new Error('decision-routing: maxToolSummaryBytes must be a positive integer')
-    }
-    if (maxToolSummaryBytes >= config.maxStateBytes) {
+    } else if (maxToolSummaryBytes >= maxStateBytes) {
       throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
     }
   }
   return {
-    enabled,
-    mode,
+    ...liveSwitches,
     taskStart: config.stages?.taskStart ?? true,
     agentLoop,
     decision: {
@@ -398,10 +445,8 @@ export function resolveConfig(config: DecisionRoutingConfig): ResolvedDecisionCo
     modelSwitch: config.modelSwitch ?? 'shadow',
     modelSwitchLimits,
     routeFitThreshold,
-    maxStateBytes: config.maxStateBytes,
-    maxToolSummaryBytes: agentLoop ? maxToolSummaryBytes : undefined,
-    evidence,
-    requireToolBatch: config.requireToolBatch ?? false,
+    maxStateBytes,
+    maxToolSummaryBytes: agentLoop && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
     delegation,
   }
 }

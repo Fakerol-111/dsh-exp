@@ -1,0 +1,88 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/decision-routing/README.md
+/:
+  en: 25805e7fbd1ae47b
+  zh: 5c5315e805173c8a
+/deepseek-ai-dsh-decision-routing:
+  en: 7a6e3f6908f909ca
+  zh: d57effe256343dbf
+/deepseek-ai-dsh-decision-routing/summary:
+  en: ff9226eb5b02de64
+  zh: b2f5fb085dd6729f
+/deepseek-ai-dsh-decision-routing/table-of-contents:
+  en: 39d901e421111f3c
+  zh: d6e2c40f9d9c1a68
+/deepseek-ai-dsh-decision-routing/use-this-package:
+  en: 4747fcc45a225626
+  zh: 37716f900df9e49c
+/deepseek-ai-dsh-decision-routing/use-this-package/work-intent-declaration:
+  en: 8d7c85c55352343e
+  zh: 3fd21aed71089af7
+/deepseek-ai-dsh-decision-routing/use-this-package/delegation-rules:
+  en: 6dfac2bed938f975
+  zh: bb1ae552791342b4
+/deepseek-ai-dsh-decision-routing/use-this-package/configuration-rules:
+  en: 0ebe060aa1a8b00e
+  zh: cf42040155eac6ee
+/deepseek-ai-dsh-decision-routing/use-this-package/native-request-and-answer-mapping:
+  en: 3d0a0c7ae5bf9aa8
+  zh: f2e13bd20cf66fa8
+/deepseek-ai-dsh-decision-routing/use-this-package/agent-loop-integration:
+  en: d6960fa9a8340f99
+  zh: e50bc0aaf0bf318d
+/deepseek-ai-dsh-decision-routing/use-this-package/headless-integration:
+  en: cd5ce3b1feef9d0b
+  zh: 6cb43d870e77cdf2
+/deepseek-ai-dsh-decision-routing/understand-the-implementation:
+  en: 153528ef20592e94
+  zh: 0bbacae7394409bc
+/deepseek-ai-dsh-decision-routing/further-exploration:
+  en: e333e9886bc544a2
+  zh: dde46ccde0e51d7f
+/deepseek-ai-dsh-decision-routing/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-decision-routing/model-experience/decision-request:
+  en: 5597a1a789df521c
+  zh: 12811d3b7c8e1494
+/deepseek-ai-dsh-decision-routing/model-experience/decision-request/what-the-model-sees:
+  en: 3fd907fa6183dcb3
+  zh: ba609444d80d7d9f
+/deepseek-ai-dsh-decision-routing/model-experience/decision-request/token-effect:
+  en: d7867af48727b320
+  zh: e51891f8fa30f3e9
+/deepseek-ai-dsh-decision-routing/model-experience/decision-request/kv-cache-effect:
+  en: 5a6288e29db34709
+  zh: fa9f0e906aba7a1b
+/deepseek-ai-dsh-decision-routing/model-experience/execution-request:
+  en: 539cb34f3ba45727
+  zh: 5656757c3e26b9c1
+/deepseek-ai-dsh-decision-routing/model-experience/execution-request/what-the-model-sees:
+  en: 0e126b14c34c42ba
+  zh: b6009f245725c618
+/deepseek-ai-dsh-decision-routing/model-experience/execution-request/token-effect:
+  en: 6467370e730bc57b
+  zh: ecc050e794493df3
+/deepseek-ai-dsh-decision-routing/model-experience/execution-request/kv-cache-effect:
+  en: fa4182c9960559c1
+  zh: 950160460ada6af1
+/deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request:
+  en: 12fe56f587cefe78
+  zh: 78717969b1158bf9
+/deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/what-the-model-sees:
+  en: fc9aa8e9d8a4a518
+  zh: 99cac29dd85e6da3
+/deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/token-effect:
+  en: e4c4c8906f9a804e
+  zh: 4b808f2fdbf83581
+/deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/kv-cache-effect:
+  en: 2cc5a9e6cb950779
+  zh: a1c5d32c26eb2d27
+/deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work:
+  en: a91624bce6044144
+  zh: f44616fed108bc7c
+/deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work/dev-note:
+  en: 536177183ed6159b
+  zh: e5a8068993591401

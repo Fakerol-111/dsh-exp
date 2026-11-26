@@ -1,0 +1,272 @@
+---
+description: "实验性 Decision 路由：在首个 headless 请求前及后续每个 Agent Loop 步骤调用阿里云 decision-model-preview，应用已验证的档位、同 Provider 换模或私有串行执行声明的工作段。"
+kind: "package-bundle"
+---
+
+# @deepseek-ai/dsh-decision-routing
+
+[English](README.md) | 中文
+
+## 概述
+
+这个实验性插件在新建 headless 任务、创建 Agent 之前，向阿里云百炼 `decision-model-preview` 发起一次原生 System One 请求；此后在每个经过工具工作的 Agent Loop 步骤上再发起一次。任务起点可以保持当前思考档位、调整档位，或切换到配置白名单中的一个执行模型。loop 中，当前模型的思考档位可以生效，并且仅在对同 Provider 候选完成全部切换检查后，才允许把建议应用到执行 route；此外还可以把父 Agent 声明的下一段工作意图交给白名单候选，在私有的一次性执行中完成。loop 阶段启用时，父 Agent 提示词还会要求在开始一组相关工具调用前声明一行简短的工作意图，loop Decision 会判断该意图是否足够清晰。路由默认关闭，`shadow` 只记录建议，`apply` 只在原生回答能映射到已声明能力时改变请求。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [工作意图声明](#work-intent-declaration)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+在同一个 Loader 上下文中挂载该函数插件，并提供 `llm` 服务；headless 场景还需使用随附的 `headless` profile。插件创建 `ctx.decisionRouting`；headless runner 通过 `ctx.get()` 读取该服务，未安装插件时行为不变。
+
+```yaml
+- name: '@deepseek-ai/dsh-decision-routing'
+  config:
+    enabled: true
+    mode: shadow
+    stages:
+      taskStart: true
+      agentLoop: true
+    decision:
+      provider: alibaba
+      model: decision-model-preview
+      endpoint: https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
+      apiKeyEnv: DASHSCOPE_API_KEY
+      timeoutMs: 800
+    candidates:
+      - id: candidate_1
+        provider: deepseek-official
+        model: deepseek-v4-pro
+        effort: high
+    effortSelection: shadow
+    modelSwitch: shadow
+    modelSwitchLimits:
+      maxPerTask: 1
+      cooldownSteps: 0
+      reserveTokens: 2048
+      oneStep: false
+      escalateOnFailure: true
+    evidence: true
+    requireToolBatch: true
+    delegation:
+      mode: apply
+      provider: spawn
+      maxPerTask: 1
+      offerAfterToolBatches: 1
+      timeoutMs: 300000
+      acceptanceTimeoutMs: 120000
+      candidates:
+        - id: small
+          provider: deepseek-official
+          model: deepseek-v4-flash
+          effort: high
+    maxStateBytes: 4096
+    maxToolSummaryBytes: 512
+```
+
+<a id="work-intent-declaration"></a>
+### 工作意图声明
+
+当 `stages.agentLoop` 启用时，插件注册一个仅面向父 Agent 的系统提示词 section。它要求父 Agent 在开始一组相关工具调用前，用一行面向用户的文字声明：
+
+```text
+Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected result <analysis, patch, or verification>; acceptance <check or test, or "unknown">.
+```
+
+该规则只描述下一段工作，而不是整个任务。新证据或工作阶段变化使旧意图失效时，父 Agent 更新意图；暂时不知道的字段写 `"unknown"`，不要臆造。这段内容是任务意图，不是隐藏推理；没有对应证据时不得声称完成、测试通过或已定位原因。子 Agent Session（`origin: 'subagent'`）不会收到该 section，委派子 Agent 的提示词保持仅子 Agent 专用。
+
+这是软约束。宿主既不验证声明是否真实，也不阻止偏离意图的工具调用。Decision 只会在下一个 Agent Loop 步骤、也就是被声明的工具批次已经执行之后读取该意图，因此它能影响后续决策，但无法拦截或改变已执行的调用。
+
+### 委派规则
+
+- 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。
+- `mode` 控制是否执行：`shadow` 只记录建议；`apply` 会在再次确认父 Agent 的选择后启动选定候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`acceptanceTimeoutMs` 限制宿主验收时长。
+- 父 Agent 的请求会挂起，直到候选执行完成、宿主计算改动文件集并运行验收命令。小模型直接在父工作区工作，只收到意图、仓库路径、此前已改动路径和验收命令；它看不到父历史。
+- 验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次执行修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。父 Agent 随后自行完成这段工作；消息会提醒它此前读取的改动文件内容已经过期。
+- 子 Agent 是由宿主持有的私有一次性执行。`list_agents` 不会显示它；`send_message` 和祖先中断操作会拒绝其 Session id。父 Agent 不会收到启动通知、句柄或子 Agent 身份，只会在请求恢复时看到唯一的完成消息。
+- 子 Session 标记为 `origin: 'subagent'`，插件不会在其中继续路由，因此委派深度为一层且不会递归。委派对当前步骤优先于原地换模，父 Agent 保持自己的模型。
+- `auditPath` 可写入 Decision id、执行 run id、候选、耗时、改动路径和验收结果，不暴露子 Agent 句柄。原生 `decision.auditPath` 记录会在原始 `intent` 回答旁写入 `mapped.intent`。
+
+### 配置规则
+
+- `enabled` 默认为 `false`，是总开关。`mode` 默认为 `shadow`；即使其它字段存在，`off` 也不发起任何原生调用。
+- `stages.taskStart` 默认为 `true`。`stages.agentLoop` 默认为 `false`；启用后插件注册 `agent/resolve-step-model` 监听器，每个拟进入的步骤都可以咨询原生服务。
+- 启用路由时 `decision` 必填。它声明遥测中的服务身份、原生模型 ID、完整的 System One 端点、保存 bearer 凭据的环境变量名，以及客户端总截止时间。不存在凭空猜测的默认截止时间。
+- 启用路由时 `maxStateBytes` 必填，限制完整的原生 `state` 值。任务文本会被截断以适配预算；其它 state 事实必须按声明大小放入。
+- 启用 `stages.agentLoop` 时 `maxToolSummaryBytes` 必填，且必须小于 `maxStateBytes`。它限制 loop `state` 中携带的近期工具结果摘要；较新的结果优先保留。
+- `candidates` 是完整白名单。只有 provider route 已注册、该 provider 对外提供的模型目录包含精确的 `provider`/`model`、声明的输入模态接受 `text`、且配置的 `effort`（若存在）确实由目标模型声明时，候选才会被提交。精确 route 元数据本身不构成存在性证据：适配器可能为未知 ID 返回通用元数据。白名单之外或未通过检查的候选永远不会出现在请求中。
+- `effortSelection` 与 `modelSwitch` 默认为 `shadow`，分别控制各自的判断。`off` 会省略对应原生问题。两个功能要改变选择，全局 `mode` 也必须是 `apply`。
+- `modelSwitchLimits` 限制 loop 中的自动换模。`maxPerTask`（默认 1）是一个任务 run 的换模配额，配额为零时第一次切换也会被阻止；切换只有在其步骤真正开启后才计数，因此被拒绝、清空或取消的步骤既不消耗配额也不触发冷却。`cooldownSteps`（默认 0）是已计数切换之后必须经过的已完成步骤数。`reserveTokens`（默认 2048）是检查目标窗口时叠加到目标 route 估算值上的系统提示词与输出预算。 `oneStep`（默认 false）让候选模型只作用于一个步骤：下一步以 Session 的第一个非候选基线做判断与上报；若该步骤本来就运行在候选模型上，再次选择同一候选只延续同一 episode，不重复消耗配额。`escalateOnFailure`（默认 true，仅在 `oneStep` 下生效）会在候选步骤的工具批次出现失败调用或失败测试时，由宿主直接回到该基线且不发起原生调用，记为 `abstained`/`auto_escalated`。
+- 配置 `routeFitThreshold` 时会附加 companion Noul 问题，并把低于阈值的概率视为弃权。省略该字段就省略该问题；阈值仍是一个显式策略决定，而不是接口事实。
+- `evidence` 默认为 `false`。为 `true` 时，loop `state` 额外携带最近助手文本作为 `progress.lastAssistantClaim`，供意图判断和委派判断使用；没有文本时明确传 `unknown`。工具结果只通过有界的 `recentToolResults` 传入，包含工具名、成功状态，以及可用的错误码、命令类别、路径和测试计数。state 不复制 todo、错误计数、预算或宿主执行约束。任务文本与固定事实共享 `maxStateBytes`；固定事实超预算时保留基线。
+- `requireToolBatch` 默认为 `false`。为 `true` 时，尚无已结算工具批次的步骤不发起原生调用而保持基线，使第一次路由请求建立在已观察到的工具证据之上。
+- 凭据在调用时从 `process.env[decision.apiKeyEnv]` 读取，绝不写日志，也绝不写入 Session。完整端点已经包含工作空间与地域，因此不会另行猜测 WorkspaceId 字段。
+
+### 原生请求与回答映射
+
+插件始终提交原生 `model`、`state` 与 `questions` 字段，绝不要求模型输出插件自定义 JSON。`effort` Choice 的 criteria 恰好是基线模型声明的 `ReasoningEffortId` 加 `keep_current`；`route` Choice 的 criteria 是 `current` 加每个已提交候选 ID。可选的 `route_fit` 问题是原生 Noul。启用 evidence state 时，`intent` 是一个在 `clear` 与 `unclear` 之间分类 `progress.lastAssistantClaim` 的 Choice；它是观察结果，不是动作。回答缺失或格式错误只会让对应判断不可用；其它判断仍可映射。
+
+| 原生结果 | 生效结果 |
+|---|---|
+| `effort` 选中已声明档位 | 在两个模式都是 `apply` 时，为未改变的 route 设置该档位 |
+| `effort` 选中 `keep_current`，或 catalog 没有档位选项 | 弃权；保持基线档位 |
+| `route` 选中已提交候选 ID | 在两个模式都是 `apply` 时，使用该候选配置的档位或目标适配器默认值 |
+| `route` 选中 `current` | 弃权；保持基线 route |
+| `route_fit` Noul 低于配置阈值 | 弃权；保持基线 route |
+| `intent` 选中 `clear` 或 `unclear` | 作为 `intent` 记录在 outcome 与 Decision 审计中；绝不改变选择、启动工作或授权工具 |
+| `intent` 回答缺失、格式错误或不属于两个选项 | outcome 的 `intent` 不可用；不改变路由。当其它判断没有提供拒绝码时，记录使用 `intent_unavailable`。 |
+| `handoff` 选中 `continue` | 弃权；父 Agent 继续自己声明的工作段 |
+| `handoff` 选中已提交的 `delegate:<candidate>` 选项 | 当两个模式都是 `apply` 且子 Agent 运行时可用时，挂起父 Agent 并在共享工作区执行该工作段 |
+| `handoff` 指向宿主已不再提供的选项 | 不可用；记录原因，父 Agent 继续自己的工作 |
+| 缺少回答、类型错误、未提交的选项、未知候选 | 该判断不可用且不会被应用 |
+| HTTP 错误、超时、缺少凭据、固定 state 过大 | 不可用；保持基线 |
+| 外部取消 | 拒绝任务起点流程；不创建 Agent，也不发首个主模型请求 |
+
+换模会丢弃针对旧 route 的 effort 回答。目标使用自己配置的档位或适配器默认值；基线档位绝不跨 route 携带。
+
+在 Agent Loop 中，回答映射规则相同，但有两处差别：档位只应用到该步骤当前的 provider 与 model，并且只有全局 `mode` 与 `effortSelection` 都是 `apply`、且所选档位由该模型声明时才应用。`route` 回答只有在全局 `mode` 与 `modelSwitch` 都是 `apply`、建议命中已提交的同 Provider 候选、且通过下述全部切换检查时才应用。被阻止或跨 Provider 的建议仍作为诊断建议或不可用原因留在遥测记录中。loop 记录还会带上 `step` 与结构化的 `diagnostics`：每个已启用的判断各贡献一个建议选项 id、一次弃权或一个拒绝原因（例如 `unknown_candidate`）。被阻止的 route 会在 route 诊断上记录原因（`cross_provider_shadow`、`modality_unknown`、`modality_incompatible`、`input_modality_incompatible`、`context_unknown`、`context_insufficient`、`tools_incompatible`、`tools_incomplete`、`switch_quota_exhausted`、`switch_cooldown`、`timeout` 或 `target_prepare_failed`）。这样已应用的档位与同时出现的换模建议可以分别查询，而无需持久化原生回答原文。
+
+### Agent Loop 接入
+
+插件注册一个 `agent/resolve-step-model` waterfall 监听器。Agent Loop 在领取步骤输入之后、解析工具、组装提示词、准备调用或记录 `request/header` 之前调用它；返回的 selection 会用于上述全部环节。监听器每个拟进入步骤只咨询原生服务一次：同一步骤内部的重试复用已解析的 selection，不会再次调用。
+
+loop Decision 在上一批工具结果结算之后、父 Agent 的下一次模型请求之前运行。启用 evidence state 时，它会读取 `progress.lastAssistantClaim`，因此意图判断看到的是助手在该批工具执行前声明的文字，并能影响下一次决策。此试验绝不拦截、回退或改变已执行的工具批次，也不证明父 Agent 确实按声明的意图执行。
+
+已记录的手动选择（`agent.model.selectionSource() === 'manual'`）会关闭该步骤的 loop 查询：步骤保留用户锁定的 route 与档位，插件不发起原生调用也不记录。用户选择其他值或显式把锁定交还 automatic 都是用户操作，插件绝不写入。
+
+已应用的换模会把目标 selection 交回 loop，因此该步骤的工具解析、提示词组装、压缩目标检查、`prepareCall` 与 `request/header` 都来自目标。应用前，插件针对目标以及本步骤即将发送的请求逐项检查：建议命中已提交的同 Provider 候选、该任务 run 的配额与冷却尚未用尽、目标 `prepareCall` 成功且其绑定的代际声明了 `text`，并且当本步已领取输入或将要发送的历史携带未被卸载的图片时还须声明 `image`（已卸载图片在各 route 上都以占位文本发送，因此不构成约束）；目标声明了上下文窗口，且按目标 route 估算的实测历史、目标工具声明、已领取输入与 `reserveTokens` 之和仍在窗口内；目标工具集合覆盖当前 route 为本步骤激活的每个工具。能解析目标工具集合本身不等于能力证明；无法验证的条件会保留当前 route 并记录原因。整个预检共享该步骤 Decision 的总 deadline 与取消：超出 deadline 的等待记录 `timeout` 并按当前有效配置继续；调用方取消保留原始原因且该步骤不发送请求；两者之后才到达的结果会被释放，不会改写路由。所有预检结束后，插件会重新确认 Session 身份与手动选择修订：等待期间发生的改选优先，过期建议既不应用也不计入配额，而已上报的用量仍保留在记录中。换模使用目标配置的档位或适配器默认值，绝不继承原 route 的档位回答。插件预检中的 `prepareCall` 只是能力检查，并不证明实际请求可以准备：插件会让同一个 Decision deadline 在 hook 返回后继续存活，loop 通过 `agent/step-model-admission` 用它解析最终的 `agent/request` 配置并绑定已采纳的目标，仍在工具、提示词、`agent/pre-step`、`step/start`、输入提交或任何请求之前。admission 结束（准备完成、改选、取消、超时、失败或失效）时 loop 释放该 deadline；插件也会在 `step/start`、`turn/end` 与 Agent dispose 时清理它。admission 准备结束后，插件会重新读取 Session 身份与手动选择修订：手动改选会丢弃已准备的调用，按新 selection 重新生成 `agent/request`，并在同一预算下准备。若预算在 admission 期间到期，则回到当前有效的基线 route，并在 turn signal 下重新生成其配置，已过期的路由预算不会阻塞该步骤。若 admission 准备失败，loop 会向插件请求安全回退；插件只撤销自己应用的换模，回到基线 route，并把独立的档位回答保留在该 route 上，将 route 记为 `abstained` 且原因为 `target_prepare_failed`，不消耗换模配额；该步骤随后使用基线的工具、提示词与 `request/header` 继续。回退只能消费一次，目标准备期间发生的改选优先，dispatch 之后的失败绝不会在另一 route 上重试。跨 Provider 建议仍只做诊断。Decision 阻塞时长在 admission 结束时结算（准备完成、超时、失败回退基线或取消），而不是 hook 返回时，因此包含全部目标预检与同一时钟起点上的实际 admission 准备等待；此后的回退准备、生成与工具工作属于任务耗时，该值只结算一次并计入该任务 run 的 `agent_loop` 阻塞汇总。切换只有在其步骤开启后才消耗该任务 run 的配额并启动冷却；被拒绝、清空或取消的步骤都不会消耗任何一项。
+
+任务起点的 state 只包含阶段、任务文本和基线 provider/model/effort；候选只在 route criteria 中定义一次。Loop state 增加有界的 `recentToolResults` 数组。启用 `evidence` 时增加 `progress.lastAssistantClaim`；委派可用时增加仓库路径与此前已改动路径。单步换模还会带上适用的上一模型与恢复范围。缺少助手文本时传 `unknown`，没有观测到工具结果时传空数组，摘要预算不足两个字节时省略数组。工具正文、参数、附件、计划、错误计数、策略预算和宿主约束不会进入请求。
+
+Agent Loop hook 只改变一个步骤。它从不追加 `model/selection`，因此 owner 的选择历史仍由用户操作维护；该步骤的 selection 会进入 provider 请求与持久化 `request/header`。
+
+已应用的委派会在该 hook 内执行并验收，因此该步骤的工具、提示词组装、准入与请求都在宿主执行结束之后才发生。hook 返回前只追加一条完成消息，恢复后的请求会携带结果与过期文件提醒。
+
+### Headless 接入
+
+对于全新的 headless 任务，runner 先生成 Session 身份、记录接受时刻，然后在 `agents.create()` 之前调用 `resolveTaskStart()`。返回的完整选择成为 `agentOptions`。创建成功后，runner 把结果绑定到 Agent 供后续 Agent Loop 接入，记录提前的 `task/telemetry` 接受时刻，并把 `decision/telemetry` 记录追加到该 Session。恢复 `--session-id` 的运行不是任务起点，不执行路由。禁用或回退结果也会被绑定，避免同一首请求在后续被再次分类。
+
+全新 Session 的任务运行 ID 是 `turn:1`。Decision 记录的 `provider` 与 `model` 指向 Decision route，而不是执行 route；只有原生响应提供 `usage.input_tokens` 时 `usageStatus` 才是 `reported`，其它用量桶保持缺失。
+
+-----
+
+<a id="understand-the-implementation"></a>
+## 理解实现
+
+<details>
+<summary>实现细节——点击展开</summary>
+
+插件是函数插件，创建一个 `DecisionRoutingService`。路由策略在加载时验证一次；原生解码与候选查找是配置策略和 LLM 服务的纯函数。
+
+| 文件 | 职责 |
+|---|---|
+| [`src/index.ts`](src/index.ts) | 插件导出、上下文声明、服务构造 |
+| [`src/config.ts`](src/config.ts) | Schemastery 配置、跨字段校验、显式资源预算 |
+| [`src/alibaba.ts`](src/alibaba.ts) | 原生请求类型、响应 schema、HTTP 截止处理、state 预算 |
+| [`src/catalog.ts`](src/catalog.ts) | 精确 route 能力查询与候选过滤 |
+| [`src/service.ts`](src/service.ts) | 模式策略、回答映射、遥测、一次性任务起点绑定、loop 步骤决策 |
+| [`src/prompt.ts`](src/prompt.ts) | 仅面向父 Agent 的工作意图系统提示词 section 及其分配顺序 |
+| [`tests/`](tests/) | 原生解码、路由策略、headless 单元接入、真实 Loader 组合 |
+
+客户端把调用方生命周期信号与插件自有、刻意保活的单个 deadline 定时器合并。等待期间该定时器让 headless 进程保持运行，能力查询、原生请求与响应正文共用同一预算，并在成功、回退、失败与取消时清理。基线与候选的能力查询和 provider 目录查询都与该信号竞速，因此忽略信号的适配器无法拖住决策；被放弃的查询随后完成也不会改变已返回结果或产生未处理的拒绝。外部取消先于截止检查，因此宿主取消绝不会被报告为超时。HTTP 失败会保留服务提供的状态、服务码、消息和请求 ID；请求体与凭据绝不复制到错误中。
+
+服务按判断分别映射。`route_fit` 是 companion 门控而非独立判断：不可用的 Noul 回答会让 route 判断不可用，而不可用的 effort 回答不会丢弃 route 回答。`intent` 是独立观察：可用回答会成为 outcome 与原生审计 `mapped` 记录中的 `clear` 或 `unclear`；缺失、格式错误或未提交的回答会成为 `unavailable`，当其它判断没有提供拒绝码时记录使用 `intent_unavailable`，绝不会变成建议或已应用动作。模式策略在映射之后应用：全局模式与功能模式都必须是 `apply`，且换模会抑制基线档位回答。
+
+`boundedState` 只截断任务文本直到序列化 state 适配 `maxStateBytes`；固定事实本身超预算时返回无 state，结果成为不发起原生调用的回退。`DecisionTelemetryRecord` 由服务构造，但只在所属 Session 存在后追加；headless runner 通过 `recordTaskStart()` 与 `recordDecisionTelemetry()` 负责追加。服务用私有 `WeakMap` 以 Agent 为键保留结果，`claimTaskStart()` 读取后删除，使首个 loop 步骤消费一次。
+
+loop 记录会暂存到步骤结果确定为止。服务观察 `step/start` 与 `turn/end`，并在下一个 microtask 追加暂存的 `decision/telemetry` 记录，因为 Session 事件是同步发布的。被拒绝或清空的步骤记录不可用结果；已提交的步骤保留计算出的 applied、shadow、abstained 或 unavailable 结果。服务绝不在触发它的 Session 发布过程中追加。
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+- [Token meter](../../llm/token-meter/README.zh.md)——本插件写入的任务计时与 Decision 遥测记录。
+- [LLM 服务](../../llm/llm/README.zh.md)——候选必须通过的精确 route 能力查询与执行适配器。
+- [Headless bundle](../../bundle/headless/README.zh.md)——解析任务起点选择的一次性 runner。
+- [Agent 运行时](../../core/agent/README.zh.md)——最终选择填充的 `ModelSelection` 与 Agent options。
+
+<a id="model-experience"></a>
+## 模型体验
+
+### Decision 请求
+
+#### 模型看到什么
+
+Decision 读取任务、基线模型、有界工具结果，以及可选的助手声明和委派路径。候选身份、档位和配置的描述写在对应问题的 criteria 中。问题区分任务起点与 Loop 下一步，只引用已提供的上下文。助手文本是工具结果产生前的未经验证声明；信息不足时保持当前选择。启用 evidence 仍会提交意图分类；委派仅在宿主提供选项时提交 handoff。
+
+#### Token 影响
+
+路由任务起点会多一次原生调用，经过工具工作的每个已进入 Agent Loop 步骤也会多一次。阿里云只报告 `usage.input_tokens`；输出长度为 0，cache、total 与 reasoning 桶全部保持缺失。插件绝不会用 0 填充缺失桶。
+
+#### KV Cache 影响
+
+对主请求前缀没有影响。route 或档位变化会为该请求选择不同的执行 route；不会增加、删除或改写任何消息。
+
+### 执行请求
+
+#### 模型看到什么
+
+主模型看到它正常组装的提示词与工具。启用 Agent Loop 阶段时，父提示词还会携带上文的工作意图规则；委派子 Session 绝不会收到该规则。Decision 文本、概率与回答理由绝不进入 Session 历史或请求。只有最终的 `provider`、`model` 与可选 `reasoningEffort` 变化，持久 `request/header` 精确记录适配器实际收到的内容。
+
+#### Token 影响
+
+路由本身不增加提示词或输出 token。切换后的 route 或档位按该请求实际报告的执行模型计费。
+
+#### KV Cache 影响
+
+切换模型或档位可能错过上一 route 的缓存；Session 日志与提示词前缀不变。shadow 决策两者都不改变。
+
+### 子 Agent 请求
+
+#### 模型看到什么
+
+小模型只收到工作意图、仓库路径、此前已改动路径和验收命令。它看不到父任务文本、历史、工具结果、计划或父 Agent 专用的工作意图规则。父 Agent 不会收到子 Agent 身份或过程通知。
+
+#### Token 影响
+
+子 Agent 为自己的 Session 付费。其 token 按候选模型计价，不进入父上下文；完成通知会把子 Agent 的最终回答追加到父 Session。
+
+#### KV Cache 影响
+
+子 Agent 没有父前缀，无法复用父缓存。父前缀只增加一条完成结果消息。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **工作意图是软约束。** 宿主不验证声明的意图是否准确，不阻止偏离意图的工具调用，也不证明父 Agent 遵循了该意图。Decision 在下一步才读取声明，此时被声明的工具批次已经执行；本试验不拦截或改变已执行的调用。
+- **工作意图仍是软约束。** 宿主不会证明小模型只修改了声明范围内的文件。它会跳过易变目录，比较执行前后的文件快照，运行意图中的验收命令，失败时恢复本次改动文件。
+- **委派结果需要支持 developer message 的 route。** 结果通过一条 `developer/message` 传递。未声明 `toolUpdate` 的 route 会从请求中移除 developer message，因此父 Agent 看不到结果，即使它已写入 Session 日志。
+- **委派证据好坏参半。** 2026-11-23 工程试跑中，一个校准任务节省 27% 计价成本且零工具错误；一个保留的 CSV 任务成本上升 28%、耗时增至 4 倍，因为小模型子 Agent 需要 18 步才完成。除非部署已有证据表明小模型能完成该具体子任务，否则保持 `delegation.mode: shadow`。
+- **同会话换模证据积极但样本小。** 在两项保留任务上，带工具批次门控的证据策略均通过验收；一项成本降低 58%，校准任务降低 27.6%；一项耗时改善，校准任务耗时翻倍。样本量不足以支持默认开启。
+- **跨 Provider 的 loop 换模保持 shadow。** `modelSwitch: apply` 只会切换到通过全部检查的同 Provider 候选；跨 Provider 建议仍只做诊断。无法准备实际请求的同 Provider 目标会在 dispatch 前回退基线一次；dispatch 之后失败的目标不会在原 route 上重放。
+- **Web 首次 prompt 未接入。** 本版本只有 headless 新任务入口调用 `resolveTaskStart()`；其它宿主依赖 Agent Loop 监听器。
+- **route-fit 阈值未决定。** 不随包提供默认阈值；只有部署显式配置时才会出现 Noul 问题。
+- **没有重试策略。** 429、5xx 与服务端超时都回退到基线；阶段 0 只取得客户端截止与外部取消 fixture。部署不得把当前回退当作限流策略。
+- **只覆盖 `usage.input_tokens`。** 阿里云没有返回 `output_tokens`、cache、total 或 reasoning 桶；记录保持缺失而不是 0。
+- **任务起点不会完整检查候选的上下文与工具兼容性。** catalog 检查对外目录中的 provider/model 成员关系、声明的文本模态与配置的目标档位。工具与提示词在选型之后解析，因此之后才失败的目标 route 仍是任务起点风险；跨 provider 切换因此留待后续评测。
+- **不持久化完整原生回答。** 只有结果、拒绝码、用量状态、计时、Agent Loop 步骤与结构化逐项诊断（选项 id、状态或原因）进入 Session。原生回答原文、工具参数与工具输出正文被有意排除。
+- **端点由运维负责。** 插件要求完整的工作空间专属 URL，不会从密钥推断地域或工作空间。
+- **工具证据为有界元数据。** 原生 state 在 `maxToolSummaryBytes` 内最多保留六条近期观测到的工具结果，不包含输出文本。命令类别或测试计数缺失表示未识别，不能据此断言没有执行命令或测试。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+2026-11-20 捕获的阶段 0 fixture 从外层实施方案复制到 [`tests/fixtures/`](tests/fixtures/)，回放原生 success、keep-current、no-fit、400 与 401 响应。组合测试通过真实 Loader 启动随附 `headless` profile，只替换执行适配器与 Decision 端点，并断言适配器 route、持久 request header、Decision 遥测，以及不调用、不发请求的取消路径。该插件是实验性的，不出现在随附 profile 中。
+
+</details>

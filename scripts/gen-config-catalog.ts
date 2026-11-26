@@ -186,17 +186,32 @@ function resolveTypeName(
   return { ref: { alias: name, imported: imp.imported, specifier: imp.specifier } }
 }
 
-/** Collect every type NAME referenced in type positions under a node. */
+/** Type-parameter names a node declares, or an empty list when it declares none. */
+function declaredTypeParameterNames(node: ts.Node): readonly string[] {
+  const declared = (node as { typeParameters?: ts.NodeArray<ts.TypeParameterDeclaration> }).typeParameters
+  return declared?.map(param => param.name.text) ?? []
+}
+
+/**
+ * Collect every type NAME referenced in type positions under a node, excluding
+ * names an enclosing declaration binds as type parameters: a generic alias in a
+ * config closure (`Live<T> = T | Volatile<T | undefined>`) names `T` locally, so
+ * the paste carries it rather than importing it.
+ */
 function collectTypeNames(node: ts.Node, out: Set<string>): void {
+  const bound: string[] = []
   const visit = (n: ts.Node): void => {
+    const declared = declaredTypeParameterNames(n)
+    bound.push(...declared)
     if (ts.isTypeReferenceNode(n)) {
       let head: ts.EntityName = n.typeName
       while (ts.isQualifiedName(head)) head = head.left
-      out.add(head.text)
+      if (!bound.includes(head.text)) out.add(head.text)
     } else if (ts.isExpressionWithTypeArguments(n) && ts.isIdentifier(n.expression)) {
-      out.add(n.expression.text) // heritage clause: `extends X`
+      if (!bound.includes(n.expression.text)) out.add(n.expression.text) // heritage clause: `extends X`
     }
     ts.forEachChild(n, visit)
+    bound.length -= declared.length
   }
   visit(node)
 }

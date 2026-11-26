@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Router les décisions",
+    "description": "Routage expérimental côté hôte qui interroge un service Decision avant le début d'une tâche et avant chaque étape de la boucle Agent."
+  }
+}

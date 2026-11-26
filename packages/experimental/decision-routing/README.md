@@ -1,0 +1,274 @@
+---
+description: "Experimental Decision routing: calls Alibaba decision-model-preview before the first headless request and each later Agent Loop step, applying a validated effort, same-provider model switch, or private serial execution of a declared work segment."
+kind: "package-bundle"
+---
+
+# @deepseek-ai/dsh-decision-routing
+
+English | [中文](README.zh.md)
+
+## Summary
+
+The plugin asks Alibaba `decision-model-preview` for a native System One decision before a headless task creates its Agent and once per later Agent Loop step after tool work. It can change reasoning effort, switch in place to an allowlisted same-provider model that passes every check, or delegate the parent's declared work-intent segment to an allowlisted candidate in private execution. With the loop stage enabled, the parent prompt asks for a short work-intent line before related tool calls, and the Decision classifies its clarity. Routing is off by default; `shadow` records suggestions, `apply` changes a request only for a declared capability.
+
+## Table of Contents
+
+- [Use this package](#use-this-package)
+- [Work intent declaration](#work-intent-declaration)
+- [Understand the implementation](#understand-the-implementation)
+- [Further Exploration](#further-exploration)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## Use this package
+
+Mount the function plugin on the same Loader context as the `llm` service and, for headless, the shipped `headless` profile. The plugin creates `ctx.decisionRouting`; the headless runner reads that service through `ctx.get()` and works unchanged when it is absent.
+
+```yaml
+- name: '@deepseek-ai/dsh-decision-routing'
+  config:
+    enabled: true
+    mode: shadow
+    stages:
+      taskStart: true
+      agentLoop: true
+    decision:
+      provider: alibaba
+      model: decision-model-preview
+      endpoint: https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
+      apiKeyEnv: DASHSCOPE_API_KEY
+      timeoutMs: 800
+    candidates:
+      - id: candidate_1
+        provider: deepseek-official
+        model: deepseek-v4-pro
+        effort: high
+    effortSelection: shadow
+    modelSwitch: shadow
+    modelSwitchLimits:
+      maxPerTask: 1
+      cooldownSteps: 0
+      reserveTokens: 2048
+      oneStep: false
+      escalateOnFailure: true
+    evidence: true
+    requireToolBatch: true
+    delegation:
+      mode: apply
+      provider: spawn
+      maxPerTask: 1
+      offerAfterToolBatches: 1
+      timeoutMs: 300000
+      acceptanceTimeoutMs: 120000
+      candidates:
+        - id: small
+          provider: deepseek-official
+          model: deepseek-v4-flash
+          effort: high
+    maxStateBytes: 4096
+    maxToolSummaryBytes: 512
+```
+
+### Work intent declaration
+
+When `stages.agentLoop` is enabled, the plugin registers one parent-only system-prompt section. It asks the parent to state, before a group of related tool calls, one short user-facing line:
+
+```text
+Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected result <analysis, patch, or verification>; acceptance <check or test, or "unknown">.
+```
+
+The rule covers only the next piece of work, not the whole task. The parent updates the intent when new evidence or a work-stage change makes the previous one stale, and writes `"unknown"` instead of inventing a field. The text is task intent, not hidden reasoning, and the parent must not claim completion, passing tests, or a located cause without matching evidence. Subagent sessions (`origin: 'subagent'`) never receive the section, so a delegated child prompt stays child-only.
+
+This is a soft constraint. The host neither verifies that the statement is true nor blocks a tool call that drifts from it. The Decision sees the declaration only on the next Agent Loop step, after the tool batch it announced has already run, so a decision can inform later work but cannot intercept or change an executed call.
+
+### Delegation rules
+
+- A handoff judgment classifies only the next-work intent in `progress.lastAssistantClaim`, not the whole task. It requires `evidence: true`; the Decision sees the intent and candidate models, while the host requires a concrete acceptance command in the declaration before offering a handoff.
+- `mode` gates execution: `shadow` records a suggestion, while `apply` re-confirms the parent selection before starting the selected candidate. `maxPerTask` bounds executions per task run and omitted means no cap, `offerAfterToolBatches` sets the minimum completed batches, `timeoutMs` bounds child execution, and `acceptanceTimeoutMs` bounds host verification.
+- The parent request remains suspended until the candidate finishes, the host computes the changed-file set, and the acceptance command passes or fails. The child works directly in the parent's workspace and receives only the intent, repository path, already changed paths, and acceptance command; it receives no parent history.
+- A passing acceptance keeps the changes. A failed, errored, cancelled, or timed-out execution rolls back only files changed during this segment and returns one developer message with the file list, acceptance output, and takeover instruction. The parent then completes the segment itself. The message warns that earlier reads of changed files are stale.
+- The child is caller-owned and private to the host. It is omitted from `list_agents`; `send_message` and ancestor interruption reject its Session id. The parent receives no start notice, handle, or child identity, and only sees the single completion message when its request resumes.
+- Delegated child Sessions are marked `origin: 'subagent'` and this plugin performs no routing inside them, so delegation depth is one and cannot recurse. A handoff takes priority over an in-place switch for that step; the parent keeps its own model.
+- `auditPath` records the Decision id, run id, candidate, duration, changed paths, and verification result without exposing a child handle. The native `decision.auditPath` record carries `mapped.intent` beside the raw `intent` answer.
+
+
+### Configuration rules
+
+- `enabled` defaults to `false` and is the master switch. `mode` defaults to `shadow`; `off` performs no native call even while other fields are present.
+- `stages.taskStart` defaults to `true`. `stages.agentLoop` defaults to `false`; when enabled, the plugin registers the `agent/resolve-step-model` listener and each proposed step may consult the native service.
+- `decision` is required when routing is enabled. It names the service identity used in telemetry, the native model id, the complete System One endpoint, the environment variable holding the bearer credential, and the total client deadline. There is no invented default deadline.
+- `maxStateBytes` is required when routing is enabled and bounds the complete native `state` value. The task text is truncated to fit; the other state facts must fit as declared.
+- `maxToolSummaryBytes` is required when `stages.agentLoop` is enabled and must be smaller than `maxStateBytes`. It bounds the recent tool-result summary carried in the loop `state`; the newest results are kept.
+- `candidates` is the complete allowlist. A candidate is submitted only when its provider route is registered, the provider's advertised model catalog lists its exact `provider`/`model`, its declared input modalities accept `text`, and its configured `effort`, when present, is one the target model declares. Exact-route metadata alone is not evidence of existence: an adapter may answer an unknown id with generic metadata. A candidate outside the list, or one that fails these checks, is never offered.
+- `effortSelection` and `modelSwitch` default to `shadow` and independently gate their judgment. `off` omits that native question. The global `mode` must also be `apply` for either feature to change the selection.
+- `modelSwitchLimits` bounds automatic loop route switches. `maxPerTask` (default 1) is the switch budget for one task run, and a zero budget blocks the first attempt; a switch counts only once its step opens, so a rejected, emptied, or cancelled step never spends budget or starts the cooldown. `cooldownSteps` (default 0) is the number of completed steps that must pass after a counted switch. `reserveTokens` (default 2048) is the system-prompt and output budget added to the target-route estimate when the target window is checked. `oneStep` (default false) makes a candidate selection apply to one step: the next step is reasoned and reported from the Session's first non-candidate baseline, and re-selecting the same candidate while the step already runs on it continues the same episode without spending quota. `escalateOnFailure` (default true, ignored unless `oneStep`) takes a candidate step whose tool batch produced a failed call or a failing test back to that baseline without a native call, recorded as `abstained` with `auto_escalated`.
+- `routeFitThreshold`, when configured, adds the companion Noul question and treats probabilities below the threshold as an abstention. Omitting it omits the question; the threshold remains an explicit policy decision rather than an interface fact.
+- `evidence` defaults to `false`. When true, the loop state includes the latest assistant text in `progress.lastAssistantClaim` for intent classification and delegation; absent text is `unknown`. Tool outcomes appear only in the bounded `recentToolResults` array: tool name, status, and available error code, command category, path, and test counts. Plans, error counters, budgets, and host execution constraints are omitted. The task and fixed facts share `maxStateBytes`; oversized fixed facts keep the baseline.
+- `requireToolBatch` defaults to `false`. When true, a loop step with no completed tool batch keeps its baseline without a native call, so the first routed request follows observed tool evidence rather than the task text alone.
+- The credential is read from `process.env[decision.apiKeyEnv]` at call time, never logged, and never written to the Session. The complete endpoint already carries the workspace and region, so no separate WorkspaceId field is guessed.
+
+### Native request and answer mapping
+
+The plugin always submits the native `model`, `state`, and `questions` fields and never asks the model for plugin-defined JSON. `effort` is a Choice whose criteria are exactly the baseline model's declared `ReasoningEffortId` values plus `keep_current`; `route` is a Choice whose criteria are `current` plus each submitted candidate id. The optional `route_fit` question is a native Noul. When the evidence state is enabled, `intent` is a Choice over `clear` and `unclear` that classifies `progress.lastAssistantClaim`; it is an observation, not an action. A missing or malformed answer makes only that judgment unavailable; the other judgments can still map.
+
+| Native result | Effective result |
+|---|---|
+| `effort` selects a declared effort id | Set that effort on the unchanged route, when both modes are `apply` |
+| `effort` selects `keep_current`, or the catalog has no effort options | Abstain; keep the baseline effort |
+| `route` selects a submitted candidate id | Use that candidate's configured effort, or the target adapter default, when both modes are `apply` |
+| `route` selects `current` | Abstain; keep the baseline route |
+| `route_fit` Noul is below the configured threshold | Abstain; keep the baseline route |
+| `intent` selects `clear` or `unclear` | Observed as `intent` on the outcome and mapped in the Decision audit; it never changes the selection, starts work, or authorizes a tool |
+| `intent` answer is missing, malformed, or outside the two choices | The outcome's `intent` is unavailable; no routing change. The record uses `intent_unavailable` when no other check supplies a rejection code. |
+| `handoff` selects `continue` | Abstain; the parent keeps the declared segment |
+| `handoff` selects a submitted `delegate:<candidate>` option | Suspend the parent and execute the declared segment in the shared workspace when both modes are `apply` and the child runtime is available |
+| `handoff` names an option the host no longer offers | Unavailable; record the reason and keep the parent on its own work |
+| Missing answer, wrong type, unsubmitted choice, extra or unknown candidate | That judgment is unavailable and is not applied |
+| HTTP error, timeout, missing credential, oversized fixed state | Unavailable; keep the baseline |
+| External cancellation | Reject the task-start flow; no Agent and no first main-model request |
+
+A route switch discards an effort answer that described the previous route. The target uses its own configured effort or the adapter default; the baseline effort is never carried across.
+
+During the Agent Loop, the same answer mapping applies with two differences: an effort is applied only to the step's current provider and model, and only when both the global mode and `effortSelection` are `apply` and the chosen effort is one that model declares. A `route` answer applies only when both the global mode and `modelSwitch` are `apply`, the suggestion names a submitted same-provider candidate, and every switch check below passes. A blocked or cross-provider suggestion remains a diagnostic suggestion or an unavailable reason in the telemetry record. The loop record also carries its `step` and a structured `diagnostics` list: each enabled judgment contributes a suggested option id, an abstention, or a rejection reason such as `unknown_candidate`. A blocked route records its reason (`cross_provider_shadow`, `modality_unknown`, `modality_incompatible`, `input_modality_incompatible`, `context_unknown`, `context_insufficient`, `tools_incompatible`, `tools_incomplete`, `switch_quota_exhausted`, `switch_cooldown`, `timeout`, or `target_prepare_failed`) on the route diagnostic. This keeps an applied effort and a simultaneous route suggestion separately queryable without persisting the raw native answer.
+
+### Agent Loop integration
+
+The plugin registers one `agent/resolve-step-model` waterfall listener. The Agent Loop calls it after claiming the step's input and before resolving tools, assembling the prompt, preparing the call, or logging `request/header`; the returned selection is used for all four. The listener asks the native service once per proposed step: retries inside the same step reuse the resolved selection without another call.
+
+A loop Decision runs after the previous tool batch has settled and before the parent's next model request. With the evidence state enabled it reads `progress.lastAssistantClaim`, so the intent judgment sees the line the assistant declared before that executed batch and can inform the next decision. The experiment never intercepts, rewinds, or changes an executed tool batch, and it does not prove the parent acted on the declared intent.
+
+A recorded manual selection (`agent.model.selectionSource() === 'manual'`) disables this loop lookup: the step keeps the user's locked route and effort, and the plugin makes no native call or record. Selecting a different value, or explicitly releasing the lock to automatic, is the user's action and is never written by the plugin.
+
+A delegated child Session is not routed: `session.header.origin === 'subagent'` keeps its baseline and makes no native call, so this policy cannot recurse. The parent's handoff decision, candidate model, duration, changed paths, and acceptance result are recorded in the optional JSONL audit and in the parent's Decision diagnostics under `check: 'handoff'`. The parent sees one developer message after host execution and verification finish.
+
+An applied route switch returns the target selection to the loop, so the step resolves tools, assembles the prompt, runs the compaction target check, prepares the call, and logs `request/header` from it. Before applying, the plugin checks the target and the request the step is about to send: a submitted same-provider candidate whose step quota and cooldown are unused, a successful target `prepareCall` whose prepared generation must declare `text` and, when the claimed input or the history to be sent carries a live image occurrence, `image` (an offloaded image already travels as placeholder text and constrains nothing), a disclosed context window the target route estimates to hold the measured history, the target's tool declarations, the claimed input, and `reserveTokens`, and a target tool set that activates every tool the current route would for this step. Resolving the target tool set alone is not proof of capability; a condition that cannot be verified keeps the current route with its reason. The whole precheck shares the step Decision's deadline and cancellation: a wait that outlives the deadline records `timeout` and continues with the effective selection, a caller cancellation keeps its original reason and sends no request for the step, and a result that arrives after either is released without changing the route. After every precheck settles, the plugin re-confirms the Session identity and the manual-selection revision: a reselection made during the wait wins, and the stale suggestion is neither applied nor counted against the quota, while its reported usage stays recorded. A switch uses the target's configured effort or adapter default and never carries the previous route's effort answer. The plugin's precheck `prepareCall` is a capability check, not proof that the actual request can be prepared: the plugin retains the same Decision deadline past the hook return, and the loop uses it through `agent/step-model-admission` to resolve the final `agent/request` config and bind the adopted target, still before tools, prompt, `agent/pre-step`, `step/start`, input admission, or any request. The loop releases that deadline when admission settles (prepared, reselected, cancelled, timed out, failed, or stale), and the plugin also clears it on `step/start`, `turn/end`, and Agent disposal. After the admission preparation settles, the plugin re-reads the Session identity and manual-selection revision; a manual reselect discards the prepared call, re-derives `agent/request` for the new selection, and prepares it under the same budget. A budget that expires during admission reverts to the effective baseline route and re-derives its config under the turn signal, so the expired routing budget cannot block the step. If the admission preparation fails, the loop asks the plugin for a safe fallback; the plugin reverts its own applied switch to the baseline route, keeps an independent effort answer on that route, records the route as `abstained` with `target_prepare_failed`, spends no switch quota, and the step continues on the baseline with tools, prompt, and `request/header` resolved for that model. The revert is consumed once, a reselection made while the target prepared wins, and a failure after dispatch is never retried on another route. Cross-provider suggestions stay diagnostic. The Decision blocking time is settled when admission ends (prepared, timed out, failed back to the baseline, or cancelled), not when the hook returns, so it includes every target precheck and the real admission preparation wait measured from the same start; a fallback preparation, generation, or tool work after that point is task time, and the value feeds the task run's `agent_loop` blocking aggregate exactly once. A switch spends the task run's quota and starts its cooldown only after its step opens; a step that is rejected, emptied, or cancelled never spends either.
+
+Task-start state contains only the stage, task text, and baseline provider/model/effort. Candidates are defined once in the route criteria. Loop state adds a bounded `recentToolResults` array. Enabling `evidence` adds `progress.lastAssistantClaim`; available delegation adds repository and already changed paths. One-step switching also includes the previous route when applicable and the restore scope. Missing assistant text is `unknown`; no observed tool outcomes gives an empty array, and a summary budget below two bytes omits the array. Tool bodies, arguments, attachments, plans, error counters, policy budgets, and host constraints are excluded.
+
+The Agent Loop hook changes one step only. It never appends `model/selection`, so the owner's selection history remains a user action; the step's selection reaches the provider request and the durable `request/header`.
+
+An applied delegation runs inside this hook, so the step's tools, prompt assembly, admission, and request all happen after host execution and verification settle. The host appends exactly one completion message before the hook returns, so the resumed request carries the result and stale-file warning.
+
+### Headless integration
+
+For a fresh headless task the runner generates the Session identity first, captures the acceptance time, and calls `resolveTaskStart()` before `agents.create()`. The returned complete selection becomes `agentOptions`. After creation the runner binds the outcome to the Agent for the later Agent Loop integration, records the early `task/telemetry` acceptance time, and appends the `decision/telemetry` record to that Session. A resumed `--session-id` run is not a task start and performs no routing. A disabled or fallback outcome is still bound so the same first request is not classified twice later.
+
+The task-run id is `turn:1` for a fresh Session. The decision record's `provider` and `model` name the Decision route, not the execution route; its `usageStatus` is `reported` only when the native response supplied `usage.input_tokens`, and every other usage bucket stays absent.
+
+-----
+
+<a id="understand-the-implementation"></a>
+## Understand the implementation
+
+<details>
+<summary>Implementation internals — click to expand</summary>
+
+The plugin is a function plugin that creates one `DecisionRoutingService`. Routing policy is validated once at load; native decoding and candidate lookup are pure functions of the configured policy and the LLM service.
+
+| Source | Contents |
+|---|---|
+| [`src/index.ts`](src/index.ts) | Plugin exports, context augmentation, service construction |
+| [`src/config.ts`](src/config.ts) | Schemastery config, cross-field validation, explicit resource budgets |
+| [`src/alibaba.ts`](src/alibaba.ts) | Native request types, response schemas, HTTP deadline handling, state bounding |
+| [`src/catalog.ts`](src/catalog.ts) | Exact-route capability lookup and candidate filtering |
+| [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions |
+| [`src/prompt.ts`](src/prompt.ts) | Parent-only work-intent system-prompt section and its allocated order |
+| [`tests/`](tests/) | Native decoding, routing policy, headless unit integration, real Loader composition |
+
+The client combines the caller's lifecycle signal with one plugin-owned deadline whose timer is deliberately referenced. That timer keeps a headless process alive while capability lookups, the native request, and its response body share the configured budget, and it is cleared on success, fallback, failure, and cancellation. Baseline and candidate capability lookups and provider listings are raced against that signal, so an adapter that ignores it cannot stall the decision; an abandoned lookup that settles later cannot change the returned outcome or surface an unhandled rejection. External cancellation is checked before the deadline, so a host cancellation is never reported as a timeout. HTTP failures retain the status, service code, message, and request id where the service supplied them; the request body and credential are never copied into an error.
+
+The service maps answers per judgment. `route_fit` is a companion gate, not an independent judgment: an unusable Noul answer makes the route judgment unavailable, while an unusable effort answer does not discard a route answer. `intent` is a separate observation: a usable answer becomes `clear` or `unclear` on the outcome and in the native audit's `mapped` record, while a missing, malformed, or unsubmitted answer becomes `unavailable` and the record uses `intent_unavailable` when no other check supplies a rejection code; it never becomes a suggestion or an applied action. Mode policy is applied after mapping: the global mode and the feature mode must both be `apply`, and a route switch suppresses the baseline effort answer.
+
+`boundedState` truncates only the task text until the serialized state fits `maxStateBytes`; it returns no state when the fixed facts alone exceed the budget, and the outcome becomes a fallback without a native call. `DecisionTelemetryRecord`s are built by the service but appended only after the owning Session exists; the headless runner owns that append through `recordTaskStart()` and `recordDecisionTelemetry()`. The service retains the outcome in a private `WeakMap` keyed by Agent, and `claimTaskStart()` deletes it so the first loop step consumes it once.
+
+Loop records are staged until the step's outcome is known. The service observes `step/start` and `turn/end`, and appends the staged `decision/telemetry` record on the next microtask because Session events publish synchronously. A rejected or emptied step records an unavailable result; a committed step keeps the computed applied, shadow, abstained, or unavailable outcome. The service never appends during the Session publication that triggered it.
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## Further Exploration
+
+- [Token meter](../../llm/token-meter/README.md) — the task-timing and Decision telemetry records this plugin feeds.
+- [LLM service](../../llm/llm/README.md) — exact-route capability lookup and the execution adapters a candidate must resolve through.
+- [Headless bundle](../../bundle/headless/README.md) — the one-shot runner that resolves the task-start selection.
+- [Agent runtime](../../core/agent/README.md) — `ModelSelection` and the Agent options the final selection populates.
+
+<a id="model-experience"></a>
+## Model Experience
+
+### Decision request
+
+#### What the model sees
+
+Decision reads the task, baseline model, bounded tool outcomes, and optional assistant statement and delegation paths. Candidate identity, effort, and any configured description appear in the relevant question criteria. Questions distinguish task start from the next loop step and reference only supplied context. Assistant text is an unverified statement from before observed tool results; insufficient information keeps the current selection. Enabled evidence still submits intent classification; delegation submits handoff only when offered by the host.
+
+#### Token effect
+
+One extra native call for a routed task start, and one per admitted Agent Loop step that follows tool work. Alibaba reports only `usage.input_tokens`; output length is zero and every cache, total, and reasoning bucket stays absent. The plugin never fills a missing bucket with zero.
+
+#### KV Cache effect
+
+None on the main request prefix. A route or effort change selects a different execution route for the request; it does not add, remove, or rewrite any message.
+
+### Execution request
+
+#### What the model sees
+
+The main model sees its normal assembled prompt and tools. When the Agent Loop stage is enabled, the parent prompt also carries the work-intent rule described above; a delegated child session never receives it. Decision text, probabilities, and answer reasons never enter the Session history or the request. Only the final `provider`, `model`, and optional `reasoningEffort` change, and the durable `request/header` records exactly what the adapter received.
+
+#### Token effect
+
+No added prompt or output tokens from routing itself. A switched route or effort bills under the actual execution model reported by that request.
+
+#### KV Cache effect
+
+A switched model or effort may miss the previous route's cache; the Session log and prompt prefix are unchanged. A shadow decision changes neither.
+
+### Delegated child request
+
+#### What the model sees
+
+The child receives only the declared intent, repository path, already changed paths, and acceptance command. It does not see the parent's task text, history, tool results, plan, or parent-only work-intent rule. The parent receives no child identity or progress notice.
+
+#### Token effect
+
+The child pays for its own Session. Its tokens are billed under the candidate model and are not part of the parent's context. A completion notice appends the child's final answer to the parent.
+
+#### KV Cache effect
+
+The child starts with no parent prefix, so it cannot reuse the parent's cache. The parent's prefix gains one completion result message.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **Cross-provider loop switching stays shadow.** `modelSwitch: apply` switches only to a same-provider candidate that passes every check; a cross-provider suggestion remains diagnostic. A same-provider target that cannot prepare its actual request reverts to the baseline once before dispatch; a target that fails after dispatch is not replayed on the previous route.
+- **Work intent is a soft constraint.** The host does not verify that the declared intent is accurate, block a tool call that drifts from it, or prove that the parent followed it. The Decision reads the declaration on the next step, after the announced tool batch has already executed; this experiment does not intercept or change executed calls.
+- **Work intent remains a soft constraint.** The host does not prove the candidate stayed within the declared scope. It snapshots files outside volatile directories, runs the declared acceptance command, and restores the changed-file set if verification fails.
+- **Delegation requires a route that carries developer messages.** The single result is a `developer/message` event. A route that does not declare `toolUpdate` removes developer messages from its request, so the parent will not see the result even though it is in the Session log.
+- **Delegation evidence is mixed.** In the 2026-11-23 engineering trial, one calibration task saved 27% priced cost with zero tool errors, while a held-out CSV task cost 28% more and took four times longer because the small child needed 18 steps. Keep `delegation.mode: shadow` unless the deployment has evidence that its small model can finish the specific prepared subtask.
+- **Same-session switching evidence is positive but small.** On two held-out tasks the gated evidence policy passed with 58% lower cost on one and 27.6% lower on the calibration task; latency improved on one held-out task and doubled on the calibration task. Sample size is too small for a default-on claim.
+- **No retry policy.** 429, 5xx, and server timeouts fall back to the baseline; only the client deadline and external cancellation were captured as fixtures in stage 0. A deployment must not treat the current fallback as a rate-limit policy.
+- **Web first prompts are not wired.** Only the headless fresh-task entry calls `resolveTaskStart()` in this version; other hosts rely on the Agent Loop listener.
+- **The route-fit threshold is undecided.** No default threshold is shipped; the Noul question exists only when a deployment configures one.
+- **Only `usage.input_tokens` is covered.** Alibaba returned no `output_tokens`, cache, total, or reasoning buckets; the record keeps them absent rather than zero.
+- **Candidate context and tool compatibility are not fully checked at task start.** The catalog checks advertised provider/model membership, declared text modalities, and the configured target effort. Tools and prompt assembly are resolved after the selection, so a route that later fails those checks remains a task-start risk; cross-provider switching therefore stays a later evaluation item.
+- **The complete native answer is not persisted.** Only the outcome, rejection code, usage status, timing, Agent Loop step, and structured per-check diagnostics (option id, status, or reason) reach the Session. Raw answers, tool arguments, and tool output bodies are deliberately excluded.
+- **Endpoint composition is operator-owned.** The plugin requires the complete workspace-scoped URL and does not infer a region or workspace from a key.
+- **Tool evidence is bounded metadata.** The native state includes at most six recent observed tool outcomes within `maxToolSummaryBytes`; output text is excluded. Missing command categories or test counts mean they were not recognized, not that no command or test ran.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+The stage 0 fixtures captured on 2026-11-20 are copied under [`tests/fixtures/`](tests/fixtures/) from the outer implementation plan and replay the native success, keep-current, no-fit, 400, and 401 responses. The composition test boots the shipped `headless` profile through the real Loader, replaces only the execution adapter and the Decision endpoint, and asserts the adapter route, the durable request header, the Decision telemetry, and the no-call/no-request cancellation path. The plugin is experimental and is absent from shipped profiles.
+
+</details>

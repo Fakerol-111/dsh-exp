@@ -646,6 +646,22 @@ declare class Session {
     ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
     ): SessionEvent<T>;
   /**
+   * Append one informational, log-only event marked `ignorable: true`.
+   *
+   * Use only through an owning telemetry package's merge into
+   * {@link IgnorableSessionEventMap}. A reader that does not recognize the
+   * type may skip it without changing model history. The event cannot carry
+   * surface metadata and must be JSON-serializable.
+   * @param type - registered ignorable event type.
+   * @param data - event payload; snapshotted before commit.
+   * @returns the committed event.
+   * @throws when the Session cannot accept writes or the payload is not lossless JSON.
+   */
+  appendIgnorable<K extends SessionEventType>(
+    type: K,
+    data: K extends keyof IgnorableSessionEventMap ? SessionEventMap[K] : never,
+    ): SessionEvent;
+  /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The live, incrementally-maintained
@@ -781,7 +797,7 @@ interface TurnEndReasonMap {
 
 ## 插件贡献的仅日志事件
 
-插件可以通过 declaration merging 添加额外的 `SessionEventMap` 类型。这些是**仅日志**事件：不是 `SurfaceEventType`（不携带 `surfaceOp`，不参与派生历史）。事件所有方决定它们属于一个开放的执行轮次，还是可以独立位于轮次之间。生成的[持久化日志事件目录](../persistence-catalog.zh.md)会列出每个核心或插件贡献的事件；压缩 seam 的 `compaction/*` 语义在 [compaction.md](compaction.zh.md) 中讨论。
+插件可以通过 declaration merging 添加额外的 `SessionEventMap` 类型。这些是**仅日志**事件：不是 `SurfaceEventType`（不携带 `surfaceOp`，不参与派生历史）。事件所有方决定它们属于一个开放的执行轮次，还是可以独立位于轮次之间。纯信息性类型还可以合并进 `IgnorableSessionEventMap`；此时 `Session.appendIgnorable()` 会以 `ignorable: true` 写入，旧读者跳过它而不改变模型历史。生成的[持久化日志事件目录](../persistence-catalog.zh.md)会列出每个核心或插件贡献的事件；压缩 seam 的 `compaction/*` 语义在 [compaction.md](compaction.zh.md) 中讨论。
 
 如果同一个插件事件族中的多条事件要组装成一个 Web Client Conversation Node，该事件族中的每条 start、update、result、resource 或 interruption 事件都必须携带或独立推导出同一个稳定业务 id。此要求只约束需要关联的 Node 事件族，并不要求每条 Session 事件都有业务 id；Client 因此无须根据相邻关系猜测归属，也无须扫描历史。参见 [Conversation 子系统](conversation.zh.md)。
 
@@ -1055,6 +1071,24 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns stopping state and bounded assistant output.
  */
 @Remote wait(request: SessionWaitRequest, signal: AbortSignal): Promise<SessionWaitValue>
+
+/**
+ * Read one conversation's token usage, task timing, and Decision diagnostics.
+ * @param request - root conversation Session; delegated children join it and ordinary forks do not.
+ * @param signal - cancellation of the read.
+ * @returns the root's usage rows, timing runs, and Decision records.
+ */
+@Remote('conversationTelemetry') conversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): Promise<SessionConversationTelemetryValue>
+
+/**
+ * Follow one conversation's token usage, task timing, and Decision diagnostics.
+ * Each frame replaces the prior snapshot; a consumer switching conversations
+ * aborts this stream, so a late result never overwrites the newer view.
+ * @param request - root conversation Session.
+ * @param signal - subscription cancellation.
+ * @returns one opening snapshot followed by replacement snapshots.
+ */
+@Remote({ mode: 'stream' }) observeConversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): AsyncIterable<SessionConversationTelemetryFrame>
 
 /**
  * Follow one Session log from its opening or resume cursor.

@@ -2,6 +2,7 @@
   "name": "@deepseek-ai/dsh-decision-routing",
   "description": "Experimental Decision routing adapter that chooses a reasoning effort or allowed model before the first task request",
   "version": "0.2.2-rc.5",
+  "icon": "./icon.svg",
   "publishConfig": {
     "access": "public"
   },
@@ -19,16 +20,26 @@
       "default": "./lib/index.js"
     },
     "./src/*": "./src/*",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
+    "icon.svg",
+    "locale/*.json",
     "lib/index.js",
+    "cordis.patch.yml",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",
     "lib/**/*.js.map",
     "src"
   ],
   "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/dsh-agent": "workspace:*",

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Decision routing",
+    "description": "Experimental host-side routing that asks a Decision service before a task starts and before Agent Loop steps."
+  }
+}

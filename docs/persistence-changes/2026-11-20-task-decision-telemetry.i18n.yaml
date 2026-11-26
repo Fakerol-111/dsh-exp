@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-11-20-task-decision-telemetry.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-11-20-task-decision-telemetry.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-11-20-task-decision-telemetry:
+  en: 55ab5884b044c6e5
+  zh: 53e2b91ce13dadf2
+/2026-11-20-task-decision-telemetry/summary:
+  en: 88bf3cb557b0b37c
+  zh: 585b56b7b88aa8f8
+/2026-11-20-task-decision-telemetry/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-11-20-task-decision-telemetry/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-11-20-task-decision-telemetry/compatibility:
+  en: 8bd4a5ab88d92459
+  zh: bcf04d3cd6d28a9d
+/2026-11-20-task-decision-telemetry/verification:
+  en: f075317bc8cd9791
+  zh: a529da3de99e1e06
+/2026-11-20-task-decision-telemetry/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

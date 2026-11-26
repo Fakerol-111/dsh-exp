@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "决策路由",
+    "description": "实验性宿主路由：在任务开始和 Agent 循环步骤前询问 Decision 服务。"
+  }
+}

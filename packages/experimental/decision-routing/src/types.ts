@@ -67,7 +67,7 @@ export interface DecisionDelegationConfig {
   readonly mode: DecisionMode
   /** Registered subagent provider name. */
   readonly provider: string
-  /** Delegations allowed per task run; defaults to 1. */
+  /** Delegations allowed per task run; defaults to unlimited. */
   readonly maxPerTask?: number
   /** Completed tool batches required before the option is offered; defaults to 1. */
   readonly offerAfterToolBatches?: number

@@ -282,6 +282,7 @@ describe('serial delegation through the real Agent Loop', () => {
     expect(harness.observed.requestSawSettled).toBe(true)
     expect(harness.observed.requestSawChange).toBe(true)
     expect(existsSync(join(harness.workspace, '.dsh-delegation'))).toBe(false)
+    // The notice waits for its step to open, then rides that step's request.
     expect(requestText(harness.adapter.requests[1]!)).toContain('这段工作不要重复。')
     expect(requestText(harness.adapter.requests[1]!)).toContain('编辑前重新读取。')
     expect(harness.observed.disposed).toBe(0)

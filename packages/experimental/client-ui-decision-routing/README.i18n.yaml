@@ -1,0 +1,43 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/client-ui-decision-routing/README.md
+/:
+  en: 70d4a0106a06c432
+  zh: 9af51bfd7393781d
+/deepseek-ai-dsh-client-ui-decision-routing:
+  en: 5968debb8902692f
+  zh: 4f3fdba5c054bec0
+/deepseek-ai-dsh-client-ui-decision-routing/summary:
+  en: f14cacf8bc504af0
+  zh: 44534b4ea7265634
+/deepseek-ai-dsh-client-ui-decision-routing/table-of-contents:
+  en: b563e4ec4727d0de
+  zh: 44ebe7ceeda3dff6
+/deepseek-ai-dsh-client-ui-decision-routing/use-this-package:
+  en: 448e597ebd8ff7e3
+  zh: df42736238f9784c
+/deepseek-ai-dsh-client-ui-decision-routing/use-this-package/when-to-choose-it:
+  en: 9f693518c1b34fd2
+  zh: 3fbd546811430086
+/deepseek-ai-dsh-client-ui-decision-routing/use-this-package/minimal-configuration:
+  en: e001601f2f9779b1
+  zh: 077d3703b8c82774
+/deepseek-ai-dsh-client-ui-decision-routing/understand-the-implementation:
+  en: f3b0bba7d954630e
+  zh: f6a4082aab4adffa
+/deepseek-ai-dsh-client-ui-decision-routing/further-exploration:
+  en: 2442c519fdf287ff
+  zh: f61eed45d01cd2dc
+/deepseek-ai-dsh-client-ui-decision-routing/model-experience:
+  en: b7891f6f680e6411
+  zh: e57851f750dd6d85
+/deepseek-ai-dsh-client-ui-decision-routing/model-experience/kv-cache-effect:
+  en: 9b8da5f356f0e9b7
+  zh: 0eab8ed094918076
+/deepseek-ai-dsh-client-ui-decision-routing/known-limitations-and-deferred-work:
+  en: 5c3fe986613ea1c5
+  zh: 2b50d87df40a3dd9
+/deepseek-ai-dsh-client-ui-decision-routing/known-limitations-and-deferred-work/dev-note:
+  en: d30c32c0792fb788
+  zh: 39e117a0dcaa8090

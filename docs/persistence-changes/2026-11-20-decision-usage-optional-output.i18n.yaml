@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-11-20-decision-usage-optional-output.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-11-20-decision-usage-optional-output.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-11-20-decision-usage-optional-output:
+  en: b37590c640508c9a
+  zh: 6a5b1f860f29288c
+/2026-11-20-decision-usage-optional-output/summary:
+  en: 2ed10f198e8d490b
+  zh: 6608c837df47bc91
+/2026-11-20-decision-usage-optional-output/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-11-20-decision-usage-optional-output/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-11-20-decision-usage-optional-output/compatibility:
+  en: e2a96c79f0b7ea44
+  zh: 0f07a619dcbee800
+/2026-11-20-decision-usage-optional-output/verification:
+  en: ecead5bceb5f4e85
+  zh: 5d3ca81b8e6f9f6d
+/2026-11-20-decision-usage-optional-output/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

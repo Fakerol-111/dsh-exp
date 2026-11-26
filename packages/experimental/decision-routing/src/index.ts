@@ -11,9 +11,8 @@
  * @module @deepseek-ai/dsh-decision-routing
  */
 
-import z from '@deepseek-ai/schemastery'
 import type { Context } from '@deepseek-ai/cordis'
-import { agentLoopEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingConfig } from './config.ts'
+import { agentLoopEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingRuntimeConfig } from './config.ts'
 import { createStepAdmissionHook, createStepFallbackHook, createStepModelHook } from './hook.ts'
 import { registerWorkIntentPrompt } from './prompt.ts'
 import { DecisionRoutingService } from './service.ts'
@@ -25,10 +24,10 @@ export const name = 'decision-routing'
 export const inject = ['llm']
 
 /** Loader schema for this plugin's configuration. */
-export const Config: z<DecisionRoutingConfig> = ConfigSchema
+export const Config = ConfigSchema
 
-/** Plugin configuration accepted from the Loader. */
-export type Config = DecisionRoutingConfig
+/** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
+export type Config = DecisionRoutingRuntimeConfig
 export { DecisionRoutingService } from './service.ts'
 export type * from './types.ts'
 

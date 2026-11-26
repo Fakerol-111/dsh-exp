@@ -1077,7 +1077,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'async resolveAgentLoopStep(input: DecisionAgentLoopInput): Promise<DecisionAgentLoopOutcome>',
-        description: 'Resolve one Agent Loop step\'s complete selection before the loop fixes its tools, prompt, prepared call, and request header.',
+        description: 'Resolve one Agent Loop step\'s complete selection before the loop fixes its tools, prompt, prepared call, and request header.\n\nThe loop runs after a tool batch settles and before the parent\'s next model request, so the intent judgment reads the declaration made before that executed batch; it never intercepts or changes the batch.',
         parameters: [{ name: 'input', description: 'claimed step facts, baseline selection, and cancellation.' }],
         returns: 'the selection the step must use plus durable Decision diagnostics.',
         throws: ['the caller\'s abort reason when the step is cancelled during the wait.'],
@@ -7368,11 +7368,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DecisionAgentLoopOutcome',
-    declaration: 'export interface DecisionAgentLoopOutcome {\n    readonly selection: Readonly<ModelSelection>;\n    readonly status: \'disabled\' | \'applied\' | \'shadow\' | \'fallback\';\n    readonly decisionId?: string;\n    readonly telemetry?: DecisionTelemetryRecord;\n    readonly suggestions: readonly DecisionSuggestion[];\n    readonly blockingMs: number;\n}',
+    declaration: 'export interface DecisionAgentLoopOutcome {\n    readonly selection: Readonly<ModelSelection>;\n    readonly status: \'disabled\' | \'applied\' | \'shadow\' | \'fallback\';\n    readonly decisionId?: string;\n    readonly telemetry?: DecisionTelemetryRecord;\n    readonly suggestions: readonly DecisionSuggestion[];\n    readonly intent?: DecisionIntentClarity;\n    readonly delegation?: DecisionDelegationOutcome;\n    readonly blockingMs: number;\n}',
+  },
+  {
+    name: 'DecisionDelegationOutcome',
+    declaration: 'export interface DecisionDelegationOutcome {\n    readonly status: \'shadow\' | \'completed\' | \'blocked\';\n    readonly candidateId: string;\n    readonly provider: string;\n    readonly model: string;\n    readonly waitMs?: number;\n    readonly reason?: string;\n}',
   },
   {
     name: 'DecisionDiagnostic',
-    declaration: 'export interface DecisionDiagnostic {\n    readonly check: \'effort\' | \'route\';\n    readonly status: \'suggested\' | \'abstained\' | \'unavailable\';\n    readonly optionId?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+    declaration: 'export interface DecisionDiagnostic {\n    readonly check: \'effort\' | \'route\' | \'handoff\';\n    readonly status: \'suggested\' | \'abstained\' | \'unavailable\';\n    readonly optionId?: string | undefined;\n    readonly reason?: string | undefined;\n}',
+  },
+  {
+    name: 'DecisionIntentClarity',
+    declaration: 'export type DecisionIntentClarity = \'clear\' | \'unclear\' | \'unavailable\';',
   },
   {
     name: 'DecisionLoopAgent',
@@ -7388,7 +7396,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DecisionSuggestion',
-    declaration: 'export type DecisionSuggestion = {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'suggestion\';\n    readonly value: string;\n    readonly provider: string;\n    readonly model: string;\n    readonly effort?: string;\n} | {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'abstain\';\n    readonly reason: \'explicit_keep_current\' | \'route_fit_below_threshold\';\n} | {\n    readonly check: \'effort\' | \'route\';\n    readonly kind: \'unavailable\';\n    readonly reason: string;\n};',
+    declaration: 'export type DecisionSuggestion = {\n    readonly check: \'effort\' | \'route\' | \'handoff\';\n    readonly kind: \'suggestion\';\n    readonly value: string;\n    readonly provider: string;\n    readonly model: string;\n    readonly effort?: string;\n} | {\n    readonly check: \'effort\' | \'route\' | \'handoff\';\n    readonly kind: \'abstain\';\n    readonly reason: \'explicit_keep_current\' | \'route_fit_below_threshold\';\n} | {\n    readonly check: \'effort\' | \'route\' | \'handoff\';\n    readonly kind: \'unavailable\';\n    readonly reason: string;\n};',
   },
   {
     name: 'DecisionTaskStartInput',
@@ -10856,7 +10864,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentActivationSpec',
-    declaration: 'export interface SubagentActivationSpec extends Omit<SubagentStartRequest, \'label\' | \'signal\'> {\n    readonly provider: string;\n    readonly label: string;\n    readonly name?: string;\n    readonly childId?: SessionId;\n    readonly signal: AbortSignal;\n    readonly delivery: \'parent\' | \'caller\';\n}',
+    declaration: 'export interface SubagentActivationSpec extends Omit<SubagentStartRequest, \'label\' | \'signal\'> {\n    readonly provider: string;\n    readonly label: string;\n    readonly name?: string;\n    readonly childId?: SessionId;\n    readonly signal: AbortSignal;\n    readonly delivery: \'parent\' | \'caller\';\n    readonly privateFromParent?: boolean;\n}',
   },
   {
     name: 'SubagentCapabilities',

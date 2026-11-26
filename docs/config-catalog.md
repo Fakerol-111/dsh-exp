@@ -252,7 +252,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `remoteAccess` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `typertGateway` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:83`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:87`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
@@ -1013,6 +1013,157 @@ export interface Config extends CuaConfig {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-cua-windows -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-decision-routing -->
+<a id="deepseek-aidsh-decision-routing"></a>
+
+## `@deepseek-ai/dsh-decision-routing`
+
+- `inject`: `llm`
+- `refs`: `Volatile` (`@deepseek-ai/cosmokit`)
+- `source`: [`packages/experimental/decision-routing/src/index.ts:30`](../packages/experimental/decision-routing/src/index.ts)
+
+```ts config-catalog
+/** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
+export type Config = DecisionRoutingRuntimeConfig
+
+/** Loader configuration as `apply` receives it: the editable switches are live references. */
+export interface DecisionRoutingRuntimeConfig
+  extends Omit<DecisionRoutingConfig, 'enabled' | 'mode' | 'evidence' | 'requireToolBatch'> {
+  /** Master switch; `false` performs no Decision call. */
+  readonly enabled?: Live<boolean>
+  /** Global mode; `shadow` observes, `apply` lets a valid suggestion change the request. */
+  readonly mode?: Live<DecisionMode>
+  /** Include the latest assistant statement for intent classification and optional delegation. */
+  readonly evidence?: Live<boolean>
+  /** Whether a loop step must follow at least one completed tool batch before it may consult the Decision service. */
+  readonly requireToolBatch?: Live<boolean>
+}
+
+/** Plugin configuration accepted from the Loader. */
+export interface DecisionRoutingConfig {
+  /** Master switch; `false` performs no Decision call. */
+  readonly enabled?: boolean
+  /** Global mode; `shadow` observes, `apply` lets a valid suggestion change the request. */
+  readonly mode?: DecisionMode
+  /** Stage switches. */
+  readonly stages?: {
+    /** Whether a fresh task may consult the Decision service before Agent creation. */
+    readonly taskStart?: boolean
+    /** Whether each Agent Loop step may consult it before its selection is fixed. */
+    readonly agentLoop?: boolean
+  }
+  /** Native Decision route. Required when routing is enabled. */
+  readonly decision?: DecisionRouteConfig
+  /** Allowed execution models; nothing outside this list is submitted. */
+  readonly candidates?: DecisionCandidateConfig[]
+  /** Per-feature mode for the current model's reasoning effort. */
+  readonly effortSelection?: DecisionMode
+  /** Per-feature mode for switching to an allowed candidate. */
+  readonly modelSwitch?: DecisionMode
+  /** Loop route-switch quota, cooldown, and context reserve. */
+  readonly modelSwitchLimits?: DecisionModelSwitchLimits
+  /** Abstain when the companion Noul answer is below this value; omitted means no Noul question. */
+  readonly routeFitThreshold?: number
+  /** Byte budget for the native `state` value. Required when routing is enabled. */
+  readonly maxStateBytes?: number
+  /** Byte budget for the bounded recent-tool-result summary. Required when the Agent Loop stage is enabled. */
+  readonly maxToolSummaryBytes?: number
+  /** Include the latest assistant statement for intent classification and optional delegation. */
+  readonly evidence?: boolean
+  /** Whether a loop step must follow at least one completed tool batch before it may consult the Decision service. */
+  readonly requireToolBatch?: boolean
+  /** Candidate models for private, host-verified execution of declared work segments. */
+  readonly delegation?: DecisionDelegationConfig
+}
+
+/**
+ * A Loader field the Plugins page may edit while the plugin runs. Schemastery
+ * materializes a `.volatile()` field as a live reference, so the runtime reads
+ * its current value at the point of use instead of the value it was parsed with.
+ */
+export type Live<T> = T | Volatile<T | undefined>
+
+/** Global switch for whether Decision results change the request. */
+export type DecisionMode = 'off' | 'shadow' | 'apply'
+
+/**
+ * Native Alibaba Decision route; `provider`, `model`, and `endpoint` are required
+ * when routing is enabled. Schemastery materializes an omitted nested object as
+ * `{}`, so they stay optional here and are validated where the route is resolved.
+ */
+export interface DecisionRouteConfig {
+  /** Service identity recorded in Decision telemetry. */
+  readonly provider?: string
+  /** Native model id submitted as the request `model`. */
+  readonly model?: string
+  /** Complete `POST /compatible-mode/v1/systemone` URL. */
+  readonly endpoint?: string
+  /** Environment variable holding the bearer credential; defaults to `DASHSCOPE_API_KEY`. */
+  readonly apiKeyEnv?: string
+  /** Total client deadline for one native call, in milliseconds. */
+  readonly timeoutMs: number
+  /** Optional JSONL audit file receiving one bounded record per native call. */
+  readonly auditPath?: string
+}
+
+/** One allowed execution model. `effort` is the configured target effort, never inherited from another route. */
+export interface DecisionCandidateConfig {
+  /** Opaque option key submitted in the native route question; must be unique and must not be `current`. */
+  readonly id: string
+  /** Registered provider route of the candidate. */
+  readonly provider: string
+  /** Exact model id of the candidate. */
+  readonly model: string
+  /** Effort used when this candidate is selected; must be declared by the target model when present. */
+  readonly effort?: string
+  /** Optional model-facing description submitted as the route criterion. */
+  readonly description?: string
+}
+
+/** Limits applied to automatic loop model switching. */
+export interface DecisionModelSwitchLimits {
+  /** Maximum switches in one task run (one turn); defaults to 1. */
+  readonly maxPerTask?: number
+  /** Completed steps that must pass after a switch before another; defaults to 0. */
+  readonly cooldownSteps?: number
+  /** Tokens reserved for output, system prompt, and tools beyond measured history; defaults to 2048. */
+  readonly reserveTokens?: number
+  /**
+   * A candidate applies to one step only. The next step starts from the first
+   * non-candidate baseline unless the Decision selects the candidate again;
+   * defaults to false, which keeps a selected candidate until it is reselected.
+   */
+  readonly oneStep?: boolean
+  /**
+   * When a one-step candidate step produced a failed tool call or a failing
+   * test batch, restore the original model for the next step without a native
+   * call. Defaults to true; ignored when `oneStep` is false.
+   */
+  readonly escalateOnFailure?: boolean
+}
+
+/** One candidate model eligible to execute a declared work-intent segment. */
+export interface DecisionDelegationConfig {
+  /** Whether delegation suggestions are reported or executed. */
+  readonly mode: DecisionMode
+  /** Registered subagent provider name. */
+  readonly provider: string
+  /** Delegations allowed per task run; defaults to unlimited. */
+  readonly maxPerTask?: number
+  /** Completed tool batches required before the option is offered; defaults to 1. */
+  readonly offerAfterToolBatches?: number
+  /** Child deadline in milliseconds; defaults to 600000. */
+  readonly timeoutMs?: number
+  /** Host-side acceptance deadline in milliseconds; defaults to 120000. */
+  readonly acceptanceTimeoutMs?: number
+  /** Candidate models eligible for the declared work-intent segment. */
+  readonly candidates: readonly DecisionCandidateConfig[]
+  /** Optional JSONL audit file receiving one line per action. */
+  readonly auditPath?: string
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-decision-routing -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-deepseek-account -->
 <a id="deepseek-aidsh-deepseek-account"></a>
@@ -1787,7 +1938,7 @@ export interface Config {
 
 - `inject`: `agentDefaultModel` · `agents` · `sessions`
 - `refs`: [`ApprovalPolicy`](subsystems/approval.md)
-- `source`: [`packages/bundle/headless/src/index.ts:49`](../packages/bundle/headless/src/index.ts)
+- `source`: [`packages/bundle/headless/src/index.ts:53`](../packages/bundle/headless/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the task and run options resolved from this app's injected provider service. */
@@ -4156,7 +4307,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-system-prompt`
 
-- `source`: [`packages/core/system-prompt/src/index.ts:266`](../packages/core/system-prompt/src/index.ts)
+- `source`: [`packages/core/system-prompt/src/index.ts:267`](../packages/core/system-prompt/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.personaPrefix} for its contract). */
@@ -4421,7 +4572,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-token-meter`
 
 - `inject`: `sessionProjections`
-- `source`: [`packages/llm/token-meter/src/types.ts:13`](../packages/llm/token-meter/src/types.ts)
+- `source`: [`packages/llm/token-meter/src/types.ts:34`](../packages/llm/token-meter/src/types.ts)
 
 ```ts config-catalog
 /** Token-meter plugin configuration; the fixed estimator has no settings. */
@@ -5421,6 +5572,7 @@ These load from a `cordis.yml` entry with no `config:` block; they declare no co
 | `@deepseek-ai/dsh-client-ui-conversation` | — | [`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-cordis` | — | [`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-creation-recommendations` | — | [`packages/experimental/client-ui-creation-recommendations/src/index.ts`](../packages/experimental/client-ui-creation-recommendations/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-decision-routing` | — | [`packages/experimental/client-ui-decision-routing/src/index.ts`](../packages/experimental/client-ui-decision-routing/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-deliverables` | `connection` · `sessionQuery` · `sessionController` · `workspaceFiles` · `fs` · `sandboxPolicy` · `workspaceChanges` | [`packages/client/ui-deliverables/src/index.ts`](../packages/client/ui-deliverables/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-browse` | — | [`packages/client/ui-directory-picker-browse/src/index.ts`](../packages/client/ui-directory-picker-browse/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-native` | — | [`packages/client/ui-directory-picker-native/src/index.ts`](../packages/client/ui-directory-picker-native/src/index.ts) |

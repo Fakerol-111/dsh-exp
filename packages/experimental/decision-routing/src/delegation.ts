@@ -67,9 +67,84 @@ export function parseDelegationOption(key: string): { readonly candidateId: stri
 export class DelegationController {
   private readonly budgets = new WeakMap<Session, number>()
   private readonly disposedAgents = new WeakSet<Agent>()
+  /** Step open right now per Session; a completion notice is only valid inside one. */
+  private readonly openSteps = new WeakMap<Session, { readonly turn: number; readonly step: number }>()
+  /**
+   * Completion notices that arrived before their step opened. A loop Decision
+   * resolves between `step/end` and `step/start`, so writing the notice there
+   * would put a developer message outside any open step, which the Session
+   * format rejects; it waits for the `step/start` naming that turn and step.
+   */
+  private readonly pendingNotices = new WeakMap<Session, {
+    readonly turn: number
+    readonly step: number
+    readonly agent: Agent
+    readonly message: ReturnType<typeof createDeveloperMessage>
+  }>()
 
   constructor(private readonly ctx: Context, private readonly config: ResolvedDelegationConfig) {
     ctx.on('agent/disposed', ({ agent }) => { this.disposedAgents.add(agent) })
+    ctx.on('session/event', (session, event) => {
+      switch (event.type) {
+        case 'step/start':
+          this.openSteps.set(session, { turn: event.data.turn, step: event.data.step })
+          this.flushNotice(session)
+          return
+        case 'turn/end':
+          this.openSteps.delete(session)
+          this.pendingNotices.delete(session)
+          return
+        case 'turn/start':
+        case 'step/end':
+          this.openSteps.delete(session)
+          return
+        default:
+          return
+      }
+    })
+  }
+
+  /** Write one completion notice, or hold it until its step opens. */
+  private deliverNotice(session: Session): void {
+    const pending = this.pendingNotices.get(session)
+    const open = this.openSteps.get(session)
+    if (pending === undefined || open === undefined) return
+    if (open.turn !== pending.turn || open.step !== pending.step) return
+    this.pendingNotices.delete(session)
+    if (this.disposedAgents.has(pending.agent)) return
+    // The flush runs inside the `step/start` append, so the write is deferred
+    // one microtask: the Session surface then takes the notice as its own
+    // event, before this step's request is prepared.
+    queueMicrotask(() => {
+      if (this.disposedAgents.has(pending.agent)) return
+      if (this.openSteps.get(session)?.step !== pending.step) return
+      try {
+        session.append('developer/message', {
+          turn: pending.turn,
+          step: pending.step,
+          message: pending.message,
+        }, { surfaceOp: 'append' })
+      } catch (error: unknown) {
+        // A rejected notice must not take the Host down; the audit line keeps it visible.
+        this.audit({ kind: 'delegation/notice-failed', turn: pending.turn, step: pending.step, reason: messageOf(error) })
+      }
+    })
+  }
+
+  /** Queue a notice, writing it immediately only when its step is already open. */
+  private queueNotice(session: Session, pending: {
+    readonly turn: number
+    readonly step: number
+    readonly agent: Agent
+    readonly message: ReturnType<typeof createDeveloperMessage>
+  }): void {
+    this.pendingNotices.set(session, pending)
+    this.deliverNotice(session)
+  }
+
+  /** Write a notice whose step just opened. */
+  private flushNotice(session: Session): void {
+    this.deliverNotice(session)
   }
 
   /** Return eligible candidates only when the latest assistant text has an executable acceptance command. */
@@ -183,11 +258,12 @@ export class DelegationController {
       ? completionMessage(intent.acceptance, changes, result?.output ?? [])
       : failureMessage(intent.acceptance, changes, acceptanceOutput)
     if (!this.disposedAgents.has(agent)) {
-      session.append('developer/message', {
+      this.queueNotice(session, {
         turn,
         step,
+        agent,
         message: createDeveloperMessage({ source: { kind: 'decision-delegation' }, content: [{ type: 'text', text: message }] }),
-      }, { surfaceOp: 'append' })
+      })
     }
     this.audit({ kind: passed ? 'delegation/completed' : 'delegation/failed', decisionId, turn, step, candidateId: option.candidate.id, runId, waitMs: elapsedMs, files, acceptance: passed })
     return {
@@ -213,12 +289,28 @@ export class DelegationController {
   }
 }
 
+/** A declared work-intent line, in the prompt's English form or its common localized rendering. */
+const WORK_INTENT_PREFIX = /^\s*(?:work intent|工作意图)\s*[:：]/iu
+
+/**
+ * The acceptance field of that line. Both spellings are accepted because a
+ * parent answering in another language renders the field labels, and a segment
+ * the host cannot verify must never be delegated.
+ */
+const ACCEPTANCE_FIELD = /(?:^|[;；])\s*(?:acceptance|验收)\s*[:：]?\s*([^;；]+?)\s*$/iu
+
+/** Acceptance values that declare no runnable command. */
+const NO_ACCEPTANCE = /^(?:unknown|未知)$/iu
+
 function parseWorkIntent(text: string): WorkIntent | undefined {
   if (!text.trim()) return undefined
-  const line = text.split(/\r?\n/).find(value => value.trim().startsWith('Work intent:'))
+  const line = text.split(/\r?\n/).find(value => WORK_INTENT_PREFIX.test(value))
   if (line === undefined) return undefined
-  const acceptance = /(?:^|;)\s*acceptance\s+(.+)$/i.exec(line.slice(line.indexOf('Work intent:') + 'Work intent:'.length))?.[1]?.trim()
-  if (acceptance === undefined || acceptance === '' || acceptance === 'unknown') return undefined
+  const acceptance = (ACCEPTANCE_FIELD.exec(line)?.[1] ?? '')
+    // The sentence's own terminator is not part of the command line.
+    .replace(/[。．]+$/u, '')
+    .trim()
+  if (acceptance === '' || NO_ACCEPTANCE.test(acceptance)) return undefined
   return { text: line.trim(), acceptance }
 }
 

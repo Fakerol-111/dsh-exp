@@ -46,13 +46,21 @@ const price = ctx.tokenMeter.estimateMessage(message)
 
 ### 会话投影
 
-token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端投影单元和一个仅供宿主使用的单元。Host 消费方调用 `ctx.tokenMeter.contextPressure(session)` 同步读取提供方报告的最新提示词规模和路由容量；注册句柄保留在内部。`tokenUsage` 携带完整持久日志中的 `uncachedInputTokens`、`outputTokens`、`cacheReadTokens` 与 `cacheWriteTokens`。最终 assistant 消息样本会替换同一次尝试的流式用量；`llm/retry-started` 会结束该替换范围，因此同一步骤中的重试会贡献另一次计费用量。`contextPressure` 携带可选 `pressureTokens`（提供方报告的最新提示词规模）、可选 `projectedTokens`（下一个请求的提示词将花费多少）与来自最新一条 `request/context` 记录的可选 `contextWindow`。`contextBreakdown` 携带启发式 `systemTokens`、`toolsTokens` 与 `messageTokens`——上下文的构成，而非提供方计费规模。卸载插件会移除全部四个键。仅宿主使用的 `tokenMeasurement` 保存请求头引用、未结束的步骤，以及最近一次成功调用的用量和输出价格。它不保存消息数组、工具定义、附件数据或价格缓存。计量历史有误时，只记录首次失败的位置，其他投影更新和检查点仍可继续；`measure()` 在该事件处报告原有错误，不提交价格或推进读取位置。状态版本 2 会丢弃旧版计量记录，再从日志重建。
+token-meter 通过必需的 `ctx.sessionProjections` 服务注册五个客户端投影单元（`tokenUsage`、`modelUsageBySession`、`taskTiming`、`contextPressure`、`contextBreakdown`）和一个仅供宿主使用的单元。Host 消费方调用 `ctx.tokenMeter.contextPressure(session)` 同步读取提供方报告的最新提示词规模和路由容量；注册句柄保留在内部。`tokenUsage` 携带完整持久日志中的 `uncachedInputTokens`、`outputTokens`、`cacheReadTokens` 与 `cacheWriteTokens`。最终 assistant 消息样本会替换同一次尝试的流式用量；`llm/retry-started` 会结束该替换范围，因此同一步骤中的重试会贡献另一次计费用量。`contextPressure` 携带可选 `pressureTokens`（提供方报告的最新提示词规模）、可选 `projectedTokens`（下一个请求的提示词将花费多少）与来自最新一条 `request/context` 记录的可选 `contextWindow`。`contextBreakdown` 携带启发式 `systemTokens`、`toolsTokens` 与 `messageTokens`——上下文的构成，而非提供方计费规模。卸载插件会移除全部五个客户端键和宿主专用单元。仅宿主使用的 `tokenMeasurement` 保存请求头引用、未结束的步骤，以及最近一次成功调用的用量和输出价格。它不保存消息数组、工具定义、附件数据或价格缓存。计量历史有误时，只记录首次失败的位置，其他投影更新和检查点仍可继续；`measure()` 在该事件处报告原有错误，不提交价格或推进读取位置。状态版本 2 会丢弃旧版计量记录，再从日志重建。
 
 图片省略重新计算现有节点的价格，同时保留此前的用量锚点。固定引用启发式规则不计入 `offloaded` 元数据，因此一次省略决定不改变 `contextBreakdown` 或标量启发式总量，按路由的测量则把所选图片的视觉价格换成占位文本价格。
 
 `contextBreakdown` 把 surface 顺序中最后一个非空且存活的 `system/message` 归入 `systemTokens`；休眠的空节点不贡献 token，没有非空系统消息时为零。`messageTokens` 包含其余所有可见节点，包括被取代的提示词。在追加、已计量的压缩与裁剪、系统提示词改写或清空之后，两者之和等于 `measure().nodes[].heuristicTokens`；对非系统范围的未计量替换以零增量折叠，与 `contextPressure` 相同。`toolsTokens` 跟随最新 `request/header`。三个数字都使用固定启发式规则，而非路由图片定价或文件句柄投影；它们是近似构成，不是计费数据或 `projectedTokens`。
 
 `deriveTurnTokenUsage(events)` 为浏览器消费方把一个完整轮次折叠为精确的逐次尝试与整轮用量。生命周期证据缺失、计数不安全或精确总量矛盾时不返回结果；只有每次参与的尝试都报告可选缓存、推理或路由值时，相应汇总才会出现。
+
+### 对话用量与任务计时
+
+`ctx.tokenMeter.modelUsage(session)` 读取 `modelUsageBySession` 投影：按实际 `provider/model` 返回一行，包含未缓存输入、输出、可选的完整 cache/reasoning/total 桶、尝试次数以及明确的 `complete`/`partial`/`missing` 覆盖状态。存在 `assistant/message.source` 时以它为准，否则使用结算前最新的 `request/header` 归因；重试新增一次尝试，最终消息只替换自己的尝试，fork 继承事件不计数。无法证实路由的有效用量放入 `unattributed`，不归给当前选择。
+
+`ctx.tokenMeter.conversationUsage(root, signal?)` 是异步接口。它遍历 `parentSession` 指向当前根、且 `origin: 'subagent'` 的存活子 Session；挂载 `sessionQuery` 时，还会从会话语料发现已持久化子 Session 并通过 `inspectSession` 读取其日志。因此子 Agent 完成并卸载后，重开父对话仍能查到其用量。查询服务缺失或列举失败时，`persistedDiscovery` 为 `unavailable`，`unavailableChildren` 统计已知但读取失败的子 Agent。普通 fork 是独立对话，不参与遍历；外部目录项标为 `externalUncovered`。合并根与委派合计时，零请求一侧是中性的：可选 cache、total 或 reasoning 桶只有在实际参与的某次尝试未上报时才消失。`tests/fixtures` 下的无密钥 fixture 回放真实调用捕获的原生提供方用量。
+
+`ctx.tokenMeter.taskRuns(session)` 从 `agent/inbox/spliced`、`turn/start` 和 `turn/end` 派生持久任务运行：`taskRunId` 为 `turn:<n>`，`acceptedAt` 取首条排队消息的持久接受时刻，终态跟随 turn 结束原因，没有结束事件的运行标为 `running` 且 `incomplete: true`。任何 turn 开始前被取消 splice 移除的 `next-turn` 消息会记为 `submit:<message-id>`、终态 `aborted`；同一条消息随后进入 `next-step` 表示改为 steer，该取消记录会被撤回；原地编辑保留原接受时刻。存活运行从排队接受到 turn 结束使用每 Session 的单调时钟计时，并把该测量作为持久 `task/telemetry` 追加；墙上时钟回拨不会缩短已完成运行，而仅靠墙上时钟的兜底也不会让终态运行缺少时长。`recordTaskStart(session, { turn, acceptedAt })` 可持久记录更早的宿主接受时刻，其 `{ messageId, acceptedAt }` 形式则登记尚未确定 turn 的排队消息接受时刻，由稍后的 `agent/inbox/spliced` 与该消息所属 turn 继承；可选的单调时钟 `startedAt` 若在 pre-turn 等待（例如附件接纳或创建 Agent 前的 Decision）之前捕获，会取代调用时刻成为运行起点，因此持久化时长覆盖该等待，`recordTaskOutcome(session, run)` 持久记录宿主测量的无 turn 结果，`recordDecisionTelemetry(session, record)` 为对应 `taskRunId` 持久记录调用方测量的 Decision 路由、usage、阶段和阻塞；`decisionTelemetry(session)` 读取。若记录到达时其 turn 时钟仍存活，它也会加入该时钟的最终快照，因此持久化任务快照的阻塞总计包含它。Agent Loop 记录还可带有 `step` 与结构化 `diagnostics`，逐项列出建议的选项 id、弃权或拒绝原因；原生回答原文与工具内容不会进入该记录。Decision usage 要求 `inputTokens`，但 Provider 未上报的 `outputTokens`、cache、total 和 reasoning 桶保持缺失；无效或不一致的计数在事件进入日志前被拒绝。`usageStatus` 与 `usage` 必须一致：`reported` 必须提供 usage，`missing` 必须省略 usage，矛盾组合会被拒绝而不是被修补。这些记录使用可忽略的 log-only 事件，旧读者跳过时不改变模型历史。`TaskRunClock` 用注入的单调时钟测量总耗时，并将调用方测量的 Decision 阻塞单独保存。
 
 ### 组合
 
@@ -93,6 +101,9 @@ token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端
 | [`src/surface-fold.ts`](src/surface-fold.ts) | 与 `measure()` 共享的位置表面 fold |
 | [`src/surface-projection.ts`](src/surface-projection.ts) | O(1) 投影单元的影价协议 |
 | [`src/usage-projection.ts`](src/usage-projection.ts) | `tokenUsage` 与 `contextPressure` 投影定义 |
+| [`src/model-usage-projection.ts`](src/model-usage-projection.ts) | `modelUsageBySession` 路由归因与覆盖状态 |
+| [`src/conversation-usage.ts`](src/conversation-usage.ts) | 根/委派对话聚合与外部覆盖 |
+| [`src/task-timing.ts`](src/task-timing.ts) | 持久 turn 计时与进程内 Decision 诊断 |
 | [`src/breakdown-projection.ts`](src/breakdown-projection.ts) | `contextBreakdown` 投影定义 |
 | [`src/client.ts`](src/client.ts) | 面向投影消费方、可安全用于浏览器的客户端接口 |
 | [`src/turn-usage.ts`](src/turn-usage.ts) | 精确逐次尝试与逐 Turn 用量的纯 fold |
@@ -145,6 +156,8 @@ token-meter 通过必需的 `ctx.sessionProjections` 服务注册三个客户端
 - **每次测量都克隆当前表面**——连贯不可变快照让读取为 O(surface)，包括低于阈值的压力检查。
 - **提供方用量只在规范 envelope 完全相同时可复用**——工具、提供方、模型或调用配置变化会刻意回退到完整启发式估算；系统提示词变更在下一次成功调用之前按带符号的表面增量计量。
 - **系统提示词改写不带影子价**——循环替换 system 节点时没有紧邻的计量事件，因此 `contextPressure.projectedTokens` 以零增量折叠该替换，直到下一个用量样本；`contextBreakdown.systemTokens` 与 `measure()` 会立即按新提示词重新计价。
+- **持久子 Agent 发现依赖 `sessionQuery`**——服务缺失或其列举失败时，`persistedDiscovery` 为 `unavailable`，已卸载子 Agent 不会计入；外部目录子 Agent 没有本地上报，保持显式未覆盖。
+- **telemetry 事件是可忽略的 log-only 记录**——旧读者跳过它们，不影响模型历史。排队接受与取消来自持久的 `agent/inbox/spliced`；宿主若在该 splice 之前已接受任务，可调用 `recordTaskStart` 记录更早时刻，并传入在任何 pre-turn 等待之前捕获的单调时钟起点；turn 尚未确定的提交则以消息 id 登记。
 - **构成检查点保留当前 surface**——精确的 system/message 分类需要位置条目；检查点大小和 surface 事件折叠成本为 O(当前保留 surface)。
 
 <a id="dev-note"></a>

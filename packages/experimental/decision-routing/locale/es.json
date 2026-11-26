@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Enrutamiento de decisiones",
+    "description": "Enrutamiento experimental del host que consulta un servicio Decision antes de iniciar una tarea y antes de cada paso del bucle Agent."
+  }
+}

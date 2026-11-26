@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Decisionsrouting",
+    "description": "Experimentelles Host-seitiges Routing, das vor Taskstart und vor Agent-Loop-Schritten einen Decision-Dienst abfragt."
+  }
+}

@@ -233,14 +233,28 @@ interface Model {
   current(): Readonly<ModelSelection> | undefined
 
   /**
+   * Source of the latest recorded selection. An event written before sources
+   * existed is reported as `manual`, so an old recorded choice stays locked.
+   * @returns the recorded source, or null while only the Agent's live options supply the route.
+   */
+  selectionSource(): ModelSelectionSource | null
+
+  /**
    * Replace the next step's complete selection. Omitted effort follows adapter
    * defaults without inheriting a previous effort or resolving defaults here.
-   * An equal recorded choice is a no-op; an options-only fallback is
-   * always recorded. Callers own model availability and capability validation.
-   * The append uses the Session's existing persistence and failure guarantees.
+   * A `manual` choice (the default) is a user decision and locks the
+   * selection: it is recorded even when its value equals the current one, so a
+   * same-value user choice establishes the lock. A `configured` host restore
+   * is ignored while the latest recorded source is `manual`. `automatic` is
+   * the user's explicit release to routing, so it records and may replace a
+   * manual lock; routing itself never records a selection this way. An equal
+   * recorded choice with the same source is a no-op. Callers own model
+   * availability and capability validation; the append uses the Session's
+   * existing persistence and failure guarantees.
    * @param selection - complete provider, model, and optional explicit effort.
+   * @param options - who records the selection; defaults to `manual`.
    */
-  select(selection: Readonly<ModelSelection>): void
+  select(selection: Readonly<ModelSelection>, options?: { source?: ModelSelectionSource }): void
 
 }
 ```
@@ -257,6 +271,8 @@ interface ModelSelection {
 }
 ```
 
+持久化的 `model/selection` 载荷是 `ModelSelectionRecord`：选择加上可选的 `source`（`manual`、`configured` 或 `automatic`）。`manual` 来源会锁定该选择，配置恢复无法覆盖；在引入来源之前写入的事件缺少来源，按 `manual` 读取。`automatic` 记录用户显式把选择交还路由。请求头记录实际运行的内容，而不是由谁选择，因此绝不改变已记录的来源。
+
 ```ts type-equiv
 /**
  * Durable model-selection state for one Session. An effort the adapter
@@ -268,6 +284,8 @@ interface ModelSelectionProjectionState {
   readonly lastUsed: ModelSelection | null
   /** Later recorded selection not yet used by a matching model request. */
   readonly pending: ModelSelection | null
+  /** Source of the latest recorded selection; null while live options supply the route. */
+  readonly source: ModelSelectionSource | null
 }
 ```
 
@@ -278,6 +296,8 @@ interface ModelSelectionProjection {
   readonly lastUsed: ModelSelection | null
   /** Selection the next model step uses; null while the Agent's initial options supply the route. */
   readonly next: ModelSelection | null
+  /** Source of the latest recorded selection; null while only live options supply the route. */
+  readonly source: ModelSelectionSource | null
 }
 ```
 
@@ -388,6 +408,10 @@ pre-step 决策使用与持久 user-role 输入相同、带标识的 `UserMessag
 
 源码：[`packages/core/agent/src/types.ts`](../../packages/core/agent/src/types.ts)
 
+`agent/resolve-step-model` 在 loop 领取拟进入步骤的输入之后、解析工具、组装提示词、准备调用或记录 `request/header` 之前运行。其 payload 携带已领取的 `messages`、步骤的 `turn` 与 `step`、轮次取消 `signal`，以及基线 `modelSelection`。监听器通过 `next()` 取得该基线，并返回步骤必须使用的完整 selection；默认路径原样返回基线。返回的 selection 包含 provider、model 与可选推理强度，在同一步骤的重试间保留，且不会追加 `model/selection`：下一个步骤从 Agent 当时的 selection 开始，该 selection 可能已被本步骤的 `request/header` 推进。
+
+`agent/step-model-fallback` 在步骤解析出的 selection 改变了基线 provider 或 model、且准入阶段的 `prepareCall()` 失败时运行，先于工具解析、提示词组装、`agent/pre-step`、`step/start`、输入提交或任何请求。其 payload 携带已领取的 `messages`、`turn`、`step`、`signal`、失败的 `modelSelection`、`baseline` 以及 `prepare_failed` 原因。`next()` 返回 `undefined` 时失败保持终止；拥有该失败 selection 的监听器返回一个不同的替代 selection，只准备一次，并用于工具、提示词组装、`agent/request`、`prepareCall()` 与 `request/header`。dispatch 之后的失败绝不会在基线上重放。
+
 `agent/pre-step` 接收一个 payload，携带独占的已领取批次（`messages`）、拟进入步骤的坐标（`turn`、`step`）与当前轮次的取消 `signal`。首次提案在已打开的轮次内、任何步骤开始前运行；工具 continuation 可以在步骤之间提交空的已领取批次：
 
 它返回 `PreStepDecision`。reject 不会打开步骤。enter 提供在 `step/start` 后追加的完整消息批次；最终决策省略的已领取消息保持已删除，而领取后插入的输入仍留待后续处理：
@@ -411,7 +435,7 @@ type PreStepDecision =
 type RequestErrorAction = { kind: 'retry' } | undefined
 ```
 
-`agent/pre-step` 是请求推导前唯一的 waterfall（瀑布式）监听器链。`agent/turn-stopping` 在轮次没有工具或 steering（中途引导）后续时运行，先于最后一次 steering 排空。
+`agent/resolve-step-model`、`agent/step-model-fallback` 与 `agent/pre-step` 是请求推导前后的 waterfall（瀑布式）监听器链。`agent/turn-stopping` 在轮次没有工具或 steering（中途引导）后续时运行，先于最后一次 steering 排空。
 
 `agent/created` 携带 `SessionStartSource`（会话生命周期为何开始；桥接层据此匹配其 SessionStart）：
 
@@ -855,6 +879,79 @@ Types: [Session](session.zh.md)
 
 Source: [`packages/core/agent/src/index.ts`](../../packages/core/agent/src/index.ts)
 
+<a id="ctxdecisionrouting--decisionroutingservice"></a>
+
+### `ctx.decisionRouting` — `DecisionRoutingService`
+
+Chooses a reasoning effort or an allowed execution model before the first task request, records the Decision diagnostics, and retains the one-shot outcome for the later Agent Loop integration.
+
+```ts cordis-catalog
+/**
+ * Resolve the first task request's complete selection.
+ * @param input - accepted task facts, baseline selection, and cancellation.
+ * @returns the effective selection plus durable Decision diagnostics.
+ * @throws the caller's abort reason when the task-start flow is cancelled.
+ */
+async resolveTaskStart(input: DecisionTaskStartInput): Promise<DecisionTaskStartOutcome>
+
+/**
+ * Resolve one Agent Loop step's complete selection before the loop fixes its
+ * tools, prompt, prepared call, and request header.
+ *
+ * The loop runs after a tool batch settles and before the parent's next model
+ * request, so the intent judgment reads the declaration made before that
+ * executed batch; it never intercepts or changes the batch.
+ * @param input - claimed step facts, baseline selection, and cancellation.
+ * @returns the selection the step must use plus durable Decision diagnostics.
+ * @throws the caller's abort reason when the step is cancelled during the wait.
+ */
+async resolveAgentLoopStep(input: DecisionAgentLoopInput): Promise<DecisionAgentLoopOutcome>
+
+/**
+ * Hand the admission budget for one changed route to the Agent Loop. The
+ * loop receives the budget's signal (fused with the turn signal) and a
+ * revalidation callback, and releases both when admission settles.
+ * @param input - the changed route's admission facts.
+ * @returns the lease, or undefined when no Decision-owned budget applies.
+ */
+claimAdmissionBudget(input: DecisionStepAdmissionInput): StepAdmissionLease | undefined
+
+/**
+ * Retain one task-start outcome for the Agent's first later loop request.
+ * @param agent - Agent created for the routed task.
+ * @param outcome - resolved selection and diagnostics.
+ */
+bindTaskStart(agent: DecisionAgentLoopInput['agent'], outcome: DecisionTaskStartOutcome): void
+
+/**
+ * Claim the retained task-start outcome exactly once.
+ * @param agent - Agent whose first request is starting.
+ * @returns the retained outcome, or undefined when this Agent has none left.
+ */
+claimTaskStart(agent: DecisionAgentLoopInput['agent']): DecisionTaskStartOutcome | undefined
+
+/**
+ * Forget every staged result for an Agent whose tree is gone. The plugin
+ * calls this from `agent/disposed`; a host that disposes outside that event
+ * calls it directly.
+ * @param agent - the disposed Agent; its live Session is no longer valid.
+ */
+forgetAgent(agent: DecisionLoopAgent): void
+
+/**
+ * Revert one step whose adopted automatic switch could not prepare its
+ * actual request. Returns the selection the step must use instead when this
+ * Decision owns the failed switch; otherwise undefined leaves the failure
+ * terminal. The staged fallback is consumed, so a step reverts at most once,
+ * and a reverted switch spends no quota and is never recorded as applied.
+ * @param input - the failed selection and the step that adopted it.
+ * @returns the fallback selection, or undefined when this Decision cannot safely revert.
+ */
+fallbackStepSelection(input: DecisionStepFallbackInput): Readonly<ModelSelection> | undefined
+```
+
+Source: [`packages/experimental/decision-routing/src/service.ts`](../../packages/experimental/decision-routing/src/service.ts)
+
 <a id="agent-events"></a>
 
 ### `agent/*` events
@@ -1076,6 +1173,45 @@ Types: [LlmFailure](llm-streaming.zh.md) · [ResolvedRetryPolicy](llm-streaming.
 
 Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
 
+<a id="agentresolve-step-model--waterfall"></a>
+
+#### `agent/resolve-step-model` — waterfall
+
+Resolve the complete model selection a proposed step will use. The loop calls this after claiming the step's input and before resolving tools, assembling the system prompt, or deriving any request. `next()` returns the baseline selection captured from the Agent; the returned selection is fixed for the step and flows through tool activation, prompt assembly, `agent/request`, `prepareCall()`, and the logged `request/header`.
+
+A returned selection is not recorded as a user choice: this hook appends no `model/selection`. The next step starts from the Agent's then-current selection, which the step's own `request/header` may have advanced. The selection must name a provider, model, and optional effort the adapter accepts; the hook performs no capability validation. Retries inside the step reuse the resolved selection without calling this hook again.
+
+```ts cordis-catalog
+/**
+ * Resolve the complete model selection a proposed step will use. The loop
+ * calls this after claiming the step's input and before resolving tools,
+ * assembling the system prompt, or deriving any request. `next()` returns
+ * the baseline selection captured from the Agent; the returned selection is
+ * fixed for the step and flows through tool activation, prompt assembly,
+ * `agent/request`, `prepareCall()`, and the logged `request/header`.
+ *
+ * A returned selection is not recorded as a user choice: this hook appends
+ * no `model/selection`. The next step starts from the Agent's then-current
+ * selection, which the step's own `request/header` may have advanced. The
+ * selection must name a provider, model, and optional effort the adapter
+ * accepts; the hook performs no capability validation. Retries inside the
+ * step reuse the resolved selection without calling this hook again.
+ * @param payload.agent - the agent proposing the step.
+ * @param payload.messages - messages claimed for this step, before pre-step rewriting.
+ * @param payload.turn - the turn that will own the step.
+ * @param payload.step - the step proposed by the loop.
+ * @param payload.signal - the current turn's explicit abort signal.
+ * @param payload.modelSelection - baseline selection before this hook; omission of effort uses adapter defaults.
+ * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @mode waterfall
+ */
+'agent/resolve-step-model'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<Readonly<ModelSelection>>): Promise<Readonly<ModelSelection>>
+```
+
+Types: [Scoped](scope.zh.md) · [UserMessage](session.zh.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
 <a id="agentstatus--emit"></a>
 
 #### `agent/status` — emit
@@ -1096,6 +1232,96 @@ Agent status changed (`idle` ⇄ `running`). A waking delivery enters `running` 
 ```
 
 Types: [Scoped](scope.zh.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
+<a id="agentstep-model-admission--waterfall"></a>
+
+#### `agent/step-model-admission` — waterfall
+
+Supply the cancellation budget that bounds a changed route's final `agent/request` config and admission `prepareCall()`. The loop dispatches this only when the step's provider or model differs from the baseline, before tools, prompt assembly, `agent/pre-step`, `step/start`, input admission, or any request. `next()` yields the turn's own signal with no cleanup. A listener that owns a routing deadline returns a lease whose signal also aborts when that budget expires; the loop releases the lease once admission settles, including cancellation, timeout, and failure.
+
+A lease signal that aborts without the turn signal is a preparation timeout: the loop discards the prepared call and dispatches `agent/step-model-fallback` with `reason: 'prepare_timeout'`. An external cancellation always propagates the turn signal's original reason. After a successful preparation the loop calls `revalidate()`; a reselect discards the prepared call and re-derives the final config for the owner's current selection under the same lease.
+
+```ts cordis-catalog
+/**
+ * Supply the cancellation budget that bounds a changed route's final
+ * `agent/request` config and admission `prepareCall()`. The loop dispatches
+ * this only when the step's provider or model differs from the baseline,
+ * before tools, prompt assembly, `agent/pre-step`, `step/start`, input
+ * admission, or any request. `next()` yields the turn's own signal with no
+ * cleanup. A listener that owns a routing deadline returns a lease whose
+ * signal also aborts when that budget expires; the loop releases the lease
+ * once admission settles, including cancellation, timeout, and failure.
+ *
+ * A lease signal that aborts without the turn signal is a preparation
+ * timeout: the loop discards the prepared call and dispatches
+ * `agent/step-model-fallback` with `reason: 'prepare_timeout'`. An external
+ * cancellation always propagates the turn signal's original reason. After
+ * a successful preparation the loop calls `revalidate()`; a reselect
+ * discards the prepared call and re-derives the final config for the
+ * owner's current selection under the same lease.
+ * @param payload.agent - the agent preparing the step.
+ * @param payload.messages - messages claimed for this step.
+ * @param payload.turn - the turn that will own the step.
+ * @param payload.step - the proposed step.
+ * @param payload.signal - the current turn's explicit abort signal.
+ * @param payload.modelSelection - selection the step adopted for the changed route.
+ * @param payload.baseline - selection captured before `agent/resolve-step-model`.
+ * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @mode waterfall
+ */
+'agent/step-model-admission'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection> }, next: () => Promise<StepAdmissionLease>): Promise<StepAdmissionLease>
+```
+
+Types: [Scoped](scope.zh.md) · [UserMessage](session.zh.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
+<a id="agentstep-model-fallback--waterfall"></a>
+
+#### `agent/step-model-fallback` — waterfall
+
+Provide a fallback selection when a step's adopted provider or model cannot prepare its call, including the call prepared for the config `agent/request` proposes for that selection, or when the shared admission budget expires while that call prepares. The loop calls this only after the selection differs from the step's baseline and `prepareCall()` for that selection fails, before resolving tools, assembling the prompt, dispatching `agent/pre-step`, appending `step/start`, admitting input, or sending a request. `next()` yields `undefined`, which leaves the preparation failure terminal.
+
+A listener that owns the failed selection returns the selection the step should use instead. It must differ from the failed selection; the loop prepares it once, and a second failure is terminal. The returned selection governs tools, prompt assembly, `agent/pre-step`, `agent/request`, `prepareCall()`, and the logged `request/header`, so a fallback never mixes one model's tool set or prompt with another's request. A failure after the adopted request is dispatched is never replayed on the baseline.
+
+```ts cordis-catalog
+/**
+ * Provide a fallback selection when a step's adopted provider or model
+ * cannot prepare its call, including the call prepared for the config
+ * `agent/request` proposes for that selection, or when the shared admission
+ * budget expires while that call prepares. The loop calls this only
+ * after the selection differs from the step's baseline and `prepareCall()`
+ * for that selection fails, before resolving tools, assembling the prompt,
+ * dispatching `agent/pre-step`, appending `step/start`, admitting input, or
+ * sending a request. `next()` yields `undefined`, which leaves the
+ * preparation failure terminal.
+ *
+ * A listener that owns the failed selection returns the selection the step
+ * should use instead. It must differ from the failed selection; the loop
+ * prepares it once, and a second failure is terminal. The returned
+ * selection governs tools, prompt assembly, `agent/pre-step`,
+ * `agent/request`, `prepareCall()`, and the logged `request/header`, so a
+ * fallback never mixes one model's tool set or prompt with another's
+ * request. A failure after the adopted request is dispatched is never
+ * replayed on the baseline.
+ * @param payload.agent - the agent proposing the step.
+ * @param payload.messages - messages claimed for this step.
+ * @param payload.turn - the turn that will own the step.
+ * @param payload.step - the proposed step.
+ * @param payload.signal - the current turn's explicit abort signal.
+ * @param payload.modelSelection - the adopted selection whose preparation failed.
+ * @param payload.baseline - the step's baseline selection captured before `agent/resolve-step-model`.
+ * @param payload.reason - `prepare_timeout` when the shared admission budget
+ *   expired, or `prepare_failed` when preparation itself failed.
+ * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @mode waterfall
+ */
+'agent/step-model-fallback'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; baseline: Readonly<ModelSelection>; reason: 'prepare_failed' | 'prepare_timeout' }, next: () => Promise<Readonly<ModelSelection> | undefined>): Promise<Readonly<ModelSelection> | undefined>
+```
+
+Types: [Scoped](scope.zh.md) · [UserMessage](session.zh.md)
 
 Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
 

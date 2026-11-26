@@ -1,0 +1,11 @@
+# Experimental Decision routing bundle. Routing is disabled until configured.
+
+- insert:
+    - id: decision-routing
+      name: '@deepseek-ai/dsh-decision-routing'
+      disabled: !!js "!ctx.get('decisionRouting')"
+      config:
+        enabled: false
+
+    - id: ui-decision-routing
+      name: '@deepseek-ai/dsh-client-ui-decision-routing'

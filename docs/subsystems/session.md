@@ -644,6 +644,22 @@ declare class Session {
     ...opts: T extends SurfaceEventType ? [opts: SurfaceIntent<T>] : []
     ): SessionEvent<T>;
   /**
+   * Append one informational, log-only event marked `ignorable: true`.
+   *
+   * Use only through an owning telemetry package's merge into
+   * {@link IgnorableSessionEventMap}. A reader that does not recognize the
+   * type may skip it without changing model history. The event cannot carry
+   * surface metadata and must be JSON-serializable.
+   * @param type - registered ignorable event type.
+   * @param data - event payload; snapshotted before commit.
+   * @returns the committed event.
+   * @throws when the Session cannot accept writes or the payload is not lossless JSON.
+   */
+  appendIgnorable<K extends SessionEventType>(
+    type: K,
+    data: K extends keyof IgnorableSessionEventMap ? SessionEventMap[K] : never,
+    ): SessionEvent;
+  /**
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The live, incrementally-maintained
@@ -777,7 +793,7 @@ Consumers that order Sessions by human activity exclude this boundary: picking a
 
 ## Plugin-contributed log-only events
 
-A plugin may declaration-merge extra `SessionEventMap` types. These are **log-only**: NOT `SurfaceEventType`s (they carry no `surfaceOp` and contribute nothing to derived history). Their owner decides whether they belong to an open execution turn or may stand between turns. The generated [persistence log event catalog](../persistence-catalog.md) enumerates every core and plugin-contributed event; the compaction seam's `compaction/*` semantics are discussed on [compaction.md](compaction.md).
+A plugin may declaration-merge extra `SessionEventMap` types. These are **log-only**: NOT `SurfaceEventType`s (they carry no `surfaceOp` and contribute nothing to derived history). Their owner decides whether they belong to an open execution turn or may stand between turns. A purely informational type may also merge into `IgnorableSessionEventMap`; `Session.appendIgnorable()` then writes it with `ignorable: true`, so an older reader skips it without changing model history. The generated [persistence log event catalog](../persistence-catalog.md) enumerates every core and plugin-contributed event; the compaction seam's `compaction/*` semantics are discussed on [compaction.md](compaction.md).
 
 When several events in one plugin-owned family assemble into one Web Client Conversation Node, every start, update, result, resource, or interruption event in that family carries or independently derives the same stable business id. This requirement applies to correlated Node families, not to every Session event; it lets the client group each event without guessing from adjacency or scanning history. See the [Conversation subsystem](conversation.md).
 
@@ -1051,6 +1067,24 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns stopping state and bounded assistant output.
  */
 @Remote wait(request: SessionWaitRequest, signal: AbortSignal): Promise<SessionWaitValue>
+
+/**
+ * Read one conversation's token usage, task timing, and Decision diagnostics.
+ * @param request - root conversation Session; delegated children join it and ordinary forks do not.
+ * @param signal - cancellation of the read.
+ * @returns the root's usage rows, timing runs, and Decision records.
+ */
+@Remote('conversationTelemetry') conversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): Promise<SessionConversationTelemetryValue>
+
+/**
+ * Follow one conversation's token usage, task timing, and Decision diagnostics.
+ * Each frame replaces the prior snapshot; a consumer switching conversations
+ * aborts this stream, so a late result never overwrites the newer view.
+ * @param request - root conversation Session.
+ * @param signal - subscription cancellation.
+ * @returns one opening snapshot followed by replacement snapshots.
+ */
+@Remote({ mode: 'stream' }) observeConversationTelemetry( request: SessionConversationTelemetryRequest, signal: AbortSignal, ): AsyncIterable<SessionConversationTelemetryFrame>
 
 /**
  * Follow one Session log from its opening or resume cursor.
