@@ -2155,9 +2155,22 @@ function handoffQuestion(
  * @returns one line the parser maps back to its intent and acceptance.
  */
 function segmentIntentLine(request: DecisionSegmentRequest): string {
-  return `Work intent: goal ${request.goal.trim()}; scope ${request.scope.trim()}; `
-    + `facts ${request.facts.trim()}; direction ${request.direction.trim()}; `
-    + `stop ${request.stopIf.trim()}; acceptance ${request.acceptance.trim()}`
+  return `Work intent: goal ${oneLine(request.goal)}; scope ${oneLine(request.scope)}; `
+    + `facts ${oneLine(request.facts)}; direction ${oneLine(request.direction)}; `
+    + `stop ${oneLine(request.stopIf)}; acceptance ${oneLine(request.acceptance)}`
+}
+
+/**
+ * Collapse one package field to a single line.
+ *
+ * The intent line is a one-line form, so a newline inside `facts` or `direction`
+ * would hide the trailing acceptance field and make an otherwise valid package
+ * fail validation.
+ * @param value - model-supplied field text.
+ * @returns the same text with runs of whitespace collapsed.
+ */
+function oneLine(value: string): string {
+  return value.replace(/\s+/gu, ' ').trim()
 }
 
 /**

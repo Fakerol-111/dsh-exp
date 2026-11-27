@@ -50,6 +50,8 @@ interface HarnessOptions {
   readonly childResult?: ChildResult
   readonly decision?: DecisionReply
   readonly artifactDir?: string
+  /** Overrides for the package fields the scripted parent submits. */
+  readonly packageArgs?: Readonly<Record<string, string>>
   readonly budget?: { readonly maxRequests: number; readonly maxTokens: number; readonly stallResponses: number }
 }
 
@@ -168,6 +170,7 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
       direction: 'create exactly one text line; do not export anything',
       acceptance,
       stop_if: 'the file cannot be created',
+      ...options.packageArgs,
     }),
     () => textChunks('done'),
   ])
@@ -308,6 +311,24 @@ describe('explicit segment routing through the real Agent Loop', () => {
     const handoff = calls[0]!['handoff'] as { instructions?: string }
     expect(handoff.instructions).toContain('before starting it')
     expect(handoff.instructions).toContain('scoped change')
+  })
+
+  it('accepts a package whose facts and direction span multiple lines', async () => {
+    const harness = await setup({
+      packageArgs: {
+        facts: 'Request.arrayBuffer() starts a task at line 296\nResponse.buffer() reads a stored buffer at line 162',
+        direction: 'reject with AbortError\nkeep successful reads unchanged',
+      },
+      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n'),
+    })
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'wrote sub.txt' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('委派结算：verified')
+    expect(segmentCalls(harness.server)).toHaveLength(1)
   })
 
   it('keeps the segment with the parent when the Decision says continue', async () => {
