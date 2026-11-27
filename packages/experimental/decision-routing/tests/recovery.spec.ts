@@ -56,6 +56,20 @@ function assistant(text: string, inputTokens: number, outputTokens: number, cach
   } as unknown as SessionEvent
 }
 
+/** One request that settled without a message; usage only when the provider reported it. */
+function failedAttempt(totalTokens?: number): SessionEvent {
+  return {
+    type: 'assistant/attempt',
+    data: {
+      turn: 1,
+      step: 2,
+      stream: totalTokens === undefined
+        ? []
+        : [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: totalTokens - 1, outputTokens: 1, totalTokens } } }],
+    },
+  } as unknown as SessionEvent
+}
+
 const budget: ChainBudget = {
   attempt: 1,
   maxAttempts: 2,
@@ -64,6 +78,9 @@ const budget: ChainBudget = {
   spentMs: 12_000,
   totalTimeoutMs: 60_000,
   requests: 5,
+  responses: 5,
+  failedRequests: 0,
+  failedUsageUnknown: false,
 }
 
 function siteFacts(overrides: Partial<SiteFacts> = {}): SiteFacts {
@@ -77,11 +94,15 @@ function siteFacts(overrides: Partial<SiteFacts> = {}): SiteFacts {
     tools: [{ name: 'write', status: 'ok', path: 'src/parser.ts' }],
     unpaired: [],
     backgroundJobs: 0,
-    usage: { requests: 5, inputTokens: 380, outputTokens: 20, cacheReadTokens: 0, totalTokens: 400 },
+    usage: {
+      requests: 5, responses: 5, failedRequests: 0,
+      inputTokens: 380, outputTokens: 20, cacheReadTokens: 0, totalTokens: 400,
+      failedUsageUnknown: false,
+    },
     files: [{ path: 'src/parser.ts', status: 'modified', added: 3, removed: 1 }],
     patch: '',
     patchSha256: 'a'.repeat(64),
-    acceptance: { command: 'node check.mjs', passed: false, output: '2 failed' },
+    acceptance: { command: 'node check.mjs', attempted: true, passed: false, output: '2 failed' },
     verified: [],
     unverified: ['src/parser.ts'],
     remaining: ['Work intent: goal fix the parser; acceptance node check.mjs'],
@@ -107,7 +128,9 @@ describe('attempt observation', () => {
     ])
     expect(observation.unpaired).toEqual([])
     expect(observation.usage).toEqual({
-      requests: 2, inputTokens: 300, outputTokens: 30, cacheReadTokens: 5, totalTokens: 330,
+      requests: 2, responses: 2, failedRequests: 0,
+      inputTokens: 300, outputTokens: 30, cacheReadTokens: 5, totalTokens: 330,
+      failedUsageUnknown: false,
     })
     expect(observation.finalText).toBe('last')
   })
@@ -126,6 +149,26 @@ describe('attempt observation', () => {
     const observation = observeAttempt(undefined)
     expect(observation.available).toBe(false)
     expect(observation.tools).toEqual([])
+  })
+
+  it('counts a request that settled without a message and keeps its usage separate', () => {
+    const observation = observeAttempt([
+      assistant('ok', 100, 10),
+      failedAttempt(4_000),
+    ])
+    expect(observation.usage).toEqual({
+      requests: 2, responses: 1, failedRequests: 1,
+      inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, totalTokens: 110,
+      failedTokens: 4_000, failedUsageUnknown: false,
+    })
+  })
+
+  it('leaves a failed request usage unknown rather than zero when none was reported', () => {
+    const observation = observeAttempt([assistant('ok', 100, 10), failedAttempt()])
+    expect(observation.usage.requests).toBe(2)
+    expect(observation.usage.failedRequests).toBe(1)
+    expect(observation.usage.failedTokens).toBeUndefined()
+    expect(observation.usage.failedUsageUnknown).toBe(true)
   })
 
   it('counts a shell result that started a background job', () => {
@@ -213,13 +256,13 @@ describe('recovery pack', () => {
     expect(pack).toContain('sha256 ' + 'a'.repeat(64))
     expect(pack).toContain('- src/parser.ts (modified, +3 -1)')
     expect(pack).toContain('- write ok src/parser.ts')
-    expect(pack).toContain('[check result] acceptance `node check.mjs` → not passed')
+    expect(pack).toContain('[check result] acceptance `node check.mjs` → failed')
     expect(pack).toContain('2 failed')
     expect(pack).toContain('verified: none')
     expect(pack).toContain('remaining goal')
     expect(pack).toContain('[previous model statement — unverified, truncated]')
     expect(pack).toContain('- remaining: 1 attempt(s); 600 of 1000 tokens; 48s')
-    expect(pack).toContain('already spent: 400 tokens over 5 request(s), 12s')
+    expect(pack).toContain('already spent: 400 tokens over 5 request(s) (5 responses, 0 failed request(s)), 12s')
     expect(pack).toContain('Read the actual files')
   })
 
@@ -227,6 +270,13 @@ describe('recovery pack', () => {
     const limited = renderRecoveryPack(siteFacts(), budget, { editLimit: 2_000 })
     expect(limited).toContain('at most 2000 characters')
     expect(renderRecoveryPack(siteFacts(), budget)).not.toContain('at most 2000 characters')
+  })
+
+  it('says so when a failed request reported no usage instead of counting it as zero', () => {
+    const spent = { ...budget, requests: 3, responses: 2, failedRequests: 1, failedUsageUnknown: true }
+    const pack = renderRecoveryPack(siteFacts(), spent)
+    expect(pack).toContain('1 failed request(s), usage partly unknown')
+    expect(pack).not.toContain('0 failed request(s)')
   })
 
   it('says so when the attempt changed no file', () => {
@@ -258,12 +308,27 @@ describe('recovery state', () => {
     const state = recoveryState(siteFacts({ finalText: 'y'.repeat(900) }), budget)
     expect(state['logicalTask']).toEqual({ id: 'lt-1', attempt: 1, maxAttempts: 2, previousSession: 'child-1' })
     expect(state['budget']).toEqual({
-      spentTokens: 400, totalTokenBudget: 1_000, spentMs: 12_000, totalTimeoutMs: 60_000, requests: 5, attemptsLeft: 1,
+      spentTokens: 400, totalTokenBudget: 1_000, spentMs: 12_000, totalTimeoutMs: 60_000,
+      requests: 5, responses: 5, failedRequests: 0, attemptsLeft: 1,
     })
     expect((state['previousAttemptStatement'] as string).length).toBe(300)
     const site = state['site'] as Record<string, unknown>
     expect(site['changedFiles']).toEqual([{ path: 'src/parser.ts', status: 'modified', added: 3, removed: 1 }])
-    expect(site['acceptance']).toEqual({ command: 'node check.mjs', passed: false, output: '2 failed' })
+    expect(site['acceptance']).toEqual({
+      command: 'node check.mjs', state: 'failed', attempted: true, passed: false, output: '2 failed',
+    })
+  })
+
+  it('keeps an unexecuted check out of the checked evidence', () => {
+    const site = siteFacts({ acceptance: { command: 'node check.mjs', attempted: false, passed: false, output: 'malformed response' } })
+    const state = recoveryState(site, budget) as { readonly site: Record<string, unknown> }
+    expect(state.site['acceptance']).toEqual({
+      command: 'node check.mjs', state: 'not_executed', attempted: false, passed: false, output: '',
+    })
+    const pack = renderRecoveryPack(site, budget)
+    expect(pack).toContain('→ not executed')
+    expect(pack).not.toContain('→ failed')
+    expect(pack).not.toContain('malformed response')
   })
 
   it('reports an uncapped budget as such', () => {

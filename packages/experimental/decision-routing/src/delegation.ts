@@ -373,7 +373,9 @@ export class DelegationController {
         cwd, before, intent, logicalTaskId, outcome, attemptNumber, turn, step, decisionId,
       })
       site = captured
-      const spentTokens = attempts.reduce((sum, attempt) => sum + attempt.observation.usage.totalTokens, 0)
+      const spentTokens = attempts.reduce((sum, attempt) => sum
+        + attempt.observation.usage.totalTokens
+        + (attempt.observation.usage.failedTokens ?? 0), 0)
       const requests = attempts.reduce((sum, attempt) => sum + attempt.observation.usage.requests, 0)
       const budget: ChainBudget = {
         attempt: attemptNumber,
@@ -383,6 +385,9 @@ export class DelegationController {
         spentMs: Math.round(performance.now() - chainStarted),
         totalTimeoutMs: policy.totalTimeoutMs,
         requests,
+        responses: attempts.reduce((sum, attempt) => sum + attempt.observation.usage.responses, 0),
+        failedRequests: attempts.reduce((sum, attempt) => sum + attempt.observation.usage.failedRequests, 0),
+        failedUsageUnknown: attempts.some(attempt => attempt.observation.usage.failedUsageUnknown),
       }
       // The site and the pack it implies are evidence in their own right: they
       // are archived before any refusal, so a declined or failed recovery is
@@ -671,6 +676,7 @@ export class DelegationController {
       ...patchPath === undefined ? {} : { patchPath },
       acceptance: {
         command: args.outcome.acceptance.command,
+        attempted: args.outcome.acceptanceAttempted,
         passed: args.outcome.acceptance.passed,
         output: args.outcome.acceptance.output.slice(-800),
       },
@@ -687,8 +693,16 @@ export class DelegationController {
       files: files.map(file => file.path), toolCalls: site.tools.length,
       toolErrors: site.tools.filter(tool => tool.status === 'error').length,
       unpaired: site.unpaired, backgroundJobs: site.backgroundJobs,
-      tokens: site.usage.totalTokens, requests: site.usage.requests,
+      tokens: site.usage.totalTokens + (site.usage.failedTokens ?? 0),
+      tokensFromResponses: site.usage.totalTokens,
+      ...site.usage.failedTokens === undefined ? {} : { tokensFromFailedRequests: site.usage.failedTokens },
+      ...site.usage.failedUsageUnknown ? { failedUsageUnknown: true } : {},
+      requests: site.usage.requests,
+      responses: site.usage.responses,
+      failedRequests: site.usage.failedRequests,
       acceptance: site.acceptance.passed,
+      acceptanceAttempted: site.acceptance.attempted,
+      acceptanceState: site.acceptance.attempted ? (site.acceptance.passed ? 'passed' : 'failed') : 'not_executed',
     })
     return site
   }

@@ -52,6 +52,8 @@ interface AttemptPlan {
   }[]
   /** Token accounting one assistant message reports. */
   readonly usage?: { readonly inputTokens: number; readonly outputTokens: number }
+  /** Usage a failed request reported on a stream that produced no message. */
+  readonly failedUsage?: { readonly inputTokens: number; readonly outputTokens: number }
   /** Stream stop reason; defaults to `completed`. */
   readonly stopReason?: string
   /** Last assistant text the child produced. */
@@ -269,8 +271,26 @@ async function setup(options: SetupOptions): Promise<Harness> {
           outputTokens: plan.usage?.outputTokens ?? 10,
         },
       }, { surfaceOp: 'append' })
-      return {
-        childId,
+      if (plan.failedUsage !== undefined) {
+        const failed = plan.failedUsage
+        child.append('assistant/attempt', {
+          turn: 1,
+          step: 2,
+          stream: [{
+            type: 'chunk',
+            time: 1,
+            chunk: {
+              type: 'usage',
+              usage: {
+                inputTokens: failed.inputTokens,
+                outputTokens: failed.outputTokens,
+                totalTokens: failed.inputTokens + failed.outputTokens,
+              },
+            },
+          }],
+        })
+      }
+      return {        childId,
         name: `delegate-${childId}`,
         result: Promise.resolve({
           output: [{ type: 'text', text: plan.finalText ?? 'attempt report' }] as readonly ContentBlock[],
@@ -395,7 +415,10 @@ describe('failed-attempt recovery through the real Agent Loop', () => {
     expect(second!.prompt).toContain('sha256')
     expect(second!.prompt).toContain('sub.txt (added, +1 -0)')
     expect(second!.prompt).toContain('MALFORMED_RESPONSE')
-    expect(second!.prompt).toContain('not passed')
+    // The host never ran the acceptance of a malformed attempt, so the pack
+    // must not report it as a failed check.
+    expect(second!.prompt).toContain('not executed')
+    expect(second!.prompt).not.toContain('→ failed')
     // The first attempt's site stayed on disk for the second to build on.
     expect(readFileSync(join(harness.workspace, 'sub.txt'), 'utf8')).toBe('final\n')
     const result = segmentResult(harness.agent)
@@ -432,6 +455,34 @@ describe('failed-attempt recovery through the real Agent Loop', () => {
     expect(siteFacts['patchSha256']).toBe(site['patchSha256'])
     // Only a short bounded excerpt of the previous attempt travels, never its transcript.
     expect((state['previousAttemptStatement'] as string).length).toBeLessThanOrEqual(300)
+  })
+
+  it('keeps the archived site byte-identical to the snapshot and out of the rollback', async () => {
+    const harness = await setup({
+      initial: 'delegate:flash',
+      recovery: 'continue',
+      plans: [{
+        files: { 'sub.txt': 'partial\n' },
+        tools: [{ name: 'write', status: 'ok' }],
+        stopReason: 'MALFORMED_RESPONSE',
+      }],
+    })
+    // A change the parent made before it delegated must survive the rollback.
+    writeFileSync(join(harness.workspace, 'parent.txt'), 'parent work\n')
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    expect(existsSync(join(harness.workspace, 'sub.txt'))).toBe(false)
+    expect(readFileSync(join(harness.workspace, 'parent.txt'), 'utf8')).toBe('parent work\n')
+    // The archived patch is the site the pack names, not a later reconstruction.
+    const patch = artifactFiles(harness.artifacts).find(path => path.endsWith('.patch'))
+    expect(patch).toBeDefined()
+    const archived = readFileSync(patch!, 'utf8')
+    expect(archived).toContain('+partial')
+    expect(archived).not.toContain('parent.txt')
+    const recorded = auditRecords(harness.auditPath).find(record => record['kind'] === 'recovery/site')
+    expect(createHash('sha256').update(archived).digest('hex')).toBe(recorded?.['patchSha256'])
+    expect(recorded?.['acceptanceState']).toBe('not_executed')
   })
 
   it('returns the work to the parent and rolls the site back when the Decision says continue', async () => {
@@ -471,6 +522,31 @@ describe('failed-attempt recovery through the real Agent Loop', () => {
     expect(records.find(record => record['kind'] === 'recovery/decision')?.['choice']).toBe('unavailable')
     expect(records.find(record => record['kind'] === 'delegation/failed')?.['reason'])
       .toBe('decision_unavailable:decision_api_error')
+  })
+
+  it('counts a failed request usage in the shared budget instead of dropping it', async () => {
+    const harness = await setup({
+      initial: 'delegate:flash',
+      recovery: 'continue',
+      plans: [{
+        files: { 'sub.txt': 'partial\n' },
+        tools: [{ name: 'write', status: 'ok' }],
+        usage: { inputTokens: 100, outputTokens: 10 },
+        failedUsage: { inputTokens: 3_000, outputTokens: 1_000 },
+      }],
+    })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    const recovery = harness.server.requests.find((request) => {
+      const state = request.body['state'] as Record<string, unknown> | undefined
+      return state?.['stage'] === 'recovery'
+    })
+    const budget = (recovery?.body['state'] as Record<string, unknown>)['budget'] as Record<string, unknown>
+    expect(budget['spentTokens']).toBe(4_110)
+    expect(budget['requests']).toBe(2)
+    expect(budget['responses']).toBe(1)
+    expect(budget['failedRequests']).toBe(1)
   })
 
   it('refuses to continue a site whose mutating call never reported a result', async () => {

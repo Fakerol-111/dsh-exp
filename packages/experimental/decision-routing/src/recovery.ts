@@ -11,17 +11,34 @@
  */
 
 import { createHash } from 'node:crypto'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { AssistantStreamRecord, ContentBlock } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
-/** Token and request accounting one attempt reported through its Session. */
+/**
+ * Token and request accounting one attempt reported through its Session.
+ *
+ * A request that ended without an assistant message is still a request: the
+ * provider may have billed it. Those are counted separately and their usage is
+ * `undefined` when the provider reported none — never folded into zero, because
+ * a missing figure is not a measured zero.
+ */
 export interface AttemptUsage {
+  /** Model requests this attempt sent, one per committed step. */
   readonly requests: number
+  /** Requests that produced an assistant message. */
+  readonly responses: number
+  /** Requests that settled without a message (malformed output, stream error). */
+  readonly failedRequests: number
   readonly inputTokens: number
   readonly outputTokens: number
   readonly cacheReadTokens: number
+  /** Tokens of the successful responses. */
   readonly totalTokens: number
+  /** Tokens the provider reported for failed requests; `undefined` when none was reported. */
+  readonly failedTokens?: number
+  /** True when at least one failed request reported no usage. */
+  readonly failedUsageUnknown: boolean
 }
 
 /** One tool invocation as the host observed it, not as the child described it. */
@@ -81,6 +98,8 @@ export interface SiteFacts {
   readonly patchPath?: string
   readonly acceptance: {
     readonly command: string
+    /** Whether the host actually ran the command. `false` means no result exists. */
+    readonly attempted: boolean
     readonly passed: boolean
     readonly output: string
   }
@@ -108,6 +127,12 @@ export interface ChainBudget {
   readonly totalTimeoutMs: number
   /** Requests every attempt so far reported. */
   readonly requests: number
+  /** Requests that produced a message, across every attempt so far. */
+  readonly responses?: number
+  /** Requests that settled without a message, across every attempt so far. */
+  readonly failedRequests?: number
+  /** True when a failed request reported no usage, so `spentTokens` is a lower bound. */
+  readonly failedUsageUnknown?: boolean
 }
 
 /** Tool names whose unpaired call cannot have changed the workspace. */
@@ -121,7 +146,21 @@ const BACKGROUND_JOB = /started background job|background job [\w-]+/iu
 
 /** Read one attempt's committed events into host-observable execution facts. */
 export function observeAttempt(events: readonly SessionEvent[] | undefined): AttemptObservation {
-  const usage = { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 }
+  const usage: {
+    requests: number
+    responses: number
+    failedRequests: number
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    totalTokens: number
+    failedTokens?: number
+    failedUsageUnknown: boolean
+  } = {
+    requests: 0, responses: 0, failedRequests: 0,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0,
+    failedUsageUnknown: false,
+  }
   if (events === undefined) {
     return { available: false, tools: [], usage, unpaired: [], backgroundJobs: 0, finalText: '' }
   }
@@ -155,6 +194,7 @@ export function observeAttempt(events: readonly SessionEvent[] | undefined): Att
       case 'assistant/message': {
         const data = event.data
         usage.requests += 1
+        usage.responses += 1
         if (data.usage !== undefined) {
           usage.inputTokens += data.usage.inputTokens
           usage.outputTokens += data.usage.outputTokens
@@ -164,6 +204,16 @@ export function observeAttempt(events: readonly SessionEvent[] | undefined): Att
         }
         const text = extractTextContent(data.message.content).trim()
         if (text !== '') finalText = text
+        break
+      }
+      case 'assistant/attempt': {
+        // A request that settled without a message. Its usage, when the
+        // provider reported one, is real spend and stays separate.
+        usage.requests += 1
+        usage.failedRequests += 1
+        const reported = attemptedUsage(event.data.stream)
+        if (reported === undefined) usage.failedUsageUnknown = true
+        else usage.failedTokens = (usage.failedTokens ?? 0) + reported
         break
       }
       default:
@@ -255,6 +305,16 @@ export function renderRecoveryPack(
   const remaining = budget.totalTokenBudget === undefined
     ? `${budget.maxAttempts - budget.attempt} attempt(s); ${Math.max(0, Math.round((budget.totalTimeoutMs - budget.spentMs) / 1000))}s`
     : `${budget.maxAttempts - budget.attempt} attempt(s); ${Math.max(0, budget.totalTokenBudget - budget.spentTokens)} of ${budget.totalTokenBudget} tokens; ${Math.max(0, Math.round((budget.totalTimeoutMs - budget.spentMs) / 1000))}s`
+  // Three outcomes, not two: a command that never ran produced no evidence
+  // either way, and saying "not passed" would report evidence that does not exist.
+  const acceptance = site.acceptance.attempted
+    ? `[check result] acceptance \`${site.acceptance.command}\` → ${site.acceptance.passed ? 'passed' : 'failed'}`
+    : `[check result] acceptance \`${site.acceptance.command}\` → not executed (the attempt ended before the host ran it; this is not a failed check)`
+  const spentNote = budget.failedUsageUnknown === true
+    ? `${budget.spentTokens} tokens over ${budget.requests} request(s) (${budget.failedRequests ?? 0} failed request(s), usage partly unknown), ${Math.round(budget.spentMs / 1000)}s`
+    : `${budget.spentTokens} tokens over ${budget.requests} request(s)`
+      + (budget.responses === undefined ? '' : ` (${budget.responses} responses, ${budget.failedRequests ?? 0} failed request(s))`)
+      + `, ${Math.round(budget.spentMs / 1000)}s`
   return [
     'RECOVERY PACK — a previous session of this same logical task stopped without a verified result.',
     'The site is on disk. Read the actual files before you change them; nothing below replaces reading them.',
@@ -274,11 +334,17 @@ export function renderRecoveryPack(
     site.unpaired.length === 0 ? '' : `[host observation] calls that never reported a result: ${site.unpaired.join(', ')}`,
     site.backgroundJobs === 0 ? '' : `[host observation] ${site.backgroundJobs} shell result(s) reported a background job; the host did not confirm it ended.`,
     '',
-    `[check result] acceptance \`${site.acceptance.command}\` → ${site.acceptance.passed ? 'passed' : 'not passed'}`,
-    site.acceptance.output.trim() === '' ? '' : indent(site.acceptance.output.trim().slice(-800), '  '),
+    acceptance,
+    site.acceptance.attempted && site.acceptance.output.trim() !== ''
+      ? indent(site.acceptance.output.trim().slice(-800), '  ')
+      : '',
     '',
-    '[host observation] verified: none — no host-run check covers the site as it stands.',
-    '[host observation] unverified: the changed files and the remaining segment.',
+    site.acceptance.attempted && site.acceptance.passed
+      ? `[host observation] verified: acceptance \`${site.acceptance.command}\` passed.`
+      : '[host observation] verified: none — no host-run check covers the site as it stands.',
+    site.acceptance.attempted
+      ? '[host observation] unverified: the changed files and the remaining segment.'
+      : `[host observation] unverified: the changed files, the remaining segment, and the acceptance command \`${site.acceptance.command}\` (never executed).`,
     '',
     '[task] remaining goal, unchanged from the original declaration',
     ...site.remaining.map(line => `- ${line}`),
@@ -286,7 +352,7 @@ export function renderRecoveryPack(
     site.finalText.trim() === '' ? '' : `[previous model statement — unverified, truncated]\n${site.finalText.trim()}`,
     '[budget] shared by the whole logical task; a new session does not reset it',
     `- remaining: ${remaining}`,
-    `- already spent: ${budget.spentTokens} tokens over ${budget.requests} request(s), ${Math.round(budget.spentMs / 1000)}s`,
+    `- already spent: ${spentNote}`,
     '',
     'Work directly in this repository. Keep or undo the previous changes as the remaining goal requires —',
     'the earlier attempt is not a decision you must preserve, and its files may be wrong or incomplete.',
@@ -326,8 +392,10 @@ export function recoveryState(site: SiteFacts, budget: ChainBudget): Record<stri
       unverified: site.unverified.slice(0, 6),
       acceptance: {
         command: site.acceptance.command,
+        state: site.acceptance.attempted ? (site.acceptance.passed ? 'passed' : 'failed') : 'not_executed',
+        attempted: site.acceptance.attempted,
         passed: site.acceptance.passed,
-        output: site.acceptance.output.slice(-300),
+        output: site.acceptance.attempted ? site.acceptance.output.slice(-300) : '',
       },
     },
     budget: {
@@ -336,6 +404,9 @@ export function recoveryState(site: SiteFacts, budget: ChainBudget): Record<stri
       spentMs: budget.spentMs,
       totalTimeoutMs: budget.totalTimeoutMs,
       requests: budget.requests,
+      ...budget.responses === undefined ? {} : { responses: budget.responses },
+      ...budget.failedRequests === undefined ? {} : { failedRequests: budget.failedRequests },
+      ...budget.failedUsageUnknown === true ? { usageUnknownForFailedRequests: true } : {},
       attemptsLeft: budget.maxAttempts - budget.attempt,
     },
     previousAttemptStatement: site.finalText.slice(0, 300),
@@ -494,6 +565,22 @@ function callPath(name: string, argumentsJson: string): { path?: string } {
 /** Concatenated text content of one tool result. */
 function textOf(content: readonly ContentBlock[]): string {
   return extractTextContent(content)
+}
+
+/**
+ * Total tokens a failed attempt's stream reported, or `undefined` when it
+ * reported none. Never zero: absence is unknown, not a measured zero.
+ */
+function attemptedUsage(stream: readonly AssistantStreamRecord[]): number | undefined {
+  let total: number | undefined
+  for (const record of stream) {
+    if (record.type !== 'chunk' || record.chunk?.type !== 'usage') continue
+    const usage = record.chunk.usage
+    if (usage === undefined) continue
+    const value = usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+    total = (total ?? 0) + value
+  }
+  return total
 }
 
 /** Indent every line of one block. */
