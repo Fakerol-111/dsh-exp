@@ -490,6 +490,11 @@ describe('failed-attempt recovery through the real Agent Loop', () => {
     const records = auditRecords(harness.auditPath)
     expect(records.find(record => record['kind'] === 'recovery/refused')?.['reason'])
       .toBe('unconfirmed_tool_call:write')
+    // The site and its pack are archived even though no replacement started.
+    const files = artifactFiles(harness.artifacts)
+    expect(files.filter(path => path.endsWith('.patch'))).toHaveLength(1)
+    expect(files.filter(path => path.endsWith('-pack.txt'))).toHaveLength(1)
+    expect(files.filter(path => path.endsWith('-site.json'))).toHaveLength(1)
     expect(harness.server.requests.some((request) => {
       const state = request.body['state'] as Record<string, unknown> | undefined
       return state?.['stage'] === 'recovery'

@@ -384,6 +384,11 @@ export class DelegationController {
         totalTimeoutMs: policy.totalTimeoutMs,
         requests,
       }
+      // The site and the pack it implies are evidence in their own right: they
+      // are archived before any refusal, so a declined or failed recovery is
+      // still reproducible from the same facts the Decision saw.
+      const pack = renderRecoveryPack(captured, budget)
+      this.writePack(captured, pack, logicalTaskId, attemptNumber)
       const refusal = this.recoveryRefusal({
         enabled: recoveryPort !== undefined && policy.enabled,
         outcome, budget, signal, chainStarted,
@@ -413,8 +418,7 @@ export class DelegationController {
         failure = answer.kind === 'unavailable' ? `decision_unavailable:${answer.reason ?? 'unknown'}` : 'decision_continue'
         break
       }
-      prompt = renderRecoveryPack(captured, budget)
-      this.writePack(captured, prompt, logicalTaskId, attemptNumber)
+      prompt = pack
       this.audit({
         kind: 'recovery/start', decisionId: answer.decisionId, turn, step, logicalTaskId,
         logicalTaskAttempt: attemptNumber + 1, patchSha256: captured.patchSha256,
