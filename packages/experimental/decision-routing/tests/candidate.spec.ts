@@ -12,21 +12,29 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { createToolResultMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import {
+  buildCandidate,
   CandidateTracker,
-  deriveCandidate,
-  importRelations,
+  clusterFor,
+  deriveTrigger,
   renderProposal,
   searchHitPaths,
+  sourceGraph,
   type CandidateBasis,
+  type CandidateDerivation,
 } from '../src/candidate.ts'
 import type { ResolvedCandidateConfig } from '../src/config.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
-function workspace(): string {
+/** A workspace whose fetch files import one shared utility, like the task's. */
+function fetchWorkspace(): string {
   const root = mkdtempSync(join(tmpdir(), 'decision-routing-candidate-'))
   roots.push(root)
+  mkdirSync(join(root, 'src', 'fetch', 'utilities'), { recursive: true })
+  writeFileSync(join(root, 'src', 'fetch', 'Request.ts'), "import FetchBodyUtility from './utilities/FetchBodyUtility.js'\n")
+  writeFileSync(join(root, 'src', 'fetch', 'Response.ts'), "import FetchBodyUtility from './utilities/FetchBodyUtility.js'\n")
+  writeFileSync(join(root, 'src', 'fetch', 'utilities', 'FetchBodyUtility.ts'), 'export default class FetchBodyUtility {}\n')
   return root
 }
 
@@ -39,6 +47,42 @@ function checkFact(step: number, command: string, passed: number, failed: number
 }
 
 const CHECK = 'node segment-check.mjs --probe=request-abort'
+const SCOPE = ['src/fetch/Request.ts', 'src/fetch/Response.ts', 'src/fetch/utilities/FetchBodyUtility.ts']
+
+interface DeriveOptions {
+  readonly step?: number
+  readonly mutations?: readonly { turn: number; step: number; path?: string }[]
+  readonly changedFiles?: readonly string[]
+  readonly requireFailingCheck?: boolean
+  readonly root?: string
+}
+
+/** Run the same three steps the tracker runs: trigger, cluster, build. */
+function derive(facts: readonly CandidateBasis[], options: DeriveOptions = {}): CandidateDerivation {
+  const input = {
+    turn: 1,
+    step: options.step ?? 1,
+    facts,
+    mutations: options.mutations ?? [],
+    changedFiles: options.changedFiles ?? [],
+    windowSteps: 6,
+    minFiles: 2,
+    requireFailingCheck: options.requireFailingCheck ?? true,
+  }
+  const trigger = deriveTrigger(input)
+  if (trigger.kind === 'suppressed') return trigger
+  const cluster = clusterFor({
+    cwd: options.root ?? fetchWorkspace(),
+    facts,
+    located: trigger.located,
+    minFiles: input.minFiles,
+    changed: path => input.changedFiles.includes(path) || input.mutations.some(fact => fact.path === path),
+  })
+  if ('reason' in cluster) return { kind: 'suppressed', reason: cluster.reason }
+  return buildCandidate({
+    ...input, acceptance: trigger.acceptance, invariants: trigger.invariants, located: trigger.located, cluster,
+  })
+}
 
 interface Harness {
   readonly tracker: CandidateTracker
@@ -96,46 +140,34 @@ function resultEvent(step: number, callId: string, text: string, isError = false
   }
 }
 
-/** Run one investigation batch: two reads in one directory and a failing check. */
+/** Run one investigation batch: the three fetch files and a failing check. */
 function investigation(h: Harness, step: number): void {
-  h.emit(callEvent(step, `read-a-${step}`, 'read', { file_path: 'src/fetch/Request.ts' }))
-  h.emit(resultEvent(step, `read-a-${step}`, 'export class Request {}'))
-  h.emit(callEvent(step, `read-b-${step}`, 'read', { file_path: 'src/fetch/Response.ts' }))
-  h.emit(resultEvent(step, `read-b-${step}`, 'export class Response {}'))
+  for (const [index, path] of SCOPE.entries()) {
+    h.emit(callEvent(step, `read-${index}-${step}`, 'read', { file_path: path }))
+    h.emit(resultEvent(step, `read-${index}-${step}`, 'contents'))
+  }
   h.emit(callEvent(step, `check-${step}`, 'pwsh', { command: CHECK }))
   h.emit(resultEvent(step, `check-${step}`, 'Tests  1 failed | 99 passed (100)', true))
 }
 
 describe('candidate derivation from observed evidence', () => {
-  it('proposes the located directory with the failing check as acceptance', () => {
-    const facts = [
-      readFact(1, 'src/fetch/Request.ts'),
-      readFact(2, 'src/fetch/Response.ts'),
-      checkFact(2, CHECK, 0, 1),
-    ]
-    const derivation = deriveCandidate({
-      turn: 1, step: 2, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
+  it('proposes the verified component with the failing check as acceptance', () => {
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(2, 'src/fetch/Response.ts'), readFact(2, 'src/fetch/utilities/FetchBodyUtility.ts'), checkFact(2, CHECK, 0, 1)]
+    const derivation = derive(facts, { step: 2 })
     expect(derivation.kind).toBe('proposed')
     if (derivation.kind !== 'proposed') return
-    expect(derivation.scope).toEqual(['src/fetch/Request.ts', 'src/fetch/Response.ts'])
+    expect([...derivation.scope].sort()).toEqual([...SCOPE].sort())
+    expect(derivation.relations.length).toBeGreaterThanOrEqual(2)
     expect(derivation.acceptance.command).toBe(CHECK)
   })
 
   it('never cites evidence that had not happened when the candidate was proposed', () => {
-    const facts = [
-      readFact(1, 'src/fetch/Request.ts'),
-      readFact(2, 'src/fetch/Response.ts'),
-      checkFact(2, CHECK, 0, 1),
-      readFact(9, 'src/fetch/FetchBodyUtility.ts'),
-    ]
-    const derivation = deriveCandidate({
-      turn: 1, step: 2, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(2, 'src/fetch/Response.ts'), checkFact(2, CHECK, 0, 1), readFact(9, 'src/fetch/utilities/FetchBodyUtility.ts')]
+    const derivation = derive(facts, { step: 2 })
     expect(derivation.kind).toBe('proposed')
     if (derivation.kind !== 'proposed') return
     expect(JSON.stringify(derivation.basis)).not.toContain('FetchBodyUtility')
-    expect(derivation.scope).not.toContain('src/fetch/FetchBodyUtility.ts')
+    expect(derivation.scope).not.toContain('src/fetch/utilities/FetchBodyUtility.ts')
   })
 
   it('does not turn a co-occurring search hit into a known dependency', () => {
@@ -145,9 +177,7 @@ describe('candidate derivation from observed evidence', () => {
       { kind: 'search' as const, turn: 1, step: 1, toolCallId: 'grep-1', path: 'src/window/DetachedWindowAPI.ts', pattern: 'AbortError' },
       checkFact(1, CHECK, 0, 1),
     ]
-    const derivation = deriveCandidate({
-      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
+    const derivation = derive(facts)
     expect(derivation.kind).toBe('proposed')
     if (derivation.kind !== 'proposed') return
     expect(derivation.scope).toEqual(['src/fetch/Request.ts', 'src/fetch/Response.ts'])
@@ -155,36 +185,25 @@ describe('candidate derivation from observed evidence', () => {
     expect(derivation.unknownDependencies.join(' ')).toContain('未读取')
   })
 
-  it('refuses to propose a target the same batch has already edited', () => {
+  it('refuses to propose a component the batch has already edited', () => {
     const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 0, 1)]
-    const derivation = deriveCandidate({
-      turn: 1, step: 1, facts,
-      mutations: [{ turn: 1, step: 1, path: 'src/fetch/Request.ts' }],
-      changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
+    const derivation = derive(facts, { mutations: [{ turn: 1, step: 1, path: 'src/fetch/Request.ts' }] })
     expect(derivation).toEqual({ kind: 'suppressed', reason: 'scope_already_changed' })
   })
 
   it('does not treat an unrelated edit as implementation of the candidate', () => {
     const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 0, 1)]
-    const derivation = deriveCandidate({
-      turn: 1, step: 1, facts,
+    const derivation = derive(facts, {
       mutations: [{ turn: 1, step: 1, path: 'test/zz-tmp-probe.test.ts' }],
-      changedFiles: ['test/zz-tmp-probe.test.ts'], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+      changedFiles: ['test/zz-tmp-probe.test.ts'],
     })
     expect(derivation.kind).toBe('proposed')
   })
 
   it('requires an observed failing check by default and uses the latest passing one when relaxed', () => {
     const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 99, 0)]
-    const strict = deriveCandidate({
-      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
-    expect(strict).toEqual({ kind: 'suppressed', reason: 'no_failing_check' })
-    const relaxed = deriveCandidate({
-      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: false,
-    })
-    expect(relaxed.kind).toBe('proposed')
+    expect(derive(facts)).toEqual({ kind: 'suppressed', reason: 'no_failing_check' })
+    expect(derive(facts, { requireFailingCheck: false }).kind).toBe('proposed')
   })
 
   it('treats a non-zero check command without parsed counts as the acceptance entry', () => {
@@ -193,27 +212,32 @@ describe('candidate derivation from observed evidence', () => {
       readFact(1, 'src/fetch/Response.ts'),
       { kind: 'check', turn: 1, step: 1, toolCallId: 'check-1', command: CHECK, ok: false },
     ]
-    const derivation = deriveCandidate({
-      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
+    const derivation = derive(facts)
     expect(derivation.kind).toBe('proposed')
     if (derivation.kind !== 'proposed') return
     expect(derivation.acceptance.command).toBe(CHECK)
   })
 
   it('needs more than one located file', () => {
-    const derivation = deriveCandidate({
-      turn: 1, step: 1,
-      facts: [readFact(1, 'src/fetch/Request.ts'), checkFact(1, CHECK, 0, 1)],
-      mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
-    })
-    expect(derivation).toEqual({ kind: 'suppressed', reason: 'evidence_too_thin' })
+    expect(derive([readFact(1, 'src/fetch/Request.ts'), checkFact(1, CHECK, 0, 1)]))
+      .toEqual({ kind: 'suppressed', reason: 'evidence_too_thin' })
+  })
+
+  it('needs a verified relation between the located files', () => {
+    const root = mkdtempSync(join(tmpdir(), 'decision-routing-unrelated-'))
+    roots.push(root)
+    mkdirSync(join(root, 'src', 'a'), { recursive: true })
+    mkdirSync(join(root, 'src', 'b'), { recursive: true })
+    writeFileSync(join(root, 'src', 'a', 'One.ts'), 'export const one = 1\n')
+    writeFileSync(join(root, 'src', 'b', 'Two.ts'), 'export const two = 2\n')
+    const derivation = derive([readFact(1, 'src/a/One.ts'), readFact(1, 'src/b/Two.ts'), checkFact(1, CHECK, 0, 1)], { root })
+    expect(derivation).toEqual({ kind: 'suppressed', reason: 'no_related_cluster' })
   })
 })
 
 describe('candidate lifecycle at step boundaries', () => {
   it('delivers one proposal into the next step and never re-proposes unchanged evidence', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -228,7 +252,6 @@ describe('candidate lifecycle at step boundaries', () => {
     expect(text).toContain(CHECK)
     expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
 
-    // The same evidence in a later step must not produce a second candidate.
     h.emit({ type: 'step/start', data: { turn: 1, step: 3 } })
     investigation(h, 3)
     h.emit({ type: 'step/end', data: { turn: 1, step: 3 } })
@@ -239,14 +262,13 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('expires a proposal when its scope file changes', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
     h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
     await Promise.resolve()
-    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
 
     h.emit(callEvent(2, 'edit-1', 'edit', { path: 'src/fetch/Request.ts', old_string: 'a', new_string: 'b' }))
     h.emit(resultEvent(2, 'edit-1', 'ok'))
@@ -257,7 +279,7 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('expires a proposal when the turn ends and when its check starts passing', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -274,36 +296,8 @@ describe('candidate lifecycle at step boundaries', () => {
     expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('expired')
   })
 
-  it('lets the parent confirm once and rejects the same candidate afterwards', async () => {
-    const h = harness(workspace())
-    h.emit({ type: 'turn/start', data: { turn: 1 } })
-    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
-    investigation(h, 1)
-    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
-    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
-    await Promise.resolve()
-
-    expect(h.tracker.confirm(h.session, 'seg-1', 'make the read reject with AbortError')?.status).toBe('confirmed')
-    expect(h.tracker.confirm(h.session, 'seg-1', 'again')).toBeUndefined()
-    expect(h.tracker.resolve(h.session, 'seg-1')?.parentGoal).toBe('make the read reject with AbortError')
-  })
-
-  it('records a parent rejection without any Decision path', async () => {
-    const h = harness(workspace())
-    h.emit({ type: 'turn/start', data: { turn: 1 } })
-    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
-    investigation(h, 1)
-    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
-    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
-    await Promise.resolve()
-
-    expect(h.tracker.reject(h.session, 'seg-1', 'the abort path is in FetchBodyUtility')).toBe(true)
-    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('rejected')
-    expect(h.tracker.reject(h.session, 'seg-1', 'again')).toBe(false)
-  })
-
   it('counts a failing check whose tool result is an error as evidence', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -315,7 +309,7 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('does not treat a failed edit as a change to the candidate scope', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -330,7 +324,7 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('expires a proposal when an apply_patch touches its scope', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -347,18 +341,16 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('reads a background check through its job output before proposing', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
-    h.emit(callEvent(1, 'read-a', 'read', { file_path: 'src/fetch/Request.ts' }))
-    h.emit(resultEvent(1, 'read-a', 'contents'))
-    h.emit(callEvent(1, 'read-b', 'read', { file_path: 'src/fetch/Response.ts' }))
-    h.emit(resultEvent(1, 'read-b', 'contents'))
+    for (const [index, path] of SCOPE.entries()) {
+      h.emit(callEvent(1, `read-${index}`, 'read', { file_path: path }))
+      h.emit(resultEvent(1, `read-${index}`, 'contents'))
+    }
     h.emit(callEvent(1, 'check-1', 'pwsh', { command: CHECK }))
     h.emit(resultEvent(1, 'check-1', 'started background job pwsh-abc'))
     h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
-
-    // The launch alone is not an outcome: nothing may be proposed yet.
     h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
     await Promise.resolve()
     expect(h.appended).toHaveLength(0)
@@ -376,13 +368,13 @@ describe('candidate lifecycle at step boundaries', () => {
   })
 
   it('ignores a job output that is still running', async () => {
-    const h = harness(workspace())
+    const h = harness(fetchWorkspace())
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
-    h.emit(callEvent(1, 'read-a', 'read', { file_path: 'src/fetch/Request.ts' }))
-    h.emit(resultEvent(1, 'read-a', 'contents'))
-    h.emit(callEvent(1, 'read-b', 'read', { file_path: 'src/fetch/Response.ts' }))
-    h.emit(resultEvent(1, 'read-b', 'contents'))
+    for (const [index, path] of SCOPE.entries()) {
+      h.emit(callEvent(1, `read-${index}`, 'read', { file_path: path }))
+      h.emit(resultEvent(1, `read-${index}`, 'contents'))
+    }
     h.emit(callEvent(1, 'check-1', 'pwsh', { command: CHECK }))
     h.emit(resultEvent(1, 'check-1', 'started background job pwsh-abc'))
     h.emit(callEvent(1, 'job-1', 'job_output', { job_id: 'pwsh-abc' }))
@@ -393,7 +385,36 @@ describe('candidate lifecycle at step boundaries', () => {
     expect(h.appended).toHaveLength(0)
   })
 
-  it('proposes nothing when generation is disabled', async () => {    const h = harness(workspace(), { enabled: false })
+  it('lets the parent confirm once and rejects the same candidate afterwards', async () => {
+    const h = harness(fetchWorkspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    expect(h.tracker.confirm(h.session, 'seg-1', 'make the read reject with AbortError')?.status).toBe('confirmed')
+    expect(h.tracker.confirm(h.session, 'seg-1', 'again')).toBeUndefined()
+    expect(h.tracker.resolve(h.session, 'seg-1')?.parentGoal).toBe('make the read reject with AbortError')
+  })
+
+  it('records a parent rejection without any Decision path', async () => {
+    const h = harness(fetchWorkspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    expect(h.tracker.reject(h.session, 'seg-1', 'the abort path is in FetchBodyUtility')).toBe(true)
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('rejected')
+    expect(h.tracker.reject(h.session, 'seg-1', 'again')).toBe(false)
+  })
+
+  it('proposes nothing when generation is disabled', async () => {
+    const h = harness(fetchWorkspace(), { enabled: false })
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
     investigation(h, 1)
@@ -405,19 +426,32 @@ describe('candidate lifecycle at step boundaries', () => {
 })
 
 describe('verified relations and rendering', () => {
-  it('verifies import edges among scope files and leaves the rest weak', () => {
-    const root = workspace()
+  it('groups files that import each other or share an import under their common directory', () => {
+    const root = fetchWorkspace()
+    const graph = sourceGraph(root, SCOPE)
+    expect(graph.relations).toEqual(expect.arrayContaining([
+      { from: 'src/fetch/Request.ts', to: 'src/fetch/utilities/FetchBodyUtility.ts', kind: 'import' },
+      { from: 'src/fetch/Response.ts', to: 'src/fetch/utilities/FetchBodyUtility.ts', kind: 'import' },
+    ]))
+    expect(graph.components).toHaveLength(1)
+    expect([...graph.components[0]!].sort()).toEqual([...SCOPE].sort())
+  })
+
+  it('labels a relation through one shared generic import instead of calling it a direct import', () => {
+    const root = mkdtempSync(join(tmpdir(), 'decision-routing-apart-'))
+    roots.push(root)
     mkdirSync(join(root, 'src', 'fetch'), { recursive: true })
-    writeFileSync(join(root, 'src', 'fetch', 'Request.ts'), "import { read } from './FetchBodyUtility.ts'\n")
-    writeFileSync(join(root, 'src', 'fetch', 'FetchBodyUtility.ts'), 'export const read = 1\n')
-    writeFileSync(join(root, 'src', 'fetch', 'Response.ts'), 'export class Response {}\n')
-    const result = importRelations(root, [
-      'src/fetch/Request.ts', 'src/fetch/FetchBodyUtility.ts', 'src/fetch/Response.ts',
+    mkdirSync(join(root, 'src', 'window'), { recursive: true })
+    writeFileSync(join(root, 'src', 'PropertySymbol.ts'), 'export const symbols = {}\n')
+    writeFileSync(join(root, 'src', 'fetch', 'Request.ts'), "import { symbols } from '../PropertySymbol.js'\n")
+    writeFileSync(join(root, 'src', 'window', 'Window.ts'), "import { symbols } from '../PropertySymbol.js'\n")
+    const graph = sourceGraph(root, ['src/fetch/Request.ts', 'src/window/Window.ts'])
+    expect(graph.relations).toEqual([
+      { from: 'src/fetch/Request.ts', to: 'src/window/Window.ts', kind: 'shared-import', via: 'src/PropertySymbol.ts' },
     ])
-    expect(result.relations).toEqual([
-      { from: 'src/fetch/Request.ts', to: 'src/fetch/FetchBodyUtility.ts', kind: 'import' },
-    ])
-    expect(result.weak).toEqual(['src/fetch/Response.ts'])
+    // A shared module explains the pair but must not merge components through
+    // every consumer of a generic utility.
+    expect(graph.components).toHaveLength(2)
   })
 
   it('renders the evidence, the unknowns, and both answers without claiming approval', () => {

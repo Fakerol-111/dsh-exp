@@ -181,6 +181,12 @@ async function setup(
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-candidates-'))
   activeDir = workspace
   mkdirSync(join(workspace, '.git'), { recursive: true })
+  // The two located files import one shared utility, which is what makes them
+  // one verified component; the fake read tool only reports their existence.
+  mkdirSync(join(workspace, 'src', 'fetch', 'utilities'), { recursive: true })
+  writeFileSync(join(workspace, 'src', 'fetch', 'Request.ts'), "import FetchBodyUtility from './utilities/FetchBodyUtility.js'\n")
+  writeFileSync(join(workspace, 'src', 'fetch', 'Response.ts'), "import FetchBodyUtility from './utilities/FetchBodyUtility.js'\n")
+  writeFileSync(join(workspace, 'src', 'fetch', 'utilities', 'FetchBodyUtility.ts'), 'export default class FetchBodyUtility {}\n')
   const auditPath = join(workspace, '.git', 'candidate-audit.jsonl')
   const child = Promise.withResolvers<{ output: readonly ContentBlock[]; stopReason: string }>()
   const started = Promise.withResolvers<true>()

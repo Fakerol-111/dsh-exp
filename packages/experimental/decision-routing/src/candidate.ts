@@ -72,7 +72,10 @@ export interface CandidateBasis {
 export interface CandidateRelation {
   readonly from: string
   readonly to: string
-  readonly kind: 'import'
+  /** A direct import, or two files that import the same module under their common directory. */
+  readonly kind: 'import' | 'shared-import'
+  /** Shared module for a `shared-import` relation. */
+  readonly via?: string
 }
 
 /** One candidate as the host holds it. */
@@ -270,8 +273,39 @@ export function searchHitPaths(text: string, limit = 8): string[] {
 
 /** The host's derivation result for one completed batch. */
 export type CandidateDerivation =
-  | { readonly kind: 'proposed'; readonly scope: string[]; readonly basis: CandidateBasis[]; readonly invariants: string[]; readonly unknownDependencies: string[]; readonly acceptance: CandidateBasis; readonly fingerprint: string }
+  | {
+    readonly kind: 'proposed'
+    readonly scope: string[]
+    readonly basis: CandidateBasis[]
+    readonly invariants: string[]
+    readonly unknownDependencies: string[]
+    readonly acceptance: CandidateBasis
+    readonly fingerprint: string
+    readonly relations: readonly CandidateRelation[]
+    readonly weak: string[]
+  }
   | { readonly kind: 'suppressed'; readonly reason: string }
+
+/** What one completed batch makes available for clustering into a candidate. */
+export type CandidateTrigger =
+  | {
+    /** A recent check the host can re-run as acceptance. */
+    readonly acceptance: CandidateBasis
+    /** Checks observed passing in the same window. */
+    readonly invariants: readonly string[]
+    /** Every file the turn has located so far, oldest first. */
+    readonly located: readonly string[]
+    readonly kind: 'ready'
+  }
+  | { readonly kind: 'suppressed'; readonly reason: string }
+
+/** One component of related source files and its verified edges. */
+export interface CandidateCluster {
+  readonly scope: readonly string[]
+  readonly relations: readonly CandidateRelation[]
+  /** Scope files with no verified edge to the rest. */
+  readonly weak: readonly string[]
+}
 
 /** Facts one derivation reads; all of them already happened. */
 export interface DerivationInput {
@@ -285,28 +319,24 @@ export interface DerivationInput {
   readonly requireFailingCheck: boolean
 }
 
+/** One suppressed trigger, for the audit line. */
+function suppressed(reason: string): CandidateTrigger {
+  return { kind: 'suppressed', reason }
+}
+
 /**
- * Derive at most one candidate from the facts visible up to and including
- * `step`. Pure: no IO, no clock, no future event.
+ * Decide whether one completed batch can trigger a candidate. Pure: it reads
+ * only facts at or before `step`, and only the recent window can supply the
+ * acceptance check, so a proposal is always backed by a freshly observed
+ * command rather than a stale one.
  * @param input - the completed batch's bounded facts and generation parameters.
- * @returns one candidate, or the reason the host proposed none.
+ * @returns the acceptance and located files, or the reason nothing is ripe.
  */
-export function deriveCandidate(input: DerivationInput): CandidateDerivation {
-  const window = input.facts.filter(fact => fact.turn === input.turn
-    && fact.step <= input.step
-    && fact.step > input.step - input.windowSteps)
-  const located = [...new Set(window.flatMap(fact => fact.path === undefined ? [] : [fact.path]))]
-  if (located.length < input.minFiles) return { kind: 'suppressed', reason: 'evidence_too_thin' }
-  const counts = new Map<string, number>()
-  for (const path of located) counts.set(dirname(path), (counts.get(dirname(path)) ?? 0) + 1)
-  const cluster = [...counts.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))[0]
-  if (cluster === undefined || cluster[1] < 2) return { kind: 'suppressed', reason: 'no_local_cluster' }
-  const scope = located.filter(path => dirname(path) === cluster[0]).slice(-6)
-  if (scope.length < 2) return { kind: 'suppressed', reason: 'no_local_cluster' }
-  const inScope = (path: string | undefined): boolean => path !== undefined && scope.includes(path)
-  if (input.mutations.some(fact => inScope(fact.path)) || input.changedFiles.some(inScope)) {
-    return { kind: 'suppressed', reason: 'scope_already_changed' }
-  }
+export function deriveTrigger(input: DerivationInput): CandidateTrigger {
+  const facts = input.facts.filter(fact => fact.turn === input.turn && fact.step <= input.step)
+  const located = [...new Set(facts.flatMap(fact => fact.path === undefined ? [] : [fact.path]))]
+  if (located.length < input.minFiles) return suppressed('evidence_too_thin')
+  const window = facts.filter(fact => fact.step > input.step - input.windowSteps)
   const checks = window.filter((fact): fact is CandidateFact & { command: string } =>
     fact.kind === 'check' && fact.command !== undefined && RUNNABLE_COMMAND.test(fact.command))
   // An observed check counts as failing either because it reported failed
@@ -315,89 +345,276 @@ export function deriveCandidate(input: DerivationInput): CandidateDerivation {
   const failing = checks.filter(fact => (fact.failed ?? 0) > 0 || fact.ok === false)
   const acceptance = failing.at(-1) ?? (input.requireFailingCheck ? undefined : checks.at(-1))
   if (acceptance === undefined) {
-    return { kind: 'suppressed', reason: input.requireFailingCheck ? 'no_failing_check' : 'no_observed_check' }
+    return suppressed(input.requireFailingCheck ? 'no_failing_check' : 'no_observed_check')
   }
   const invariants = [...new Map(checks
     .filter(fact => fact.command !== acceptance.command && isPassingCheck(fact))
     .map(fact => [fact.command, fact])).values()]
     .slice(-2)
-    .map(fact => `\`${fact.command}\` 在 step ${fact.step} 通过${fact.passed === undefined ? '' : `（${fact.passed} 项通过）`}`)
-  const searchedOnly = scope.filter(path => !window.some(fact => fact.kind === 'read' && fact.path === path))
-  const outsideHits = located.filter(path => !scope.includes(path)
-    && !window.some(fact => fact.kind === 'read' && fact.path === path)).slice(0, 3)
+    .map(fact => '\`' + fact.command + '\` 在 step ' + String(fact.step) + ' 通过'
+      + (fact.passed === undefined ? '' : '（' + String(fact.passed) + ' 项通过）'))
+  return { kind: 'ready', acceptance, invariants, located }
+}
+
+/** Repository-relative files one source file imports, resolved on disk. */
+function resolveImports(cwd: string | undefined, path: string): Set<string> {
+  const targets = new Set<string>()
+  if (cwd === undefined || !SOURCE_SUFFIXES.some(suffix => path.endsWith(suffix))) return targets
+  const absolute = resolve(cwd, path)
+  if (!absolute.startsWith(resolve(cwd)) || !existsSync(absolute)) return targets
+  let text: string
+  try {
+    if (statSync(absolute).size > MAX_RELATION_BYTES) return targets
+    text = readFileSync(absolute, 'utf8')
+  } catch {
+    return targets
+  }
+  const base = dirname(path)
+  for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"`](\.{1,2}\/[^'"`]+)['"`]/gu)) {
+    const specifier = match[1]
+    if (specifier === undefined) continue
+    // TypeScript source imports the emitted `.js` specifier, so a specifier may
+    // name a file that only exists as `.ts`; try the source forms as well.
+    const withoutJs = specifier.replace(/\.(?:js|jsx|mjs|cjs)$/u, '')
+    const candidates = [
+      specifier, withoutJs,
+      `${withoutJs}.ts`, `${withoutJs}.tsx`, `${withoutJs}.js`, `${withoutJs}.jsx`,
+      `${withoutJs}/index.ts`, `${withoutJs}/index.js`,
+    ].map(value => posix.normalize(posix.join(base, value)))
+    const found = candidates.find(value => value !== path && existsSync(resolve(cwd, value)))
+    if (found !== undefined) targets.add(found)
+  }
+  return targets
+}
+
+/** Deepest directory both paths share. */
+function commonDir(left: string, right: string): string {
+  const leftParts = dirname(left).split('/')
+  const rightParts = dirname(right).split('/')
+  const shared: string[] = []
+  for (let index = 0; index < Math.min(leftParts.length, rightParts.length); index += 1) {
+    if (leftParts[index] !== rightParts[index]) break
+    shared.push(leftParts[index] as string)
+  }
+  return shared.join('/')
+}
+
+/** Whether a resolved import lies under the directory two located files share. */
+function isUnder(directory: string, path: string): boolean {
+  return directory === '' || directory === '.' || path === directory || path.startsWith(`${directory}/`)
+}
+
+/**
+ * Read the located source files and return their import relations plus the
+ * connected components. Two files relate when one imports the other, or when
+ * both import the same file under their own common directory. Every edge comes
+ * from the files' own import statements; co-occurrence never creates one.
+ * @param cwd - repository root the paths are relative to.
+ * @param paths - located files, oldest first; only the newest are read.
+ * @returns verified relations and connected components, largest first.
+ */
+export function sourceGraph(
+  cwd: string | undefined,
+  paths: readonly string[],
+): { readonly relations: CandidateRelation[]; readonly components: string[][] } {
+  // Only real source files take part: a test file or a search that named a
+  // directory is evidence for the proposal, never implementation scope.
+  const usable = [...new Map(paths.map((path, index) => [path, index])).entries()]
+    .sort((left, right) => left[1] - right[1])
+    .map(([path]) => path)
+    .filter(path => SOURCE_SUFFIXES.some(suffix => path.endsWith(suffix)))
+    .filter(path => !isTestPath(path))
+    .filter((path) => {
+      if (cwd === undefined) return false
+      const absolute = resolve(cwd, path)
+      return absolute.startsWith(resolve(cwd)) && existsSync(absolute) && statSync(absolute).isFile()
+    })
+  const pool = usable.slice(-40)
+  const imports = new Map<string, Set<string>>(pool.map(path => [path, resolveImports(cwd, path)]))
+  const relations: CandidateRelation[] = []
+  const direct: CandidateRelation[] = []
+  for (let left = 0; left < pool.length; left += 1) {
+    for (let right = left + 1; right < pool.length; right += 1) {
+      const from = pool[left]
+      const to = pool[right]
+      if (from === undefined || to === undefined) continue
+      const fromImports = imports.get(from) ?? new Set<string>()
+      const toImports = imports.get(to) ?? new Set<string>()
+      if (fromImports.has(to)) {
+        relations.push({ from, to, kind: 'import' })
+        direct.push({ from, to, kind: 'import' })
+        continue
+      }
+      if (toImports.has(from)) {
+        relations.push({ from: to, to: from, kind: 'import' })
+        direct.push({ from: to, to: from, kind: 'import' })
+        continue
+      }
+      const directory = commonDir(from, to)
+      const via = [...fromImports].find(target => toImports.has(target) && isUnder(directory, target))
+      if (via !== undefined) relations.push({ from, to, kind: 'shared-import', via })
+    }
+  }
+  // Components follow direct imports only: a shared module explains why two
+  // files belong together, but it must not chain them through every consumer of
+  // a generic utility into one cluster.
+  const parent = new Map<string, string>(pool.map(path => [path, path]))
+  const find = (path: string): string => {
+    let current = path
+    while (parent.get(current) !== current) current = parent.get(current) ?? current
+    return current
+  }
+  for (const edge of direct) {
+    const left = find(edge.from)
+    const right = find(edge.to)
+    if (left !== right) parent.set(left, right)
+  }
+  const groups = new Map<string, string[]>()
+  for (const path of pool) {
+    const root = find(path)
+    groups.set(root, [...groups.get(root) ?? [], path])
+  }
+  const components = [...groups.values()].sort((left, right) => right.length - left.length)
+  return { relations, components }
+}
+
+/** Whether a path lies in a test directory. */
+function isTestPath(path: string): boolean {
+  return /(?:^|\/)(?:test|tests|__tests__|spec|e2e)\//u.test(path)
+}
+
+/** Read counts and last-read step per located path, in the current turn. */
+function readProfile(facts: readonly CandidateFact[]): Map<string, { count: number; last: number }> {
+  const profile = new Map<string, { count: number; last: number }>()
+  for (const fact of facts) {
+    if (fact.kind !== 'read' || fact.path === undefined) continue
+    const entry = profile.get(fact.path) ?? { count: 0, last: 0 }
+    profile.set(fact.path, { count: entry.count + 1, last: Math.max(entry.last, fact.step) })
+  }
+  return profile
+}
+
+/**
+ * Pick the candidate's file set around the file the parent returned to most.
+ *
+ * The anchor is the located source file with the most reads in the turn (a tie
+ * goes to the most recently read one). Its cluster is that file plus the
+ * located files a verified import or a shared import under their common
+ * directory relates it to. Local by construction: a generic module cannot pull
+ * the whole repository into one cluster, because only the anchor's own
+ * neighbours join.
+ * @param input - turn facts, the changed-path predicate, and generation parameters.
+ * @returns the chosen cluster, or the reason none qualifies.
+ */
+export function clusterFor(input: {
+  readonly cwd: string | undefined
+  readonly facts: readonly CandidateFact[]
+  readonly located: readonly string[]
+  readonly minFiles: number
+  readonly changed: (path: string) => boolean
+}): CandidateCluster | { readonly reason: string } {
+  const profile = readProfile(input.facts)
+  const graph = sourceGraph(input.cwd, input.located)
+  const pool = new Set(graph.components.flat())
+  const anchor = [...pool]
+    .filter(path => (profile.get(path)?.count ?? 0) > 0)
+    .sort((left, right) => {
+      const leftProfile = profile.get(left) ?? { count: 0, last: 0 }
+      const rightProfile = profile.get(right) ?? { count: 0, last: 0 }
+      return rightProfile.count - leftProfile.count
+        || rightProfile.last - leftProfile.last
+        || left.localeCompare(right)
+    })[0]
+  if (anchor === undefined) return { reason: 'no_related_cluster' }
+  const neighbours = new Set<string>()
+  for (const edge of graph.relations) {
+    if (edge.from === anchor) neighbours.add(edge.to)
+    else if (edge.to === anchor) neighbours.add(edge.from)
+  }
+  const order = new Map(input.located.map((path, index) => [path, index]))
+  const scope = [anchor, ...[...neighbours].sort((left, right) => (order.get(right) ?? 0) - (order.get(left) ?? 0))]
+    .slice(0, 6)
+  // One expansion step: a file that relates to at least two members is part of
+  // the same local module, while a file that merely shares one utility is not.
+  const related = (path: string, member: string): boolean => graph.relations.some(edge =>
+    (edge.from === path && edge.to === member) || (edge.to === path && edge.from === member))
+  for (const path of pool) {
+    if (scope.length >= 6) break
+    if (scope.includes(path)) continue
+    const links = scope.filter(member => related(path, member)).length
+    if (links >= 2) scope.push(path)
+  }
+  if (scope.length < input.minFiles) return { reason: 'no_related_cluster' }
+  if (scope.some(input.changed)) return { reason: 'scope_already_changed' }
+  const within = new Set(scope)
+  const relations = graph.relations.filter(edge => within.has(edge.from) && within.has(edge.to))
+  const linked = new Map<string, number>()
+  for (const edge of relations) {
+    linked.set(edge.from, (linked.get(edge.from) ?? 0) + 1)
+    linked.set(edge.to, (linked.get(edge.to) ?? 0) + 1)
+  }
+  return { scope, relations, weak: scope.filter(path => (linked.get(path) ?? 0) === 0) }
+}
+
+/**
+ * Build the candidate record from a trigger and its verified cluster.
+ * @param input - trigger facts, the chosen component, and the batch coordinates.
+ * @returns the candidate fields, or a suppression reason when the evidence moved.
+ */
+export function buildCandidate(input: {
+  readonly turn: number
+  readonly step: number
+  readonly facts: readonly CandidateFact[]
+  readonly mutations: readonly MutationFact[]
+  readonly changedFiles: readonly string[]
+  readonly windowSteps: number
+  readonly acceptance: CandidateBasis
+  readonly invariants: readonly string[]
+  readonly located: readonly string[]
+  readonly cluster: CandidateCluster
+}): CandidateDerivation {
+  const { scope, relations, weak } = input.cluster
+  const inScope = (path: string | undefined): boolean => path !== undefined && scope.includes(path)
+  if (input.mutations.some(fact => inScope(fact.path)) || input.changedFiles.some(inScope)) {
+    return { kind: 'suppressed', reason: 'scope_already_changed' }
+  }
+  const window = input.facts.filter(fact => fact.turn === input.turn
+    && fact.step <= input.step
+    && fact.step > input.step - input.windowSteps)
+  const readPaths = new Set(window.filter(fact => fact.kind === 'read').map(fact => fact.path))
+  const searchedOnly = scope.filter(path => !readPaths.has(path))
+  const unrelatedRead = input.located.filter(path => !scope.includes(path) && readPaths.has(path)).slice(0, 3)
+  const outsideHits = input.located.filter(path => !scope.includes(path) && !readPaths.has(path)).slice(0, 3)
   const changedOutside = input.mutations
     .filter(fact => fact.path !== undefined && !scope.includes(fact.path))
     .map(fact => fact.path as string)
     .slice(0, 3)
   const unknownDependencies = [
-    ...searchedOnly.map(path => `${path}：仅有搜索命中，未读取其内容`),
-    ...outsideHits.map(path => `${path}：同窗口搜索命中但未读取，可能是被遗漏的依赖`),
-    ...changedOutside.map(path => `${path}：同窗口已被修改，不在候选范围内`),
+    ...searchedOnly.map(path => path + '：仅有搜索命中，未读取其内容'),
+    ...unrelatedRead.map(path => path + '：已读取，但未与范围内文件形成可确认关系'),
+    ...outsideHits.map(path => path + '：仅有搜索命中，未读取其内容'),
+    ...changedOutside.map(path => path + '：已被修改，不在候选范围内'),
   ].slice(0, 5)
   // One citation per observed item: re-reading the same file, or re-running the
-  // same check, is the same evidence, not new evidence. A genuinely new item
-  // still changes the set and therefore the fingerprint.
+  // same check, is the same evidence, not new evidence.
   const citations = new Map<string, CandidateFact>()
   for (const fact of window) {
     if (fact.path !== undefined && !scope.includes(fact.path) && fact.kind !== 'check') continue
-    citations.set(`${fact.kind}:${fact.path ?? fact.pattern ?? fact.command}`, fact)
+    citations.set(fact.kind + ':' + (fact.path ?? fact.pattern ?? fact.command ?? ''), fact)
   }
   const basis = [...citations.values()].sort((left, right) => left.step - right.step).slice(-8)
+  // A candidate is the pair (scope, acceptance). Re-reading the same files or
+  // re-running the same check is more evidence for the same candidate, not a
+  // new one, so it must not consume another proposal.
   const fingerprint = createHash('sha256').update(JSON.stringify({
-    scope,
-    acceptance: acceptance.command,
-    evidence: basis.map(fact => `${fact.kind}:${fact.path ?? fact.pattern ?? fact.command}`).sort(),
+    scope: [...scope].sort(),
+    acceptance: input.acceptance.command,
   })).digest('hex').slice(0, 16)
-  return { kind: 'proposed', scope, basis, invariants, unknownDependencies, acceptance, fingerprint }
-}
-
-/** A resolved import specifier inside the scope set, if any. */
-function importTarget(fromPath: string, specifier: string, scope: ReadonlySet<string>): string | undefined {
-  if (!specifier.startsWith('.')) return undefined
-  const base = dirname(fromPath)
-  const candidates = ['', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '/index.ts', '/index.js']
-    .map(suffix => posix.normalize(posix.join(base, `${specifier}${suffix}`)))
-  return candidates.find(value => scope.has(value))
-}
-
-/**
- * Verify import relations among the candidate's own files. This is the only
- * static check the host performs: it reads at most six small source files and
- * matches relative import specifiers, so an edge is an observation from the
- * files, not an inference from co-occurrence.
- * @param cwd - repository root the paths are relative to.
- * @param scope - candidate scope paths.
- * @returns verified edges and the scope paths left with no verified edge.
- */
-export function importRelations(
-  cwd: string | undefined,
-  scope: readonly string[],
-): { readonly relations: CandidateRelation[]; readonly weak: string[] } {
-  const set = new Set(scope)
-  const relations: CandidateRelation[] = []
-  if (cwd === undefined) return { relations, weak: [...scope] }
-  for (const path of scope) {
-    if (!SOURCE_SUFFIXES.some(suffix => path.endsWith(suffix))) continue
-    const absolute = resolve(cwd, path)
-    if (!absolute.startsWith(resolve(cwd)) || !existsSync(absolute)) continue
-    let text: string
-    try {
-      if (statSync(absolute).size > MAX_RELATION_BYTES) continue
-      text = readFileSync(absolute, 'utf8')
-    } catch {
-      continue
-    }
-    for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/gu)) {
-      const specifier = match[1]
-      if (specifier === undefined) continue
-      const target = importTarget(path, specifier, set)
-      if (target !== undefined && target !== path && !relations.some(edge => edge.from === path && edge.to === target)) {
-        relations.push({ from: path, to: target, kind: 'import' })
-      }
-    }
+  return {
+    kind: 'proposed', scope: [...scope], basis, invariants: [...input.invariants],
+    unknownDependencies, acceptance: input.acceptance, fingerprint,
+    relations, weak: [...weak],
   }
-  const connected = new Set(relations.flatMap(edge => [edge.from, edge.to]))
-  return { relations, weak: scope.filter(path => !connected.has(path)) }
 }
 
 /** Compact one-line rendering of the evidence a candidate cites. */
@@ -428,13 +645,15 @@ export function renderProposal(record: CandidateRecord): string {
     `依据：${renderBasis(record.basis)}`,
   ]
   if (record.observedRelations.length > 0) {
-    lines.push(`已在源码中确认的关系：${record.observedRelations.map(edge => `${edge.from} 导入 ${edge.to}`).join('；')}`)
+    lines.push(`已在源码中确认的关系：${record.observedRelations.map(edge => edge.kind === 'import'
+      ? `${edge.from} 导入 ${edge.to}`
+      : `${edge.from} 与 ${edge.to} 共享导入 ${edge.via ?? '?'}`).join('；')}`)
   }
   if (record.weakRelations.length > 0) {
     lines.push(`仅有共现、未确认关系：${record.weakRelations.join('、')}`)
   }
   if (record.unknownDependencies.length > 0) lines.push(`未知：${record.unknownDependencies.join('；')}`)
-  lines.push(`验收入口（当前失败，委派后由宿主重跑）：\`${record.acceptance}\``)
+  lines.push(`验收入口（当前失败，委派后由宿主重跑；宿主未验证它是否覆盖上述范围）：\`${record.acceptance}\``)
   if (record.invariants.length > 0) lines.push(`不变量：${record.invariants.join('；')}`)
   lines.push(
     `如果这就是你下一步要做的工作：调用 request_delegation，candidate="${record.id}"，并用 goal 一句话说明行为目标；`
@@ -691,7 +910,7 @@ export class CandidateTracker {
     if (!this.config.enabled) return
     if (session.header.origin === 'subagent') return
     if (state.proposals >= this.config.maxProposals) return
-    const derivation = deriveCandidate({
+    const input = {
       turn,
       step,
       facts: state.facts,
@@ -700,6 +919,30 @@ export class CandidateTracker {
       windowSteps: this.config.windowSteps,
       minFiles: this.config.minFiles,
       requireFailingCheck: this.config.requireFailingCheck,
+    }
+    const trigger = deriveTrigger(input)
+    if (trigger.kind === 'suppressed') {
+      this.audit({ kind: 'candidate/suppressed', turn, step, reason: trigger.reason })
+      return
+    }
+    const cluster = clusterFor({
+      cwd: session.header.cwd,
+      facts: state.facts,
+      located: trigger.located,
+      minFiles: this.config.minFiles,
+      changed: path => input.changedFiles.includes(path)
+        || state.mutations.some(fact => fact.path === path),
+    })
+    if ('reason' in cluster) {
+      this.audit({ kind: 'candidate/suppressed', turn, step, reason: cluster.reason })
+      return
+    }
+    const derivation = buildCandidate({
+      ...input,
+      acceptance: trigger.acceptance,
+      invariants: trigger.invariants,
+      located: trigger.located,
+      cluster,
     })
     if (derivation.kind === 'suppressed') {
       this.audit({ kind: 'candidate/suppressed', turn, step, reason: derivation.reason })
@@ -709,15 +952,14 @@ export class CandidateTracker {
       this.audit({ kind: 'candidate/suppressed', turn, step, reason: 'duplicate_evidence' })
       return
     }
-    const relations = importRelations(session.header.cwd, derivation.scope)
     const record: MutableCandidate = {
       id: `seg-${state.candidates.length + 1}`,
       turn,
       proposalStep: step,
       scope: derivation.scope,
       basis: derivation.basis,
-      observedRelations: relations.relations,
-      weakRelations: relations.weak,
+      observedRelations: derivation.relations,
+      weakRelations: derivation.weak,
       unknownDependencies: derivation.unknownDependencies,
       invariants: derivation.invariants,
       acceptance: derivation.acceptance.command ?? '',
