@@ -50,6 +50,10 @@ function harness(
       const registered = listeners.get(name) ?? []
       registered.push(handler)
       listeners.set(name, registered)
+      return () => {
+        const index = registered.indexOf(handler)
+        if (index >= 0) registered.splice(index, 1)
+      }
     },
     get: (key: string) => key === 'subagents' ? { startActivation } : undefined,
   } as unknown as Context
@@ -75,6 +79,61 @@ describe('delegation options', () => {
 })
 
 describe('shared workspace execution', () => {
+  it('stops and rolls back only the selected child after its second schema rejection without running acceptance', async () => {
+    let disposed = false
+    let selectedChildId = ''
+    const child = Promise.withResolvers<{ output: readonly ContentBlock[]; stopReason: string }>()
+    const h = harness(async (spec) => {
+      selectedChildId = String(spec['childId'])
+      writeFileSync(join(h.cwd, 'partial.txt'), 'partial\n')
+      return {
+        childId: selectedChildId, result: child.promise,
+        dispose: async () => { disposed = true; child.resolve({ output: [], stopReason: 'cancelled' }) },
+      }
+    }, { maxToolArgumentErrors: 2 })
+    const command = 'node -e "require(\'node:fs\').writeFileSync(\'acceptance-ran\', \'yes\')"'
+    const declared = `Work intent: goal edit partial.txt; scope partial.txt; expected result patch; acceptance ${command}`
+    const option = h.controller.available(h.session, signals(declared))[0]!
+    let settled = false
+    const task = h.controller.spawn(h.agent, option, 'd-budget', 1, 2, new AbortController().signal,
+      'clear', declared, [], 'inline').then((value) => { settled = true; return value })
+    await Promise.resolve()
+    const event = { type: 'tool/result', data: { error: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } }
+    h.emit('session/event', { id: 'unrelated-child' }, event)
+    h.emit('session/event', { id: selectedChildId }, event)
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    expect(disposed).toBe(false)
+    h.emit('session/event', { id: selectedChildId }, event)
+    const outcome = await task
+    expect(disposed).toBe(true)
+    expect(existsSync(join(h.cwd, 'partial.txt'))).toBe(false)
+    expect(existsSync(join(h.cwd, 'acceptance-ran'))).toBe(false)
+    expect(outcome.notice).toContain('tool_argument_error_limit')
+    expect(outcome.notice).toContain('未执行')
+  })
+
+  it('allows one schema correction before a verified child result', async () => {
+    let selectedChildId = ''
+    const child = Promise.withResolvers<{ output: readonly ContentBlock[]; stopReason: string }>()
+    const h = harness(async (spec) => {
+      selectedChildId = String(spec['childId'])
+      return { childId: selectedChildId, result: child.promise, dispose: async () => {} }
+    }, { maxToolArgumentErrors: 2 })
+    const option = h.controller.available(h.session, signals())[0]!
+    const task = h.controller.spawn(h.agent, option, 'd-repair', 1, 2, new AbortController().signal,
+      'clear', intent, [], 'inline')
+    await Promise.resolve()
+    h.emit('session/event', { id: selectedChildId },
+      { type: 'tool/result', data: { error: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
+    writeFileSync(join(h.cwd, 'fixed.txt'), 'fixed\n')
+    child.resolve({ output: [{ type: 'text', text: 'corrected arguments and wrote fixed.txt' }], stopReason: 'completed' })
+    const outcome = await task
+    expect(existsSync(join(h.cwd, 'fixed.txt'))).toBe(true)
+    expect(outcome.notice).toContain('已经完成')
+  })
+
+
   it('holds completion until the child and acceptance settle, then appends one stale-read message', async () => {
     let resolveChild!: (result: { output: readonly ContentBlock[]; stopReason: string }) => void
     let specSeen: Record<string, unknown> | undefined
@@ -100,7 +159,7 @@ describe('shared workspace execution', () => {
     expect(outcome.status).toBe('completed')
     expect(done).toBe(true)
     expect(specSeen).toMatchObject({ delivery: 'caller', privateFromParent: true, cwd: h.cwd })
-    expect(String(JSON.stringify(specSeen?.['prompt']))).toContain('Already changed files: src/existing.ts')
+    expect(JSON.stringify(specSeen?.['prompt'])).toContain('Already changed files: src/existing.ts')
     expect(readFileSync(join(h.cwd, 'src', 'parser.ts'), 'utf8')).toContain('fixed')
     expect(existsSync(join(h.cwd, '.dsh-delegation'))).toBe(false)
     // The segment finishes between steps, so the notice waits for its step.

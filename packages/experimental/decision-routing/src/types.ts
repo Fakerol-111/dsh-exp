@@ -75,6 +75,8 @@ export interface DecisionDelegationConfig {
   readonly timeoutMs?: number
   /** Host-side acceptance deadline in milliseconds; defaults to 120000. */
   readonly acceptanceTimeoutMs?: number
+  /** Stop the child after this many schema-rejected tool calls; omission leaves this limit disabled. */
+  readonly maxToolArgumentErrors?: number
   /** Candidate models eligible for the declared work-intent segment. */
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */

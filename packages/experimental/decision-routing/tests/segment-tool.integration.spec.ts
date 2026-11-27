@@ -15,6 +15,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, {
   LlmAdapter,
   createUserMessage,
+  createToolResultMessage,
   type ContentBlock,
   type GenerateOptions,
   type LlmModelInfo,
@@ -120,21 +121,21 @@ interface Harness {
   readonly changedPath: string
   readonly child: PromiseWithResolvers<ChildResult>
   readonly started: PromiseWithResolvers<true>
-  readonly observed: { childCwd: string; started: boolean; childPrompt: string }
+  readonly observed: { childCwd: string; started: boolean; childPrompt: string; childSessionId: string }
 }
 
 /**
  * Boot the real Agent Loop, the plugin with the explicit tool, and a scripted
  * parent that requests one segment in its first reply.
  */
-async function setup(choice: string, acceptance = ACCEPTANCE, knownFacts = 'sub.txt is absent; the acceptance checks its existence.', options: { readonly decisionGate?: Promise<true>; readonly timeoutMs?: number; readonly failStart?: boolean; readonly routingEnabled?: boolean; readonly loopStage?: boolean } = {}): Promise<Harness> {
+async function setup(choice: string, acceptance = ACCEPTANCE, knownFacts = 'sub.txt is absent; the acceptance checks its existence.', options: { readonly decisionGate?: Promise<true>; readonly timeoutMs?: number; readonly failStart?: boolean; readonly routingEnabled?: boolean; readonly loopStage?: boolean; readonly maxToolArgumentErrors?: number } = {}): Promise<Harness> {
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-segment-'))
   activeDir = workspace
   mkdirSync(join(workspace, '.git'), { recursive: true })
   const changedPath = join(workspace, 'sub.txt')
   const child = Promise.withResolvers<ChildResult>()
   const started = Promise.withResolvers<true>()
-  const observed = { childCwd: '', started: false, childPrompt: '' }
+  const observed = { childCwd: '', started: false, childPrompt: '', childSessionId: '' }
   const adapter = new ScriptedAdapter([
     () => segmentCallChunks('call-segment', {
       goal: 'create sub.txt with one line of text',
@@ -183,11 +184,12 @@ async function setup(choice: string, acceptance = ACCEPTANCE, knownFacts = 'sub.
       if (options.failStart === true) throw new Error('worker unavailable')
       observed.childCwd = spec['cwd'] as string
       observed.started = true
+      observed.childSessionId = typeof spec['childId'] === 'string' ? spec['childId'] : 'child-1'
       observed.childPrompt = JSON.stringify(spec['prompt'])
       writeFileSync(join(observed.childCwd, 'sub.txt'), 'child\n')
       started.resolve(true)
       return {
-        childId: 'child-1',
+        childId: observed.childSessionId,
         name: 'delegate-sub1',
         result: child.promise,
         dispose: async () => {},
@@ -221,6 +223,7 @@ async function setup(choice: string, acceptance = ACCEPTANCE, knownFacts = 'sub.
       offerAfterToolBatches: 1,
       timeoutMs: 60_000,
       acceptanceTimeoutMs: 10_000,
+      ...options.maxToolArgumentErrors === undefined ? {} : { maxToolArgumentErrors: options.maxToolArgumentErrors },
       candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     },
   })
@@ -310,7 +313,7 @@ describe('explicit segment routing through the real Agent Loop', () => {
       .find(record => record.mapped?.source === 'request')!
     const start = JSON.parse(readFileSync(join(harness.workspace, '.git', 'delegation-audit.jsonl'), 'utf8').split('\n')[0]!) as Record<string, unknown>
     expect(native.requestId).toBe('segment-fixture')
-    expect(start).toMatchObject({ decisionId: native.mapped!.decisionId, parentSessionId: native.mapped!.parentSessionId, parentAgentId: 'segment-parent', childSessionId: 'child-1' })
+    expect(start).toMatchObject({ decisionId: native.mapped!.decisionId, parentSessionId: native.mapped!.parentSessionId, parentAgentId: 'segment-parent', childSessionId: harness.observed.childSessionId })
   })
 
   it('keeps the segment with the parent when the Decision says continue', async () => {
@@ -358,6 +361,37 @@ describe('explicit segment routing through the real Agent Loop', () => {
     expect(existsSync(harness.changedPath)).toBe(false)
     expect(toolResultText(harness.agent, 'request_delegation')).toContain('已回滚')
     expect(harness.adapter.requests).toHaveLength(2)
+  })
+
+  it('rejects a zero schema-error limit before creating an agent', async () => {
+    await expect(setup('continue', ACCEPTANCE, 'sub.txt is absent', { maxToolArgumentErrors: 0 }))
+      .rejects.toThrow('maxToolArgumentErrors')
+  })
+
+  it('returns the selected worker to the waiting parent after its schema rejection budget is spent', async () => {
+    const harness = await setup('delegate:flash', ACCEPTANCE, 'sub.txt is absent', { maxToolArgumentErrors: 2 })
+    send(harness.agent)
+    await harness.started.promise
+    const childSession = harness.ctx.sessions.create(brandString<SessionId>(harness.observed.childSessionId))
+    const reject = (id: string) => childSession.append('tool/result', {
+      turn: 1, step: 1,
+      message: createToolResultMessage({
+        callId: brandString<ToolCallId>(id), content: [{ type: 'text', text: 'missing old_string' }], isError: true,
+      }),
+      error: { name: 'ToolArgsError', code: 'INVALID_ARGS' },
+    }, { surfaceOp: 'append' })
+    reject('rejected-edit-1')
+    await Promise.resolve()
+    expect(harness.adapter.requests).toHaveLength(1)
+    reject('rejected-edit-2')
+    await harness.agent.whenIdle()
+    expect(harness.adapter.requests).toHaveLength(2)
+    expect(existsSync(harness.changedPath)).toBe(false)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('tool_argument_error_limit')
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('未执行')
+    const audit = readFileSync(join(harness.workspace, '.git', 'delegation-audit.jsonl'), 'utf8').trim().split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(audit.at(-1)).toMatchObject({ kind: 'delegation/failed', acceptance: false, acceptanceAttempted: false })
   })
 
   it('routes explicit work without per-step routing when the loop stage is disabled', async () => {

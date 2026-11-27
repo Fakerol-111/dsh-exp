@@ -88,6 +88,8 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 
 父 Agent 完成调查后，在首次实现编辑前通过 `request_delegation` 提名下一项有用的工作。可独立交付的说明包含 `goal`、`scope`、`known_facts`、`independence`、`expected_result` 和一条可执行的 `acceptance` 命令。父 Agent 报告依赖与未知项，由 Decision 判断适合度。这些声明会同时交给 Decision 和子 Agent，宿主不为其真实性背书。显式路由的 `task` 仅包含当前工作段目标，完整父任务和执行说明仍由父 Agent 保留。空证据会在原生调用前被拒绝。Decision 选择保留时由父 Agent 继续；选择子 Agent 时在工具调用内执行和验收，结果回到同一父 Session。请求遵守 Decision 截止时间，子 Agent 启动失败会报告为阻塞。原生审计与委派审计共享 Decision 标识及父身份，启动记录还标明子 Session。
 
+设置 `delegation.maxToolArgumentErrors: 2` 可以在工具 schema 拒绝后允许一次修复，第二次拒绝时停止。只统计选中子会话的 `ToolArgsError` / `INVALID_ARGS` 结果。宿主释放该子 Agent，等待其停止后回滚改动，并报告验收未执行。省略该字段会禁用此限制；其他会话及成功工具调用不消耗配额。审计通过 `acceptanceAttempted` 区分是否执行过验收及验收结果。
+
 ### 委派规则
 
 - 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。

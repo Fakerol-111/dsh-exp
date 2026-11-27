@@ -1023,7 +1023,7 @@ export interface Config extends CuaConfig {
 
 - `inject`: `llm`
 - `refs`: `Volatile` (`@deepseek-ai/cosmokit`)
-- `source`: [`packages/experimental/decision-routing/src/index.ts:30`](../packages/experimental/decision-routing/src/index.ts)
+- `source`: [`packages/experimental/decision-routing/src/index.ts:31`](../packages/experimental/decision-routing/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
@@ -1159,6 +1159,8 @@ export interface DecisionDelegationConfig {
   readonly timeoutMs?: number
   /** Host-side acceptance deadline in milliseconds; defaults to 120000. */
   readonly acceptanceTimeoutMs?: number
+  /** Stop the child after this many schema-rejected tool calls; omission leaves this limit disabled. */
+  readonly maxToolArgumentErrors?: number
   /** Candidate models eligible for the declared work-intent segment. */
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */

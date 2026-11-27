@@ -175,6 +175,7 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     offerAfterToolBatches: z.number().step(1).min(0),
     timeoutMs: z.number().step(1).min(1),
     acceptanceTimeoutMs: z.number().step(1).min(1),
+    maxToolArgumentErrors: z.number().step(1).min(1),
     candidates: z.array(z.object({
       id: z.string(),
       provider: z.string(),
@@ -217,6 +218,8 @@ export interface ResolvedDelegationConfig {
   readonly offerAfterToolBatches: number
   readonly timeoutMs: number
   readonly acceptanceTimeoutMs: number
+  /** Child tool-schema rejection limit; omission leaves this limit disabled. */
+  readonly maxToolArgumentErrors?: number
   readonly candidates: readonly DecisionCandidateConfig[]
   readonly auditPath: string | undefined
 }
@@ -314,7 +317,7 @@ function candidates(list: readonly DecisionCandidateConfig[]): readonly Decision
 
 /** Validate the optional delegation policy. */
 function resolveDelegation(
-  config: DecisionDelegationConfig | undefined,
+  config: Partial<DecisionDelegationConfig> | undefined,
 ): ResolvedDelegationConfig | undefined {
   if (config === undefined) return undefined
   // Schemastery materializes an omitted nested object as `{}`; that is the
@@ -342,7 +345,11 @@ function resolveDelegation(
   if (!Number.isInteger(acceptanceTimeoutMs) || acceptanceTimeoutMs <= 0) {
     throw new Error('decision-routing: delegation.acceptanceTimeoutMs must be a positive integer')
   }
-  const delegationCandidates = candidates(config.candidates)
+  const maxToolArgumentErrors = config.maxToolArgumentErrors
+  if (maxToolArgumentErrors !== undefined && (!Number.isSafeInteger(maxToolArgumentErrors) || maxToolArgumentErrors < 1)) {
+    throw new Error('decision-routing: delegation.maxToolArgumentErrors must be a positive safe integer')
+  }
+  const delegationCandidates = candidates(config.candidates ?? [])
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
   }
@@ -353,6 +360,7 @@ function resolveDelegation(
     offerAfterToolBatches,
     timeoutMs,
     acceptanceTimeoutMs,
+    ...maxToolArgumentErrors === undefined ? {} : { maxToolArgumentErrors },
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
   }

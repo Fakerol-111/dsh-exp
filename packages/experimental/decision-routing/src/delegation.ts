@@ -12,7 +12,7 @@ import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { ResolvedDelegationConfig } from './config.ts'
 import type { DecisionCandidateConfig, DecisionDelegationOutcome, DecisionIntentClarity } from './types.ts'
 import type { SessionSignals } from './signals.ts'
@@ -244,11 +244,24 @@ export class DelegationController {
     const runId = randomUUID()
     const brief = buildBrief(intent, cwd, changedFiles)
     this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
+    const childId = brandString<SessionId>(randomUUID())
+    const argumentLimit = this.config.maxToolArgumentErrors
+    const argumentStop = argumentLimit === undefined ? undefined : Promise.withResolvers<'tool_argument_errors'>()
+    let stopWatching: (() => void) | undefined
+    if (argumentLimit !== undefined && argumentStop !== undefined) {
+      let errors = 0
+      stopWatching = this.ctx.on('session/event', (child, event) => {
+        if (child.id !== childId || event.type !== 'tool/result'
+          || event.data.error?.name !== 'ToolArgsError' || event.data.error.code !== 'INVALID_ARGS') return
+        if (++errors >= argumentLimit) argumentStop.resolve('tool_argument_errors')
+      })
+    }
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
     try {
       activation = await runtime.startActivation({
         provider: this.config.provider,
         label: 'decision-work-segment',
+        childId,
         prompt: [{ type: 'text', text: brief }],
         parent: agent,
         signal: childController.signal,
@@ -259,6 +272,7 @@ export class DelegationController {
         privateFromParent: true,
       })
     } catch (error: unknown) {
+      stopWatching?.()
       this.budgets.set(session, Math.max(0, (this.budgets.get(session) ?? 1) - 1))
       this.audit({ kind: 'delegation/blocked', decisionId, turn, step, candidateId: option.candidate.id, reason: messageOf(error) })
       return this.blocked(option, 'delegation_start_failed')
@@ -279,13 +293,17 @@ export class DelegationController {
       const settled = await Promise.race([
         activation.result.then(value => ({ kind: 'result' as const, value }), (error: unknown) => ({ kind: 'error' as const, error })),
         interrupt.then(reason => ({ kind: reason })),
+        ...argumentStop === undefined ? [] : [argumentStop.promise.then(reason => ({ kind: reason }))],
       ])
       if (settled.kind === 'result') result = settled.value
       else if (settled.kind === 'error') failure = messageOf(settled.error)
-      else failure = settled.kind === 'timeout' ? '小模型执行超时' : '父请求已取消'
+      else failure = settled.kind === 'timeout' ? '小模型执行超时'
+        : settled.kind === 'tool_argument_errors' ? 'tool_argument_error_limit: repeated schema-rejected tool calls'
+          : '父请求已取消'
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
       if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+      stopWatching?.()
     }
 
     if (failure !== undefined || result?.stopReason !== 'completed') {
@@ -295,7 +313,9 @@ export class DelegationController {
     const changes = changedSet(before, after)
     let acceptanceOutput = failure ?? result?.diagnostic ?? `子 Agent 结束状态：${result?.stopReason ?? 'unknown'}`
     let passed = false
+    let acceptanceAttempted = false
     if (failure === undefined && result?.stopReason === 'completed') {
+      acceptanceAttempted = true
       const acceptance = await runAcceptance(intent.acceptance, cwd, this.config.acceptanceTimeoutMs)
       passed = acceptance.passed
       acceptanceOutput = acceptance.output
@@ -306,7 +326,7 @@ export class DelegationController {
     const files = changes.map(change => change.path)
     const message = passed
       ? completionMessage(intent.acceptance, changes, result?.output ?? [])
-      : failureMessage(intent.acceptance, changes, acceptanceOutput)
+      : failureMessage(intent.acceptance, changes, acceptanceOutput, acceptanceAttempted)
     if (deliver === 'notice' && !this.disposedAgents.has(agent)) {
       this.queueNotice(session, {
         turn,
@@ -315,7 +335,7 @@ export class DelegationController {
         message: createDeveloperMessage({ source: { kind: 'decision-delegation' }, content: [{ type: 'text', text: message }] }),
       })
     }
-    this.audit({ kind: passed ? 'delegation/completed' : 'delegation/failed', decisionId, turn, step, candidateId: option.candidate.id, runId, waitMs: elapsedMs, files, acceptance: passed })
+    this.audit({ kind: passed ? 'delegation/completed' : 'delegation/failed', decisionId, turn, step, candidateId: option.candidate.id, runId, waitMs: elapsedMs, files, acceptance: passed, acceptanceAttempted, ...failure === undefined ? {} : { failure } })
     return {
       status: 'completed', candidateId: option.candidate.id,
       provider: option.candidate.provider, model: option.candidate.model, waitMs: elapsedMs,
@@ -473,11 +493,11 @@ function completionMessage(
   ].join('\n')
 }
 
-function failureMessage(command: string, changes: readonly { path: string }[], output: string): string {
+function failureMessage(command: string, changes: readonly { path: string }[], output: string, attempted: boolean): string {
   const paths = changes.map(change => change.path).join(', ') || '<无>'
   return [
     `你声明的那段工作没有做成，已回滚本次改动（${paths}）。`,
-    `验收：${command} → 未通过 + ${output.slice(-800) || '<无输出>'}`,
+    `验收：${command} → ${attempted ? '未通过' : '未执行'} + ${output.slice(-800) || '<无输出>'}`,
     '现在由你自己来完成这段工作。',
   ].join('\n')
 }
