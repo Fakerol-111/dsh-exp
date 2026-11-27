@@ -218,6 +218,24 @@ describe('candidate derivation from observed evidence', () => {
     expect(derivation.acceptance.command).toBe(CHECK)
   })
 
+  it('does not label a scope file as unread when it was read before the recent window', () => {
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(9, CHECK, 0, 1)]
+    const derivation = derive(facts, { step: 9 })
+    expect(derivation.kind).toBe('proposed')
+    if (derivation.kind !== 'proposed') return
+    expect(derivation.unknownDependencies.join(' ')).not.toContain('Request.ts')
+    expect(derivation.unknownDependencies.join(' ')).not.toContain('Response.ts')
+  })
+
+  it('keeps a search-only file out of the scope', () => {
+    const facts = [
+      readFact(1, 'src/fetch/Request.ts'),
+      { kind: 'search' as const, turn: 1, step: 1, toolCallId: 'grep-1', path: 'src/fetch/Response.ts', pattern: 'AbortError' },
+      checkFact(1, CHECK, 0, 1),
+    ]
+    expect(derive(facts)).toEqual({ kind: 'suppressed', reason: 'no_related_cluster' })
+  })
+
   it('needs more than one located file', () => {
     expect(derive([readFact(1, 'src/fetch/Request.ts'), checkFact(1, CHECK, 0, 1)]))
       .toEqual({ kind: 'suppressed', reason: 'evidence_too_thin' })

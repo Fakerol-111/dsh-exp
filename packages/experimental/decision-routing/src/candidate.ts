@@ -514,7 +514,11 @@ export function clusterFor(input: {
   readonly changed: (path: string) => boolean
 }): CandidateCluster | { readonly reason: string } {
   const profile = readProfile(input.facts)
-  const graph = sourceGraph(input.cwd, input.located)
+  // A file the parent only found through a search is evidence, not scope: it
+  // joins a candidate only after the parent has actually read it.
+  const readPaths = new Set(input.facts.filter(fact => fact.kind === 'read' && fact.path !== undefined)
+    .map(fact => fact.path as string))
+  const graph = sourceGraph(input.cwd, input.located.filter(path => readPaths.has(path)))
   const pool = new Set(graph.components.flat())
   const anchor = [...pool]
     .filter(path => (profile.get(path)?.count ?? 0) > 0)
@@ -581,7 +585,11 @@ export function buildCandidate(input: {
   const window = input.facts.filter(fact => fact.turn === input.turn
     && fact.step <= input.step
     && fact.step > input.step - input.windowSteps)
-  const readPaths = new Set(window.filter(fact => fact.kind === 'read').map(fact => fact.path))
+  // "Read" is judged over the whole turn: a file read long before the check is
+  // still read, and labeling it unread would misstate the evidence.
+  const readPaths = new Set(input.facts
+    .filter(fact => fact.kind === 'read' && fact.turn === input.turn && fact.step <= input.step)
+    .map(fact => fact.path))
   const searchedOnly = scope.filter(path => !readPaths.has(path))
   const unrelatedRead = input.located.filter(path => !scope.includes(path) && readPaths.has(path)).slice(0, 3)
   const outsideHits = input.located.filter(path => !scope.includes(path) && !readPaths.has(path)).slice(0, 3)
