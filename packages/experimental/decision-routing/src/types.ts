@@ -61,6 +61,28 @@ export type DecisionSuggestion =
     readonly reason: string
   }
 
+/**
+ * Failed-attempt recovery for one logical work segment.
+ *
+ * A logical task keeps its goal, workspace, verification command, and total
+ * budget while individual execution attempts are replaceable: when the first
+ * child session ends without a verified result, the host settles it, captures
+ * the site it left on disk, and may start one new child session from a compact
+ * recovery pack instead of rolling the whole segment back.
+ */
+export interface DecisionRecoveryConfig {
+  /** Whether a failed attempt may be followed by one new child session; defaults to false. */
+  readonly enabled?: boolean
+  /** Execution attempts one logical task may run, including the first; defaults to 2. */
+  readonly maxAttempts?: number
+  /** Tokens the whole chain may spend, summed from child-reported usage; absent leaves it uncapped. */
+  readonly totalTokenBudget?: number
+  /** Wall-clock ceiling for the whole chain, first attempt included; defaults to attempts × timeoutMs. */
+  readonly totalTimeoutMs?: number
+  /** Directory receiving site patches and recovery packs; defaults to the delegation audit file's directory. */
+  readonly artifactDir?: string
+}
+
 /** One candidate model eligible to execute a declared work-intent segment. */
 export interface DecisionDelegationConfig {
   /** Whether delegation suggestions are reported or executed. */
@@ -81,6 +103,8 @@ export interface DecisionDelegationConfig {
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */
   readonly auditPath?: string
+  /** Failed-attempt recovery policy; absent keeps the single-attempt behavior. */
+  readonly recovery?: DecisionRecoveryConfig
   /** Host-derived candidate segments; absent leaves the parent as the only nominator. */
   readonly candidateGeneration?: DecisionCandidateGenerationConfig
 }
@@ -119,6 +143,13 @@ export interface DecisionSegmentCandidateState {
   /** Which fields the algorithm proposed, the parent corrected, or the host defaulted. */
   readonly fieldSources: Readonly<Record<string, CandidateFieldSource>>
 }
+
+/** What the host does with a captured site after an attempt ends unverified. */
+export type DecisionRecoveryAction =
+  /** One new child session continues from the captured site. */
+  | 'recovered'
+  /** The parent takes the work back and the chain's changes are rolled back. */
+  | 'returned'
 
 /** What one loop Decision did with the currently declared work segment. */
 export interface DecisionDelegationOutcome {

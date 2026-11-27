@@ -9,6 +9,7 @@
  * @module @deepseek-ai/dsh-decision-routing/config
  */
 
+import { dirname } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
 import type {
@@ -16,6 +17,7 @@ import type {
   DecisionCandidateGenerationConfig,
   DecisionDelegationConfig,
   DecisionMode,
+  DecisionRecoveryConfig,
 } from './types.ts'
 
 /**
@@ -193,6 +195,13 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       requireFailingCheck: z.boolean(),
       auditPath: z.string(),
     }),
+    recovery: z.object({
+      enabled: z.boolean(),
+      maxAttempts: z.number().step(1).min(1),
+      totalTokenBudget: z.number().step(1).min(1),
+      totalTimeoutMs: z.number().step(1).min(1),
+      artifactDir: z.string(),
+    }),
   }) as unknown as z<DecisionDelegationConfig>,
 })
 
@@ -233,6 +242,8 @@ export interface ResolvedDelegationConfig {
   readonly auditPath: string | undefined
   /** Host-derived candidate policy; `enabled: false` leaves the parent the only nominator. */
   readonly candidateGeneration: ResolvedCandidateConfig
+  /** Resolved failed-attempt recovery; `enabled: false` keeps the single-attempt behavior. */
+  readonly recovery: ResolvedRecoveryConfig
 }
 
 /**
@@ -246,6 +257,19 @@ export interface ResolvedCandidateConfig {
   readonly maxProposals: number
   readonly requireFailingCheck: boolean
   readonly auditPath: string | undefined
+}
+
+/** Validated failed-attempt recovery policy. */
+export interface ResolvedRecoveryConfig {
+  readonly enabled: boolean
+  /** Attempts one logical task may run, including the first. */
+  readonly maxAttempts: number
+  /** Shared token ceiling across attempts; absent leaves the chain uncapped. */
+  readonly totalTokenBudget: number | undefined
+  /** Shared wall-clock ceiling across attempts. */
+  readonly totalTimeoutMs: number
+  /** Directory receiving site patches and recovery packs; absent writes none. */
+  readonly artifactDir: string | undefined
 }
 
 /** Validated switch limits with defaults applied. */
@@ -403,6 +427,7 @@ function resolveDelegation(
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
   }
+  const auditPath = config.auditPath?.trim() || undefined
   return {
     mode,
     provider,
@@ -412,9 +437,48 @@ function resolveDelegation(
     acceptanceTimeoutMs,
     ...maxToolArgumentErrors === undefined ? {} : { maxToolArgumentErrors },
     candidates: delegationCandidates,
-    auditPath: config.auditPath?.trim() || undefined,
+    auditPath,
     candidateGeneration: resolveCandidateGeneration(config.candidateGeneration),
+    recovery: resolveRecovery(config.recovery, timeoutMs, auditPath),
   }
+}
+
+/**
+ * Validate the failed-attempt recovery policy. Recovery is opt-in: an absent
+ * block, or `enabled: false`, keeps the single-attempt rollback behavior.
+ * @param config - recovery block from the Loader, when supplied.
+ * @param attemptTimeoutMs - per-attempt child deadline the chain budget defaults from.
+ * @param auditPath - delegation audit file whose directory receives artifacts by default.
+ * @returns the resolved policy, always present.
+ */
+function resolveRecovery(
+  config: DecisionRecoveryConfig | undefined,
+  attemptTimeoutMs: number,
+  auditPath: string | undefined,
+): ResolvedRecoveryConfig {
+  const disabled: ResolvedRecoveryConfig = {
+    enabled: false,
+    maxAttempts: 1,
+    totalTokenBudget: undefined,
+    totalTimeoutMs: attemptTimeoutMs,
+    artifactDir: undefined,
+  }
+  if (config === undefined || config.enabled !== true) return disabled
+  const maxAttempts = nonNegativeInteger('delegation.recovery.maxAttempts', config.maxAttempts ?? 2)
+  if (maxAttempts < 2) {
+    throw new Error('decision-routing: delegation.recovery.maxAttempts must be at least 2 when recovery is enabled')
+  }
+  const totalTokenBudget = config.totalTokenBudget
+  if (totalTokenBudget !== undefined && (!Number.isInteger(totalTokenBudget) || totalTokenBudget <= 0)) {
+    throw new Error('decision-routing: delegation.recovery.totalTokenBudget must be a positive integer')
+  }
+  const totalTimeoutMs = config.totalTimeoutMs ?? attemptTimeoutMs * maxAttempts
+  if (!Number.isInteger(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    throw new Error('decision-routing: delegation.recovery.totalTimeoutMs must be a positive integer')
+  }
+  const artifactDir = config.artifactDir?.trim()
+    || (auditPath === undefined ? undefined : dirname(auditPath))
+  return { enabled: true, maxAttempts, totalTokenBudget, totalTimeoutMs, artifactDir }
 }
 
 /**

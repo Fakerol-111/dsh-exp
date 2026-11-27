@@ -12,8 +12,20 @@ import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ResolvedDelegationConfig } from './config.ts'
+import {
+  buildSitePatch,
+  describeFile,
+  observeAttempt,
+  renderRecoveryPack,
+  siteIsSafe,
+  type AttemptObservation,
+  type ChainBudget,
+  type SiteChange,
+  type SiteFacts,
+  type AttemptTermination,
+} from './recovery.ts'
 import type { DecisionCandidateConfig, DecisionDelegationOutcome, DecisionIntentClarity } from './types.ts'
 import type { SessionSignals } from './signals.ts'
 
@@ -50,10 +62,73 @@ interface FileState {
 
 type FileSnapshot = ReadonlyMap<string, FileState>
 
+/** One child activation's captured result. */
+interface ActivationOutcome {
+  readonly output: readonly ContentBlock[]
+  readonly stopReason: string
+  readonly diagnostic?: string
+}
+
+/** What one execution attempt left the host able to observe. */
+interface AttemptRecord {
+  readonly attemptId: string
+  readonly childId?: string
+  readonly stopReason: string
+  readonly failure?: string
+  readonly waitMs: number
+  readonly acceptance: { readonly command: string; readonly passed: boolean; readonly output: string }
+  /** Whether the host ran the acceptance command for this attempt. */
+  readonly acceptanceAttempted: boolean
+  readonly passed: boolean
+  readonly termination: AttemptTermination
+  readonly observation: AttemptObservation
+  /** Files this attempt changed, relative to the tree it started from. */
+  readonly changes: readonly FileChange[]
+  /** Files the logical task changed so far, relative to the segment's starting tree. */
+  readonly chainChanges: readonly FileChange[]
+  readonly output: readonly ContentBlock[]
+  /** The subagent runtime refused to start this attempt. */
+  readonly startFailed?: true
+}
+
 /** Declared segment text and the host-executed acceptance command. */
 export interface WorkIntent {
   readonly text: string
   readonly acceptance: string
+}
+
+/** Facts one failed attempt submits to the Decision before a replacement may start. */
+export interface RecoveryAsk {
+  readonly session: Session
+  readonly logicalTaskId: string
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly option: DelegationOption
+  readonly intent: WorkIntent
+  readonly site: SiteFacts
+  readonly budget: ChainBudget
+  /** Parent step cancellation; an aborted ask returns no usable answer. */
+  readonly signal: AbortSignal
+}
+
+/** What the Decision chose to do with one captured site. */
+export interface RecoveryAskResult {
+  /**
+   * `delegate` starts one replacement session from the pack; `continue` returns
+   * the work to the parent; `unavailable` records a host fault fallback.
+   */
+  readonly kind: 'delegate' | 'continue' | 'unavailable'
+  readonly decisionId?: string
+  readonly reason?: string
+}
+
+/**
+ * Ask the native Decision whether one captured site is worth continuing in a
+ * new child session. The service supplies this port because it owns the
+ * Decision client; the delegation controller never decides by itself.
+ */
+export interface RecoveryPort {
+  ask(input: RecoveryAsk): Promise<RecoveryAskResult>
 }
 
 /**
@@ -206,6 +281,13 @@ export class DelegationController {
 
   /**
    * Suspend the parent step until the selected segment has finished and passed acceptance.
+   *
+   * One logical task owns the goal, the starting tree, the acceptance command,
+   * and the total budget. Execution attempts inside it are replaceable: when an
+   * attempt ends unverified and the host can account for its side effects, the
+   * captured site may be handed to one new child session instead of rolling the
+   * whole segment back. Without a recovery policy, or without a `recoveryPort`,
+   * the behavior is the single-attempt rollback it always was.
    * @param agent - parent Agent whose step is suspended.
    * @param option - the selected candidate.
    * @param decisionId - native Decision id recorded in the audit line.
@@ -216,6 +298,7 @@ export class DelegationController {
    * @param intentText - assistant text that declared the work intent.
    * @param changedFiles - paths already changed before this segment started.
    * @param deliver - queue one notice or return the settlement inside the calling tool.
+   * @param recoveryPort - native Decision port; absent keeps single-attempt behavior.
    * @returns the outcome the parent records for this step.
    */
   async spawn(
@@ -229,6 +312,7 @@ export class DelegationController {
     intentText = '',
     changedFiles: readonly string[] = [],
     deliver: 'notice' | 'inline' = 'notice',
+    recoveryPort?: RecoveryPort,
   ): Promise<DecisionDelegationOutcome & { readonly notice?: string }> {
     const session = agent.session
     const intent = parseWorkIntent(intentText)
@@ -239,11 +323,184 @@ export class DelegationController {
 
     const cwd = resolve(session.header.cwd ?? process.cwd())
     const before = snapshot(cwd)
-    const childController = new AbortController()
-    const started = performance.now()
-    const runId = randomUUID()
-    const brief = buildBrief(intent, cwd, changedFiles)
+    const logicalTaskId = `lt-${randomUUID()}`
+    const policy = this.config.recovery
+    const chainStarted = performance.now()
+    // One logical task spends one delegation of the per-task quota; a
+    // replacement attempt is part of that task, not a second delegation.
     this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
+
+    const attempts: AttemptRecord[] = []
+    let prompt: string | undefined
+    let site: SiteFacts | undefined
+    let passed = false
+    let failure: string | undefined
+    while (true) {
+      const attemptNumber = attempts.length + 1
+      const attemptBefore = snapshot(cwd)
+      const outcome = await this.runAttempt({
+        runtime,
+        agent,
+        option,
+        cwd,
+        prompt: prompt ?? buildBrief(intent, cwd, changedFiles),
+        acceptance: intent.acceptance,
+        attemptBefore,
+        before,
+        timeoutMs: Math.min(
+          this.config.timeoutMs,
+          Math.max(1, policy.totalTimeoutMs - Math.round(performance.now() - chainStarted)),
+        ),
+        signal,
+        decisionId,
+        turn,
+        step,
+        logicalTaskId,
+        attemptNumber,
+        ...intentClarity === undefined ? {} : { intentClarity },
+      })
+      attempts.push(outcome)
+      if (outcome.startFailed === true) {
+        this.budgets.set(session, Math.max(0, (this.budgets.get(session) ?? 1) - 1))
+        this.audit({ kind: 'delegation/blocked', decisionId, turn, step, candidateId: option.candidate.id, reason: outcome.failure ?? 'start_failed' })
+        return this.blocked(option, 'delegation_start_failed')
+      }
+      if (outcome.passed) {
+        passed = true
+        break
+      }
+      const captured = this.captureSite({
+        cwd, before, intent, logicalTaskId, outcome, attemptNumber, turn, step, decisionId,
+      })
+      site = captured
+      const spentTokens = attempts.reduce((sum, attempt) => sum + attempt.observation.usage.totalTokens, 0)
+      const requests = attempts.reduce((sum, attempt) => sum + attempt.observation.usage.requests, 0)
+      const budget: ChainBudget = {
+        attempt: attemptNumber,
+        maxAttempts: policy.maxAttempts,
+        spentTokens,
+        totalTokenBudget: policy.totalTokenBudget,
+        spentMs: Math.round(performance.now() - chainStarted),
+        totalTimeoutMs: policy.totalTimeoutMs,
+        requests,
+      }
+      const refusal = this.recoveryRefusal({
+        enabled: recoveryPort !== undefined && policy.enabled,
+        outcome, budget, signal, chainStarted,
+      })
+      if (refusal !== undefined) {
+        failure = refusal
+        this.audit({
+          kind: 'recovery/refused', decisionId, turn, step, logicalTaskId,
+          logicalTaskAttempt: attemptNumber, reason: refusal,
+        })
+        break
+      }
+      if (recoveryPort === undefined) {
+        failure = 'recovery_disabled'
+        break
+      }
+      const answer = await recoveryPort.ask({
+        session, logicalTaskId, attempt: attemptNumber, maxAttempts: policy.maxAttempts,
+        option, intent, site: captured, budget, signal,
+      })
+      this.audit({
+        kind: 'recovery/decision', decisionId: answer.decisionId, turn, step, logicalTaskId,
+        logicalTaskAttempt: attemptNumber, choice: answer.kind,
+        ...answer.reason === undefined ? {} : { reason: answer.reason },
+      })
+      if (answer.kind !== 'delegate') {
+        failure = answer.kind === 'unavailable' ? `decision_unavailable:${answer.reason ?? 'unknown'}` : 'decision_continue'
+        break
+      }
+      prompt = renderRecoveryPack(captured, budget)
+      this.writePack(captured, prompt, logicalTaskId, attemptNumber)
+      this.audit({
+        kind: 'recovery/start', decisionId: answer.decisionId, turn, step, logicalTaskId,
+        logicalTaskAttempt: attemptNumber + 1, patchSha256: captured.patchSha256,
+      })
+    }
+
+    const last = attempts.at(-1)
+    if (last === undefined) return this.blocked(option, 'delegation_start_failed')
+    const elapsedMs = Math.max(0, Math.round(performance.now() - chainStarted))
+    const finalChanges = changedSet(before, snapshot(cwd))
+    if (!passed) rollback(cwd, before, finalChanges)
+    const files = passed ? finalChanges.map(change => change.path) : []
+    const message = passed
+      ? chainCompletionMessage(intent.acceptance, attempts, finalChanges)
+      : chainFailureMessage(intent.acceptance, attempts, failure ?? 'chain_failed', last.acceptance.output)
+    if (deliver === 'notice' && !this.disposedAgents.has(agent)) {
+      this.queueNotice(session, {
+        turn,
+        step,
+        agent,
+        message: createDeveloperMessage({ source: { kind: 'decision-delegation' }, content: [{ type: 'text', text: message }] }),
+      })
+    }
+    this.audit({
+      kind: passed ? 'delegation/completed' : 'delegation/failed',
+      decisionId, turn, step, candidateId: option.candidate.id, logicalTaskId,
+      parentAgentId: agent.id, parentSessionId: session.id,
+      attempts: attempts.map(attempt => ({
+        attemptId: attempt.attemptId,
+        childId: attempt.childId ?? 'unknown',
+        stopReason: attempt.stopReason,
+        passed: attempt.passed,
+        acceptanceAttempted: attempt.acceptanceAttempted,
+        tokens: attempt.observation.usage.totalTokens,
+        requests: attempt.observation.usage.requests,
+        waitMs: attempt.waitMs,
+        ...attempt.failure === undefined ? {} : { failure: attempt.failure },
+      })),
+      sitePatchSha256: site?.patchSha256,
+      waitMs: elapsedMs,
+      files,
+      acceptance: passed,
+      acceptanceAttempted: last.acceptanceAttempted,
+      ...passed ? {} : { reason: failure },
+    })
+    return {
+      status: 'completed', candidateId: option.candidate.id,
+      provider: option.candidate.provider, model: option.candidate.model, waitMs: elapsedMs,
+      ...passed ? {} : { reason: 'delegated_segment_failed' },
+      ...deliver === 'inline' ? { notice: message } : {},
+    }
+  }
+
+  /**
+   * Run one execution attempt in its own child session and settle it.
+   *
+   * The host holds the parent request throughout. The child is disposed before
+   * the host reads the workspace unless it ended by itself, so one writer at a
+   * time is guaranteed and the snapshot the host takes is the site a
+   * replacement would inherit.
+   */
+  private async runAttempt(args: {
+    readonly runtime: SubagentRuntimePort
+    readonly agent: Agent
+    readonly option: DelegationOption
+    readonly cwd: string
+    readonly prompt: string
+    readonly acceptance: string
+    readonly attemptBefore: FileSnapshot
+    readonly before: FileSnapshot
+    readonly timeoutMs: number
+    readonly signal: AbortSignal
+    readonly decisionId: string
+    readonly turn: number
+    readonly step: number
+    readonly logicalTaskId: string
+    readonly attemptNumber: number
+    readonly intentClarity?: DecisionIntentClarity
+  }): Promise<AttemptRecord> {
+    const started = performance.now()
+    const childController = new AbortController()
+    const onParentAbort = (): void => { childController.abort() }
+    args.signal.addEventListener('abort', onParentAbort, { once: true })
+    // A reserved id lets the host follow this exact child's committed events,
+    // and lets the tool-schema rejection limit stop it before it spends the
+    // segment's remaining budget on repeated malformed calls.
     const childId = brandString<SessionId>(randomUUID())
     const argumentLimit = this.config.maxToolArgumentErrors
     const argumentStop = argumentLimit === undefined ? undefined : Promise.withResolvers<'tool_argument_errors'>()
@@ -258,36 +515,53 @@ export class DelegationController {
     }
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
     try {
-      activation = await runtime.startActivation({
+      activation = await args.runtime.startActivation({
         provider: this.config.provider,
         label: 'decision-work-segment',
         childId,
-        prompt: [{ type: 'text', text: brief }],
-        parent: agent,
+        prompt: [{ type: 'text', text: args.prompt }],
+        parent: args.agent,
         signal: childController.signal,
-        agentOptions: selectionOf(option.candidate),
-        cwd,
+        agentOptions: selectionOf(args.option.candidate),
+        cwd: args.cwd,
         maxDepth: 1,
         delivery: 'caller',
         privateFromParent: true,
       })
     } catch (error: unknown) {
       stopWatching?.()
-      this.budgets.set(session, Math.max(0, (this.budgets.get(session) ?? 1) - 1))
-      this.audit({ kind: 'delegation/blocked', decisionId, turn, step, candidateId: option.candidate.id, reason: messageOf(error) })
-      return this.blocked(option, 'delegation_start_failed')
+      args.signal.removeEventListener('abort', onParentAbort)
+      return {
+        attemptId: `at-${randomUUID()}`, stopReason: 'start_failed', failure: messageOf(error),
+        waitMs: Math.max(0, Math.round(performance.now() - started)),
+        acceptance: { command: args.acceptance, passed: false, output: '' },
+        passed: false, acceptanceAttempted: false, termination: 'error', observation: observeAttempt(undefined),
+        changes: [], chainChanges: [], output: [], startFailed: true,
+      }
     }
-
-    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, parentAgentId: agent.id, parentSessionId: session.id, childSessionId: activation.childId, ...intentClarity === undefined ? {} : { intentClarity } })
-    let timeout: NodeJS.Timeout | undefined
-    let onAbort: (() => void) | undefined
-    const interrupt = new Promise<'timeout' | 'cancelled'>((resolveInterrupt) => {
-      timeout = setTimeout(() => { resolveInterrupt('timeout') }, this.config.timeoutMs)
-      onAbort = () => { resolveInterrupt('cancelled') }
-      signal.addEventListener('abort', onAbort, { once: true })
-      if (signal.aborted) resolveInterrupt('cancelled')
+    this.audit({
+      kind: 'delegation/start',
+      decisionId: args.decisionId,
+      turn: args.turn,
+      step: args.step,
+      candidateId: args.option.candidate.id,
+      logicalTaskId: args.logicalTaskId,
+      logicalTaskAttempt: args.attemptNumber,
+      parentAgentId: args.agent.id,
+      parentSessionId: args.agent.session.id,
+      childSessionId: activation.childId,
+      ...args.intentClarity === undefined ? {} : { intentClarity: args.intentClarity },
     })
-    let result: Awaited<typeof activation.result> | undefined
+    const observer = new ChildObserver(this.ctx, activation.childId)
+    observer.start()
+    let timeout: NodeJS.Timeout | undefined
+    let interruptReason: 'timeout' | 'cancelled' | 'tool_argument_errors' | undefined
+    const interrupt = new Promise<'timeout' | 'cancelled' | 'tool_argument_errors'>((resolveInterrupt) => {
+      timeout = setTimeout(() => { resolveInterrupt('timeout') }, args.timeoutMs)
+      childController.signal.addEventListener('abort', () => { resolveInterrupt('cancelled') }, { once: true })
+      if (childController.signal.aborted) resolveInterrupt('cancelled')
+    })
+    let result: ActivationOutcome | undefined
     let failure: string | undefined
     try {
       const settled = await Promise.race([
@@ -297,50 +571,171 @@ export class DelegationController {
       ])
       if (settled.kind === 'result') result = settled.value
       else if (settled.kind === 'error') failure = messageOf(settled.error)
-      else failure = settled.kind === 'timeout' ? '小模型执行超时'
-        : settled.kind === 'tool_argument_errors' ? 'tool_argument_error_limit: repeated schema-rejected tool calls'
-          : '父请求已取消'
+      else {
+        interruptReason = settled.kind
+        failure = settled.kind === 'timeout' ? '小模型执行超时'
+          : settled.kind === 'tool_argument_errors' ? 'tool_argument_error_limit: repeated schema-rejected tool calls'
+            : '父请求已取消'
+      }
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
-      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+      args.signal.removeEventListener('abort', onParentAbort)
       stopWatching?.()
     }
-
     if (failure !== undefined || result?.stopReason !== 'completed') {
       try { await activation.dispose() } catch (error: unknown) { failure = `${failure ?? result?.stopReason}: ${messageOf(error)}` }
     }
-    const after = snapshot(cwd)
-    const changes = changedSet(before, after)
-    let acceptanceOutput = failure ?? result?.diagnostic ?? `子 Agent 结束状态：${result?.stopReason ?? 'unknown'}`
+    const events = observer.stop()
+    const observation = observeAttempt(events)
+    const after = snapshot(args.cwd)
+    const changes = changedSet(args.attemptBefore, after)
+    const chainChanges = changedSet(args.before, after)
+    let acceptance = { command: args.acceptance, passed: false, output: failure ?? result?.diagnostic ?? `子 Agent 结束状态：${result?.stopReason ?? 'unknown'}` }
     let passed = false
     let acceptanceAttempted = false
     if (failure === undefined && result?.stopReason === 'completed') {
       acceptanceAttempted = true
-      const acceptance = await runAcceptance(intent.acceptance, cwd, this.config.acceptanceTimeoutMs)
-      passed = acceptance.passed
-      acceptanceOutput = acceptance.output
+      const checked = await runAcceptance(args.acceptance, args.cwd, this.config.acceptanceTimeoutMs)
+      acceptance = { command: args.acceptance, passed: checked.passed, output: checked.output }
+      passed = checked.passed
     }
-    if (!passed) rollback(cwd, before, changes)
-
-    const elapsedMs = Math.max(0, Math.round(performance.now() - started))
-    const files = changes.map(change => change.path)
-    const message = passed
-      ? completionMessage(intent.acceptance, changes, result?.output ?? [])
-      : failureMessage(intent.acceptance, changes, acceptanceOutput, acceptanceAttempted)
-    if (deliver === 'notice' && !this.disposedAgents.has(agent)) {
-      this.queueNotice(session, {
-        turn,
-        step,
-        agent,
-        message: createDeveloperMessage({ source: { kind: 'decision-delegation' }, content: [{ type: 'text', text: message }] }),
-      })
-    }
-    this.audit({ kind: passed ? 'delegation/completed' : 'delegation/failed', decisionId, turn, step, candidateId: option.candidate.id, runId, waitMs: elapsedMs, files, acceptance: passed, acceptanceAttempted, ...failure === undefined ? {} : { failure } })
+    const stopReason = result?.stopReason ?? 'unknown'
+    const termination: AttemptTermination = interruptReason === 'timeout'
+      ? 'timeout'
+      : interruptReason === 'cancelled'
+        ? 'cancelled'
+        : interruptReason === 'tool_argument_errors'
+          ? 'error'
+          : stopReason === 'MALFORMED_RESPONSE'
+            ? 'malformed_response'
+            : stopReason === 'completed'
+              ? 'verification_failed'
+              : 'error'
     return {
-      status: 'completed', candidateId: option.candidate.id,
-      provider: option.candidate.provider, model: option.candidate.model, waitMs: elapsedMs,
-      ...passed ? {} : { reason: 'delegated_segment_failed' },
-      ...deliver === 'inline' ? { notice: message } : {},
+      attemptId: `at-${randomUUID()}`,
+      childId: activation.childId,
+      stopReason,
+      ...failure === undefined ? {} : { failure },
+      waitMs: Math.max(0, Math.round(performance.now() - started)),
+      acceptance,
+      acceptanceAttempted,
+      passed,
+      termination,
+      observation,
+      changes,
+      chainChanges,
+      output: result?.output ?? [],
+    }
+  }
+
+  /** Build, archive, and audit the site one unverified attempt left on disk. */
+  private captureSite(args: {
+    readonly cwd: string
+    readonly before: FileSnapshot
+    readonly intent: WorkIntent
+    readonly logicalTaskId: string
+    readonly outcome: AttemptRecord
+    readonly attemptNumber: number
+    readonly turn: number
+    readonly step: number
+    readonly decisionId: string
+  }): SiteFacts {
+    const changes: SiteChange[] = args.outcome.chainChanges.map(change => ({
+      path: change.path,
+      before: change.before === undefined ? undefined : change.before.content.toString('utf8'),
+      after: change.after === undefined ? undefined : change.after.content.toString('utf8'),
+    }))
+    const { patch, sha256 } = buildSitePatch(changes)
+    const files = changes.map(change => describeFile(change.path, change.before, change.after))
+    const patchPath = this.archivePatch(args.logicalTaskId, args.outcome, patch)
+    const changed = files.map(file => file.path)
+    const site: SiteFacts = {
+      logicalTaskId: args.logicalTaskId,
+      attemptId: args.outcome.attemptId,
+      attempt: args.attemptNumber,
+      ...args.outcome.childId === undefined ? {} : { childId: args.outcome.childId },
+      termination: args.outcome.termination,
+      stopReason: args.outcome.stopReason,
+      tools: args.outcome.observation.tools,
+      unpaired: args.outcome.observation.unpaired,
+      backgroundJobs: args.outcome.observation.backgroundJobs,
+      usage: args.outcome.observation.usage,
+      files,
+      patch,
+      patchSha256: sha256,
+      ...patchPath === undefined ? {} : { patchPath },
+      acceptance: {
+        command: args.outcome.acceptance.command,
+        passed: args.outcome.acceptance.passed,
+        output: args.outcome.acceptance.output.slice(-800),
+      },
+      verified: args.outcome.acceptance.passed ? [`acceptance ${args.outcome.acceptance.command}`] : [],
+      unverified: changed.slice(0, 8),
+      remaining: [args.intent.text, `acceptance: ${args.intent.acceptance}`],
+      finalText: args.outcome.observation.finalText,
+    }
+    this.audit({
+      kind: 'recovery/site', decisionId: args.decisionId, turn: args.turn, step: args.step,
+      logicalTaskId: args.logicalTaskId, attemptId: site.attemptId, childId: site.childId,
+      termination: site.termination, stopReason: site.stopReason,
+      patchSha256: sha256, patchBytes: patch.length,
+      files: files.map(file => file.path), toolCalls: site.tools.length,
+      toolErrors: site.tools.filter(tool => tool.status === 'error').length,
+      unpaired: site.unpaired, backgroundJobs: site.backgroundJobs,
+      tokens: site.usage.totalTokens, requests: site.usage.requests,
+      acceptance: site.acceptance.passed,
+    })
+    return site
+  }
+
+  /** Whether one captured site may not be continued, and why. */
+  private recoveryRefusal(args: {
+    readonly enabled: boolean
+    readonly outcome: AttemptRecord
+    readonly budget: ChainBudget
+    readonly signal: AbortSignal
+    readonly chainStarted: number
+  }): string | undefined {
+    if (!args.enabled) return 'recovery_disabled'
+    if (args.outcome.startFailed === true) return 'attempt_start_failed'
+    if (args.signal.aborted) return 'parent_cancelled'
+    if (args.budget.attempt >= args.budget.maxAttempts) return 'attempts_exhausted'
+    if (performance.now() - args.chainStarted >= args.budget.totalTimeoutMs) return 'chain_timeout'
+    const safety = siteIsSafe(args.outcome.observation)
+    if (!safety.safe) return safety.reason
+    if (args.budget.totalTokenBudget !== undefined) {
+      if (!args.outcome.observation.available) return 'usage_unknown'
+      if (args.budget.spentTokens >= args.budget.totalTokenBudget) return 'token_budget_exhausted'
+    }
+    return undefined
+  }
+
+  /** Archive one site patch under the configured artifact directory. */
+  private archivePatch(logicalTaskId: string, outcome: AttemptRecord, patch: string): string | undefined {
+    const root = this.config.recovery.artifactDir
+    if (root === undefined) return undefined
+    try {
+      const dir = join(root, logicalTaskId)
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, `attempt-${outcome.attemptId}.patch`)
+      writeFileSync(path, patch)
+      return path
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Archive the exact recovery pack one replacement session received. */
+  private writePack(site: SiteFacts, pack: string, logicalTaskId: string, attempt: number): void {
+    const root = this.config.recovery.artifactDir
+    if (root === undefined) return
+    try {
+      const dir = join(root, logicalTaskId)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, `attempt-${attempt}-pack.txt`), pack)
+      writeFileSync(join(dir, `attempt-${attempt}-site.json`), JSON.stringify(site, null, 2))
+    } catch {
+      // Archiving never changes execution.
     }
   }
 
@@ -493,6 +888,34 @@ function completionMessage(
   ].join('\n')
 }
 
+/**
+ * Report one logical task that only its replacement attempt completed. The
+ * parent learns that a second session ran, what the first attempt ended with,
+ * and that the delivered changes are the chain's, so it does not redo them.
+ */
+function chainCompletionMessage(
+  command: string,
+  attempts: readonly AttemptRecord[],
+  changes: readonly { path: string; before: FileState | undefined; after: FileState | undefined }[],
+): string {
+  const last = attempts.at(-1)
+  if (attempts.length === 1 && last !== undefined) return completionMessage(command, changes, last.output)
+  const first = attempts[0]
+  if (first === undefined) return completionMessage(command, changes, [])
+  const details = changes.length === 0
+    ? '<无文件变更>'
+    : changes.map(change => `${change.path}：${change.before === undefined ? '新增' : change.after === undefined ? '删除' : '修改'}文件（现场由后继小模型会话完成）`).join('\n')
+  return [
+    '你声明的那段工作已经完成，但不是在第一次尝试里完成的。',
+    `第 1 次小模型尝试结束于 ${first.stopReason}${first.failure === undefined ? '' : `（${first.failure}）`}；宿主保留了它已落盘的现场，并启动了一个新的小模型会话继续。`,
+    `共 ${attempts.length} 次尝试，最后一次通过验收。`,
+    `改动文件：${changes.map(change => change.path).join(', ') || '<无>'}`,
+    `验收：${command} → 通过`,
+    `每个文件的改动要点：\n${details}`,
+    '这段工作不要重复。你之前读过的这些文件内容已经过期，编辑前重新读取。',
+  ].join('\n')
+}
+
 function failureMessage(command: string, changes: readonly { path: string }[], output: string, attempted: boolean): string {
   const paths = changes.map(change => change.path).join(', ') || '<无>'
   return [
@@ -500,6 +923,72 @@ function failureMessage(command: string, changes: readonly { path: string }[], o
     `验收：${command} → ${attempted ? '未通过' : '未执行'} + ${output.slice(-800) || '<无输出>'}`,
     '现在由你自己来完成这段工作。',
   ].join('\n')
+}
+
+/**
+ * Report a logical task whose whole chain failed. Every attempt's site is
+ * rolled back and archived, so the parent must do the work from its own start.
+ */
+function chainFailureMessage(
+  command: string,
+  attempts: readonly AttemptRecord[],
+  reason: string,
+  output: string,
+): string {
+  const lastAttempt = attempts.at(-1)
+  if (attempts.length === 1 && lastAttempt !== undefined) {
+    return failureMessage(command, lastAttempt.changes, output, lastAttempt.acceptanceAttempted)
+  }
+  const history = attempts
+    .map((attempt, index) => `第 ${index + 1} 次 ${attempt.stopReason}${attempt.failure === undefined ? '' : `（${attempt.failure}）`}`)
+    .join('；')
+  return [
+    `你声明的那段工作没有做成，已回滚整条恢复链（${lastAttempt?.chainChanges.map(change => change.path).join(', ') || '<无>'}）。`,
+    `共 ${attempts.length} 次尝试：${history}。停止原因：${reason}。`,
+    `验收：${command} → 未通过 + ${output.slice(-800) || '<无输出>'}`,
+    '现场已归档；现在由你自己来完成这段工作。',
+  ].join('\n')
+}
+
+/**
+ * Capture a child Session while it is live, because disposal removes it from
+ * the store and its committed events are the only host-side record of which
+ * tool calls actually ran.
+ */
+class ChildObserver {
+  private session: Session | undefined
+  private timer: NodeJS.Timeout | undefined
+
+  constructor(private readonly ctx: Context, private readonly childId: string) {}
+
+  /** Begin polling; the first read happens before the child can finish. */
+  start(): void {
+    this.poll()
+    this.timer = setInterval(() => { this.poll() }, 200)
+    this.timer.unref()
+  }
+
+  /** Stop polling and return the child's committed events, when it was seen. */
+  stop(): readonly SessionEvent[] | undefined {
+    if (this.timer !== undefined) {
+      clearInterval(this.timer)
+      this.timer = undefined
+    }
+    this.poll()
+    const session = this.session
+    if (session === undefined) return undefined
+    // oxlint-disable-next-line typescript/no-deprecated -- the child's own committed events are the host's only record
+    return session.snapshotEvents()
+  }
+
+  private poll(): void {
+    if (this.session !== undefined) return
+    const value: unknown = this.ctx.get('sessions')
+    if (value === null || typeof value !== 'object') return
+    const store = value as { readonly get?: (id: string) => Session | undefined }
+    if (typeof store.get !== 'function') return
+    this.session = store.get(this.childId)
+  }
 }
 
 function messageOf(error: unknown): string {

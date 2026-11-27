@@ -1,0 +1,298 @@
+/**
+ * Deterministic site capture: host-observed tool state, the complete site
+ * patch, and the bounded pack a replacement session receives.
+ */
+
+import { describe, expect, it } from 'vitest'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { resolveConfig } from '../src/config.ts'
+import {
+  buildSitePatch,
+  describeFile,
+  observeAttempt,
+  recoveryState,
+  renderRecoveryPack,
+  siteIsSafe,
+  type ChainBudget,
+  type SiteFacts,
+} from '../src/recovery.ts'
+
+function call(callId: string, name: string, args = '{}'): SessionEvent {
+  return {
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: brandString<ToolCallId>(callId), name, arguments: args },
+  } as unknown as SessionEvent
+}
+
+function result(callId: string, isError = false, text = 'ok', code?: string): SessionEvent {
+  return {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: brandString<ToolCallId>(callId),
+        content: [{ type: 'text', text }],
+        isError,
+      }),
+      ...isError && code !== undefined ? { error: { name: 'ToolError', code } } : {},
+    },
+  } as unknown as SessionEvent
+}
+
+function assistant(text: string, inputTokens: number, outputTokens: number, cacheReadTokens?: number): SessionEvent {
+  return {
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({ content: [{ type: 'text', text }], source: { provider: 'p', model: 'm' } }),
+      stream: [],
+      usage: { inputTokens, outputTokens, ...cacheReadTokens === undefined ? {} : { cacheReadTokens } },
+    },
+  } as unknown as SessionEvent
+}
+
+const budget: ChainBudget = {
+  attempt: 1,
+  maxAttempts: 2,
+  spentTokens: 400,
+  totalTokenBudget: 1_000,
+  spentMs: 12_000,
+  totalTimeoutMs: 60_000,
+  requests: 5,
+}
+
+function siteFacts(overrides: Partial<SiteFacts> = {}): SiteFacts {
+  return {
+    logicalTaskId: 'lt-1',
+    attemptId: 'at-1',
+    attempt: 1,
+    childId: 'child-1',
+    termination: 'malformed_response',
+    stopReason: 'MALFORMED_RESPONSE',
+    tools: [{ name: 'write', status: 'ok', path: 'src/parser.ts' }],
+    unpaired: [],
+    backgroundJobs: 0,
+    usage: { requests: 5, inputTokens: 380, outputTokens: 20, cacheReadTokens: 0, totalTokens: 400 },
+    files: [{ path: 'src/parser.ts', status: 'modified', added: 3, removed: 1 }],
+    patch: '',
+    patchSha256: 'a'.repeat(64),
+    acceptance: { command: 'node check.mjs', passed: false, output: '2 failed' },
+    verified: [],
+    unverified: ['src/parser.ts'],
+    remaining: ['Work intent: goal fix the parser; acceptance node check.mjs'],
+    finalText: 'I will fix the parser next.',
+    ...overrides,
+  }
+}
+
+describe('attempt observation', () => {
+  it('pairs calls with results and sums the accounting one attempt reported', () => {
+    const observation = observeAttempt([
+      call('c1', 'read', '{"path":"src/a.ts"}'),
+      result('c1'),
+      call('c2', 'write', '{"path":"src/b.ts"}'),
+      result('c2', true, 'bad args', 'INVALID_ARGS'),
+      assistant('first', 100, 10),
+      assistant('last', 200, 20, 5),
+    ])
+    expect(observation.available).toBe(true)
+    expect(observation.tools).toEqual([
+      { name: 'read', status: 'ok', path: 'src/a.ts' },
+      { name: 'write', status: 'error', code: 'INVALID_ARGS', path: 'src/b.ts' },
+    ])
+    expect(observation.unpaired).toEqual([])
+    expect(observation.usage).toEqual({
+      requests: 2, inputTokens: 300, outputTokens: 30, cacheReadTokens: 5, totalTokens: 330,
+    })
+    expect(observation.finalText).toBe('last')
+  })
+
+  it('marks a call that never reported a result as unknown and bounds the final text', () => {
+    const observation = observeAttempt([
+      call('c1', 'write', '{"path":"src/b.ts"}'),
+      assistant('x'.repeat(2_000), 10, 1),
+    ])
+    expect(observation.tools).toEqual([{ name: 'write', status: 'unknown', path: 'src/b.ts' }])
+    expect(observation.unpaired).toEqual(['write'])
+    expect(observation.finalText).toHaveLength(600)
+  })
+
+  it('reports an unobservable child rather than assuming no tool ran', () => {
+    const observation = observeAttempt(undefined)
+    expect(observation.available).toBe(false)
+    expect(observation.tools).toEqual([])
+  })
+
+  it('counts a shell result that started a background job', () => {
+    const observation = observeAttempt([
+      call('c1', 'pwsh', '{"command":"node check.mjs"}'),
+      result('c1', false, 'started background job pwsh-12'),
+    ])
+    expect(observation.backgroundJobs).toBe(1)
+  })
+})
+
+describe('site safety', () => {
+  it('refuses a site whose mutating call has no recorded result', () => {
+    const observation = observeAttempt([call('c1', 'apply_patch', '{}')])
+    expect(siteIsSafe(observation)).toEqual({ safe: false, reason: 'unconfirmed_tool_call:apply_patch' })
+  })
+
+  it('accepts an unpaired read-only call, which cannot have changed the site', () => {
+    const observation = observeAttempt([call('c1', 'grep', '{}'), call('c2', 'read', '{}')])
+    expect(siteIsSafe(observation)).toEqual({ safe: true })
+  })
+
+  it('refuses a site whose shell left a background job unconfirmed', () => {
+    const observation = observeAttempt([call('c1', 'pwsh', '{}'), result('c1', false, 'started background job job-1')])
+    expect(siteIsSafe(observation)).toEqual({ safe: false, reason: 'background_job_unconfirmed' })
+  })
+
+  it('refuses to continue when no child events were observable', () => {
+    expect(siteIsSafe(observeAttempt(undefined))).toEqual({ safe: false, reason: 'child_events_unavailable' })
+  })
+})
+
+describe('site patch', () => {
+  it('describes added, modified, and deleted files with line counts', () => {
+    expect(describeFile('a.ts', undefined, 'one\ntwo\n')).toEqual({ path: 'a.ts', status: 'added', added: 2, removed: 0 })
+    expect(describeFile('b.ts', 'keep\ndrop\n', 'keep\nnew\n')).toEqual({ path: 'b.ts', status: 'modified', added: 1, removed: 1 })
+    expect(describeFile('c.ts', 'gone\n', undefined)).toEqual({ path: 'c.ts', status: 'deleted', added: 0, removed: 1 })
+  })
+
+  it('exports one complete patch with new and deleted files and a stable digest', () => {
+    const changes = [
+      { path: 'b.ts', before: 'keep\ndrop\n', after: 'keep\nnew\n' },
+      { path: 'a.ts', before: undefined, after: 'one\n' },
+      { path: 'c.ts', before: 'gone\n', after: undefined },
+    ]
+    const first = buildSitePatch(changes)
+    const second = buildSitePatch([...changes].reverse())
+    expect(first.patch).toBe(second.patch)
+    expect(first.sha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(first.patch).toContain('--- a/a.ts')
+    expect(first.patch).toContain('+one')
+    expect(first.patch).toContain('--- a/b.ts')
+    expect(first.patch).toContain('-drop')
+    expect(first.patch).toContain('+new')
+    expect(first.patch).toContain('--- a/c.ts')
+    expect(first.patch).toContain('-gone')
+    // Hunks start at the surrounding context, not at line 1 of a later file.
+    expect(first.patch.split('\n').filter(line => line.startsWith('@@'))).toHaveLength(3)
+  })
+
+  it('emits nothing for an unchanged file', () => {
+    expect(buildSitePatch([{ path: 'same.ts', before: 'x\n', after: 'x\n' }]).patch).toBe('')
+  })
+})
+
+describe('recovery pack', () => {
+  it('separates host observation, check result, and the previous statement', () => {
+    const pack = renderRecoveryPack(siteFacts(), budget)
+    expect(pack).toContain('logical task: lt-1')
+    expect(pack).toContain('attempt: 1 of 2 (at-1)')
+    expect(pack).toContain('previous session: child-1')
+    expect(pack).toContain('termination: malformed_response')
+    expect(pack).toContain('sha256 ' + 'a'.repeat(64))
+    expect(pack).toContain('- src/parser.ts (modified, +3 -1)')
+    expect(pack).toContain('- write ok src/parser.ts')
+    expect(pack).toContain('[check result] acceptance `node check.mjs` → not passed')
+    expect(pack).toContain('2 failed')
+    expect(pack).toContain('verified: none')
+    expect(pack).toContain('remaining goal')
+    expect(pack).toContain('[previous model statement — unverified, truncated]')
+    expect(pack).toContain('- remaining: 1 attempt(s); 600 of 1000 tokens; 48s')
+    expect(pack).toContain('already spent: 400 tokens over 5 request(s), 12s')
+    expect(pack).toContain('Read the actual files')
+  })
+
+  it('says so when the attempt changed no file', () => {
+    const pack = renderRecoveryPack(siteFacts({ files: [], tools: [] }), budget)
+    expect(pack).toContain('none — the attempt changed no file')
+    expect(pack).toContain('no tool call was observed')
+  })
+
+  it('names the unpaired calls and the unconfirmed background job', () => {
+    const pack = renderRecoveryPack(siteFacts({ unpaired: ['write'], backgroundJobs: 2 }), budget)
+    expect(pack).toContain('calls that never reported a result: write')
+    expect(pack).toContain('2 shell result(s) reported a background job')
+  })
+})
+
+describe('recovery state', () => {
+  it('carries facts only and bounds the previous statement', () => {
+    const state = recoveryState(siteFacts({ finalText: 'y'.repeat(900) }), budget)
+    expect(state['logicalTask']).toEqual({ id: 'lt-1', attempt: 1, maxAttempts: 2, previousSession: 'child-1' })
+    expect(state['budget']).toEqual({
+      spentTokens: 400, totalTokenBudget: 1_000, spentMs: 12_000, totalTimeoutMs: 60_000, requests: 5, attemptsLeft: 1,
+    })
+    expect((state['previousAttemptStatement'] as string).length).toBe(300)
+    const site = state['site'] as Record<string, unknown>
+    expect(site['changedFiles']).toEqual([{ path: 'src/parser.ts', status: 'modified', added: 3, removed: 1 }])
+    expect(site['acceptance']).toEqual({ command: 'node check.mjs', passed: false, output: '2 failed' })
+  })
+
+  it('reports an uncapped budget as such', () => {
+    const state = recoveryState(siteFacts(), { ...budget, totalTokenBudget: undefined }) as {
+      readonly budget: Record<string, unknown>
+    }
+    expect(state.budget['totalTokenBudget']).toBe('uncapped')
+  })
+})
+
+
+describe('recovery policy', () => {
+  const base = {
+    delegation: {
+      mode: 'apply' as const,
+      provider: 'spawn',
+      timeoutMs: 60_000,
+      acceptanceTimeoutMs: 10_000,
+      candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
+      auditPath: 'D:/tmp/delegation-audit.jsonl',
+    },
+  }
+
+  it('keeps the single-attempt policy when the block is absent', () => {
+    const resolved = resolveConfig(base)
+    expect(resolved.delegation?.recovery).toEqual({
+      enabled: false, maxAttempts: 1, totalTokenBudget: undefined, totalTimeoutMs: 60_000, artifactDir: undefined,
+    })
+  })
+
+  it('applies defaults and derives the artifact directory from the audit file', () => {
+    const resolved = resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, recovery: { enabled: true } },
+    })
+    expect(resolved.delegation?.recovery).toEqual({
+      enabled: true, maxAttempts: 2, totalTokenBudget: undefined, totalTimeoutMs: 120_000,
+      artifactDir: 'D:/tmp',
+    })
+  })
+
+  it('rejects a recovery policy that cannot recover', () => {
+    expect(() => resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, recovery: { enabled: true, maxAttempts: 1 } },
+    })).toThrow(/maxAttempts must be at least 2/)
+    expect(() => resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, recovery: { enabled: true, totalTokenBudget: 0 } },
+    })).toThrow(/totalTokenBudget must be a positive integer/)
+  })
+
+  it('leaves recovery disabled when the block is explicitly off', () => {
+    const resolved = resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, recovery: { enabled: false, maxAttempts: 3 } },
+    })
+    expect(resolved.delegation?.recovery.enabled).toBe(false)
+    expect(resolved.delegation?.recovery.maxAttempts).toBe(1)
+  })
+})
