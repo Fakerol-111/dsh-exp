@@ -315,6 +315,23 @@ describe('candidate lifecycle at step boundaries', () => {
     expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
   })
 
+  it('expires a proposal when an apply_patch touches its scope', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    h.emit(callEvent(2, 'patch-1', 'apply_patch', {
+      input: '*** Begin Patch\n*** Update File: src/fetch/Request.ts\n@@\n-a\n+b\n*** End Patch',
+    }))
+    h.emit(resultEvent(2, 'patch-1', 'applied'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
+    expect(h.tracker.resolve(h.session, 'seg-1')?.reason).toBe('scope_changed')
+  })
+
   it('proposes nothing when generation is disabled', async () => {    const h = harness(workspace(), { enabled: false })
     h.emit({ type: 'turn/start', data: { turn: 1 } })
     h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })

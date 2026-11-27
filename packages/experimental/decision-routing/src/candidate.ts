@@ -121,6 +121,8 @@ interface MutationFact {
 interface PendingCall {
   readonly tool: string
   readonly path?: string
+  /** Paths one `apply_patch` call names; a single-file tool leaves this absent. */
+  readonly paths?: readonly string[]
   readonly pattern?: string
   readonly command?: string
   readonly mutates: boolean
@@ -210,6 +212,16 @@ function workspaceRelative(session: Session, path: string): string {
   const normalized = (cwd === undefined || cwd === '' || !isAbsolute(path) ? path : relative(cwd, path))
     .replaceAll('\\', '/')
   return (normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, 240)
+}
+
+/** Paths an `apply_patch` header block names, bounded. */
+function patchPaths(input: unknown): readonly string[] | undefined {
+  if (typeof input !== 'string') return undefined
+  const paths = [...input.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gmu)]
+    .map(match => match[1]?.trim())
+    .filter((value): value is string => value !== undefined && value !== '')
+    .slice(0, 8)
+  return paths.length === 0 ? undefined : paths
 }
 
 /** A check observed passing: counts were parsed and reported no failure. */
@@ -565,6 +577,7 @@ export class CandidateTracker {
   private callFact(tool: string, argumentsText: string): PendingCall {
     const args = argumentObject(argumentsText)
     const path = filePathOf(tool, args)
+    const paths = tool === 'apply_patch' ? patchPaths(args?.['input']) : undefined
     const pattern = typeof args?.['pattern'] === 'string' ? args['pattern'].slice(0, 120) : undefined
     const command = typeof args?.['command'] === 'string' && ['bash', 'pwsh', 'shell', 'sh'].includes(tool)
       ? args['command'].slice(0, 240)
@@ -573,6 +586,7 @@ export class CandidateTracker {
     return {
       tool,
       ...path === undefined ? {} : { path },
+      ...paths === undefined ? {} : { paths },
       ...pattern === undefined ? {} : { pattern },
       ...command === undefined ? {} : { command },
       mutates,
@@ -596,11 +610,10 @@ export class CandidateTracker {
     const ok = event.data.message.isError !== true
     if (pending.mutates) {
       if (!ok) return
-      state.mutations.push({
-        turn,
-        step,
-        ...pending.path === undefined ? {} : { path: workspaceRelative(session, pending.path) },
-      })
+      const changed = pending.paths ?? (pending.path === undefined ? [] : [pending.path])
+      for (const path of changed) {
+        state.mutations.push({ turn, step, path: workspaceRelative(session, path) })
+      }
       return
     }
     // A check that fails is exactly the observation a candidate needs, so the
