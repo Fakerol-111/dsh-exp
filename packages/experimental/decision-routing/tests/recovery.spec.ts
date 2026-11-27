@@ -186,6 +186,18 @@ describe('site patch', () => {
     expect(first.patch.split('\n').filter(line => line.startsWith('@@'))).toHaveLength(3)
   })
 
+  it('names each hunk own line numbers after an earlier insertion', () => {
+    const before = `${Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join('\n')}\n`
+    const after = `inserted\n${before}`.replace('line 15\n', 'line 15 changed\n')
+    const patch = buildSitePatch([{ path: 'd.ts', before, after }]).patch
+    const headers = patch.split('\n').filter(line => line.startsWith('@@'))
+    expect(headers).toHaveLength(2)
+    // The top insertion starts both sides at line 1; the later edit sits one
+    // line further in the new file than in the old one.
+    expect(headers[0]).toMatch(/^@@ -1,3 \+1,4 @@/)
+    expect(headers[1]).toMatch(/^@@ -12,7 \+13,7 @@/)
+  })
+
   it('emits nothing for an unchanged file', () => {
     expect(buildSitePatch([{ path: 'same.ts', before: 'x\n', after: 'x\n' }]).patch).toBe('')
   })
@@ -215,6 +227,17 @@ describe('recovery pack', () => {
     const pack = renderRecoveryPack(siteFacts({ files: [], tools: [] }), budget)
     expect(pack).toContain('none — the attempt changed no file')
     expect(pack).toContain('no tool call was observed')
+  })
+
+  it('never carries tool arguments, so no side effect can be replayed', () => {
+    const observation = observeAttempt([
+      call('c1', 'pwsh', '{"command":"rm -rf /important"}'),
+      result('c1', false, 'ok'),
+    ])
+    const pack = renderRecoveryPack(siteFacts({ tools: observation.tools, unpaired: observation.unpaired }), budget)
+    expect(pack).toContain('- pwsh ok')
+    expect(pack).not.toContain('rm -rf')
+    expect(JSON.stringify(recoveryState(siteFacts(), budget))).not.toContain('rm -rf')
   })
 
   it('names the unpaired calls and the unconfirmed background job', () => {

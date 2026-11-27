@@ -340,8 +340,9 @@ export function recoveryState(site: SiteFacts, budget: ChainBudget): Record<stri
 /** Split text into lines, keeping no trailing empty line for a final newline. */
 function splitLines(text: string): string[] {
   if (text === '') return []
-  const normalized = text.replaceAll('\r\n', '\n')
-  const lines = normalized.split('\n')
+  // Line endings are preserved so a patch matches the file byte for byte,
+  // including CRLF in a workspace checked out on Windows.
+  const lines = text.split('\n')
   if (lines.at(-1) === '') lines.pop()
   return lines
 }
@@ -444,19 +445,26 @@ function unifiedDiff(path: string, before: string, after: string): string {
     if (group !== undefined && index - group.last - 1 <= 6) group.last = index
     else groups.push({ first: index, last: index })
   }
+  // Line numbers each operation starts at on both sides, so a hunk header
+  // names the real offsets even after earlier insertions or deletions.
+  const offsets: { old: number; next: number }[] = []
+  let oldBefore = 0
+  let newBefore = 0
+  for (const operation of operations) {
+    offsets.push({ old: oldBefore, next: newBefore })
+    if (operation.kind !== 'add') oldBefore += 1
+    if (operation.kind !== 'remove') newBefore += 1
+  }
   const hunks = groups.map((group) => {
     const start = Math.max(0, group.first - 3)
     const slice = operations.slice(start, Math.min(operations.length, group.last + 4))
-    return hunkHeader(start, slice) + slice.map(renderOperation).join('')
+    const offset = offsets[start] ?? { old: 0, next: 0 }
+    const oldLines = slice.filter(operation => operation.kind !== 'add').length
+    const newLines = slice.filter(operation => operation.kind !== 'remove').length
+    return `@@ -${offset.old + 1},${oldLines} +${offset.next + 1},${newLines} @@\n`
+      + slice.map(renderOperation).join('')
   })
   return `--- a/${path}\n+++ b/${path}\n${hunks.join('')}`
-}
-
-/** Unified hunk header for one slice starting at `start`. */
-function hunkHeader(start: number, slice: readonly DiffOperation[]): string {
-  const oldLines = slice.filter(operation => operation.kind !== 'add').length
-  const newLines = slice.filter(operation => operation.kind !== 'remove').length
-  return `@@ -${start + 1},${oldLines} +${start + 1},${newLines} @@\n`
 }
 
 /** One diff line with its unified prefix and terminator. */

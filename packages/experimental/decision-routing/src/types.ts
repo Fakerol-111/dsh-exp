@@ -144,13 +144,6 @@ export interface DecisionSegmentCandidateState {
   readonly fieldSources: Readonly<Record<string, CandidateFieldSource>>
 }
 
-/** What the host does with a captured site after an attempt ends unverified. */
-export type DecisionRecoveryAction =
-  /** One new child session continues from the captured site. */
-  | 'recovered'
-  /** The parent takes the work back and the chain's changes are rolled back. */
-  | 'returned'
-
 /** What one loop Decision did with the currently declared work segment. */
 export interface DecisionDelegationOutcome {
   readonly status: 'shadow' | 'completed' | 'blocked'
