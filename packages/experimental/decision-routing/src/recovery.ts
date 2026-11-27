@@ -1,0 +1,489 @@
+/**
+ * Deterministic site capture for one failed execution attempt, and the
+ * recovery pack a replacement child session starts from.
+ *
+ * Nothing here calls a model: the pack is folded from host-observed facts
+ * (the workspace diff the host took itself, the child's committed Session
+ * events, and the host-run acceptance result). The previous attempt's prose is
+ * not forwarded — only a short bounded excerpt — and hidden reasoning never is.
+ *
+ * @module @deepseek-ai/dsh-decision-routing/recovery
+ */
+
+import { createHash } from 'node:crypto'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+
+/** Token and request accounting one attempt reported through its Session. */
+export interface AttemptUsage {
+  readonly requests: number
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly cacheReadTokens: number
+  readonly totalTokens: number
+}
+
+/** One tool invocation as the host observed it, not as the child described it. */
+export interface AttemptToolRecord {
+  readonly name: string
+  readonly status: 'ok' | 'error' | 'unknown'
+  /** Failure identity the tool reported, when it failed. */
+  readonly code?: string
+  /** First path-shaped argument, when the call names one. */
+  readonly path?: string
+}
+
+/** What the host could confirm about one attempt's execution. */
+export interface AttemptObservation {
+  /**
+   * Whether the child Session was observable at all. `false` means the host
+   * cannot confirm any tool state, so it must not start a replacement.
+   */
+  readonly available: boolean
+  readonly tools: readonly AttemptToolRecord[]
+  readonly usage: AttemptUsage
+  /** Tool calls that started but never reported a result. */
+  readonly unpaired: readonly string[]
+  /** Shell results that reported a background job; the host cannot confirm it ended. */
+  readonly backgroundJobs: number
+  /** Last assistant text, bounded; the attempt's own statement, not verified fact. */
+  readonly finalText: string
+}
+
+/** One file a site changed, measured against the logical task's starting tree. */
+export interface SiteFile {
+  readonly path: string
+  readonly status: 'added' | 'modified' | 'deleted'
+  readonly added: number
+  readonly removed: number
+}
+
+/** Everything the host captured about one unverified attempt. */
+export interface SiteFacts {
+  readonly logicalTaskId: string
+  readonly attemptId: string
+  /** 1-based attempt number inside the logical task. */
+  readonly attempt: number
+  readonly childId?: string
+  /** Why the attempt ended, from the host's point of view. */
+  readonly termination: AttemptTermination
+  readonly stopReason: string
+  readonly tools: readonly AttemptToolRecord[]
+  readonly unpaired: readonly string[]
+  readonly backgroundJobs: number
+  readonly usage: AttemptUsage
+  readonly files: readonly SiteFile[]
+  /** Complete diff against the logical task's starting tree, including new and deleted files. */
+  readonly patch: string
+  readonly patchSha256: string
+  /** Absolute path the patch was archived to, when an artifact directory is configured. */
+  readonly patchPath?: string
+  readonly acceptance: {
+    readonly command: string
+    readonly passed: boolean
+    readonly output: string
+  }
+  readonly verified: readonly string[]
+  readonly unverified: readonly string[]
+  readonly remaining: readonly string[]
+  readonly finalText: string
+}
+
+/** Why one execution attempt stopped short of a verified result. */
+export type AttemptTermination =
+  | 'verification_failed'
+  | 'malformed_response'
+  | 'timeout'
+  | 'cancelled'
+  | 'error'
+
+/** Budget the whole logical task started with, and what the chain already spent. */
+export interface ChainBudget {
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly spentTokens: number
+  readonly totalTokenBudget: number | undefined
+  readonly spentMs: number
+  readonly totalTimeoutMs: number
+  /** Requests every attempt so far reported. */
+  readonly requests: number
+}
+
+/** Tool names whose unpaired call cannot have changed the workspace. */
+const READ_ONLY_TOOLS = new Set([
+  'read', 'read_file', 'view', 'view_file', 'glob', 'grep', 'ls', 'list', 'find', 'search',
+  'stat', 'todo_write', 'job_output', 'job_list', 'job_wait', 'agent_list',
+])
+
+/** A completed shell result text that reports a still-unknown background job. */
+const BACKGROUND_JOB = /started background job|background job [\w-]+/iu
+
+/** Read one attempt's committed events into host-observable execution facts. */
+export function observeAttempt(events: readonly SessionEvent[] | undefined): AttemptObservation {
+  const usage = { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 }
+  if (events === undefined) {
+    return { available: false, tools: [], usage, unpaired: [], backgroundJobs: 0, finalText: '' }
+  }
+  const calls = new Map<string, { name: string; path?: string }>()
+  const settled = new Set<string>()
+  const tools: AttemptToolRecord[] = []
+  let backgroundJobs = 0
+  let finalText = ''
+  for (const event of events) {
+    switch (event.type) {
+      case 'tool/call': {
+        const data = event.data
+        calls.set(data.callId, { name: data.name, ...callPath(data.name, data.arguments) })
+        break
+      }
+      case 'tool/result': {
+        const data = event.data
+        const callId: string = data.message.toolCallId
+        const call = calls.get(callId)
+        settled.add(callId)
+        const code = data.error?.code
+        tools.push({
+          name: call?.name ?? 'unknown',
+          status: data.message.isError === true ? 'error' : 'ok',
+          ...code === undefined ? {} : { code },
+          ...call?.path === undefined ? {} : { path: call.path },
+        })
+        if (BACKGROUND_JOB.test(textOf(data.message.content))) backgroundJobs += 1
+        break
+      }
+      case 'assistant/message': {
+        const data = event.data
+        usage.requests += 1
+        if (data.usage !== undefined) {
+          usage.inputTokens += data.usage.inputTokens
+          usage.outputTokens += data.usage.outputTokens
+          usage.cacheReadTokens += data.usage.cacheReadTokens ?? 0
+          usage.totalTokens += data.usage.totalTokens
+            ?? data.usage.inputTokens + data.usage.outputTokens
+        }
+        const text = extractTextContent(data.message.content).trim()
+        if (text !== '') finalText = text
+        break
+      }
+      default:
+        break
+    }
+  }
+  for (const [callId, call] of calls) {
+    if (!settled.has(callId)) tools.push({ name: call.name, status: 'unknown', ...call.path === undefined ? {} : { path: call.path } })
+  }
+  const unpaired = [...calls].filter(([callId]) => !settled.has(callId)).map(([, call]) => call.name)
+  return {
+    available: true,
+    tools,
+    usage,
+    unpaired,
+    backgroundJobs,
+    finalText: finalText.slice(0, 600),
+  }
+}
+
+/**
+ * Decide whether the host can safely hand this site to a new session.
+ *
+ * The site is on disk and the host measured it itself, but an unconfirmed
+ * side effect — a started tool call with no recorded result, or a shell
+ * background job — could still be running or could still land. Those are the
+ * only reasons to refuse: a wrong or incomplete edit is safe to continue from.
+ * @param observation - host-observed execution facts for the attempt.
+ * @returns whether a replacement may start, and the reason when it may not.
+ */
+export function siteIsSafe(observation: AttemptObservation): { safe: boolean; reason?: string } {
+  if (!observation.available) return { safe: false, reason: 'child_events_unavailable' }
+  const unsafe = observation.unpaired.filter(name => !READ_ONLY_TOOLS.has(name))
+  if (unsafe.length > 0) return { safe: false, reason: `unconfirmed_tool_call:${unsafe.join(',')}` }
+  if (observation.backgroundJobs > 0) return { safe: false, reason: 'background_job_unconfirmed' }
+  return { safe: true }
+}
+
+/** File status and line counts of one change against the task's starting tree. */
+export function describeFile(
+  path: string,
+  before: string | undefined,
+  after: string | undefined,
+): SiteFile {
+  const beforeLines = before === undefined ? [] : splitLines(before)
+  const afterLines = after === undefined ? [] : splitLines(after)
+  const { added, removed } = countChanges(beforeLines, afterLines)
+  return {
+    path,
+    status: before === undefined ? 'added' : after === undefined ? 'deleted' : 'modified',
+    added,
+    removed,
+  }
+}
+
+/** One changed file's two texts, as the host snapshotted them. */
+export interface SiteChange {
+  readonly path: string
+  readonly before: string | undefined
+  readonly after: string | undefined
+}
+
+/**
+ * Export one complete unified diff over every change, with new and deleted
+ * files included, plus its SHA256.
+ * @param changes - files whose host-snapshotted texts differ.
+ * @returns the patch text and the digest that anchors it.
+ */
+export function buildSitePatch(changes: readonly SiteChange[]): { patch: string; sha256: string } {
+  const patch = [...changes]
+    .sort((left, right) => left.path.localeCompare(right.path))
+    .map(change => unifiedDiff(change.path, change.before ?? '', change.after ?? ''))
+    .join('')
+  return { patch, sha256: createHash('sha256').update(patch).digest('hex') }
+}
+
+/** Render the pack one replacement session starts from. */
+export function renderRecoveryPack(site: SiteFacts, budget: ChainBudget): string {
+  const files = site.files.length === 0
+    ? '(none — the attempt changed no file)'
+    : site.files.map(file => `- ${file.path} (${file.status}, +${file.added} -${file.removed})`).join('\n')
+  const tools = site.tools.length === 0
+    ? '(no tool call was observed)'
+    : site.tools.slice(-20).map(tool => `- ${tool.name} ${tool.status}${tool.code === undefined ? '' : ` (${tool.code})`}${tool.path === undefined ? '' : ` ${tool.path}`}`).join('\n')
+  const remaining = budget.totalTokenBudget === undefined
+    ? `${budget.maxAttempts - budget.attempt} attempt(s); ${Math.max(0, Math.round((budget.totalTimeoutMs - budget.spentMs) / 1000))}s`
+    : `${budget.maxAttempts - budget.attempt} attempt(s); ${Math.max(0, budget.totalTokenBudget - budget.spentTokens)} of ${budget.totalTokenBudget} tokens; ${Math.max(0, Math.round((budget.totalTimeoutMs - budget.spentMs) / 1000))}s`
+  return [
+    'RECOVERY PACK — a previous session of this same logical task stopped without a verified result.',
+    'The site is on disk. Read the actual files before you change them; nothing below replaces reading them.',
+    '',
+    `logical task: ${site.logicalTaskId}`,
+    `attempt: ${site.attempt} of ${budget.maxAttempts} (${site.attemptId})`,
+    `previous session: ${site.childId ?? 'unknown'}`,
+    `termination: ${site.termination} (stop reason: ${site.stopReason})`,
+    `site patch: ${site.patchPath ?? '(not archived)'} sha256 ${site.patchSha256}`,
+    'The patch is the complete diff against this segment\'s starting tree, including new and deleted files.',
+    '',
+    '[host observation] changed files',
+    files,
+    '',
+    '[host observation] tool calls, newest last',
+    tools,
+    site.unpaired.length === 0 ? '' : `[host observation] calls that never reported a result: ${site.unpaired.join(', ')}`,
+    site.backgroundJobs === 0 ? '' : `[host observation] ${site.backgroundJobs} shell result(s) reported a background job; the host did not confirm it ended.`,
+    '',
+    `[check result] acceptance \`${site.acceptance.command}\` → ${site.acceptance.passed ? 'passed' : 'not passed'}`,
+    site.acceptance.output.trim() === '' ? '' : indent(site.acceptance.output.trim().slice(-800), '  '),
+    '',
+    '[host observation] verified: none — no host-run check covers the site as it stands.',
+    '[host observation] unverified: the changed files and the remaining segment.',
+    '',
+    '[task] remaining goal, unchanged from the original declaration',
+    ...site.remaining.map(line => `- ${line}`),
+    '',
+    site.finalText.trim() === '' ? '' : `[previous model statement — unverified, truncated]\n${site.finalText.trim()}`,
+    '[budget] shared by the whole logical task; a new session does not reset it',
+    `- remaining: ${remaining}`,
+    `- already spent: ${budget.spentTokens} tokens over ${budget.requests} request(s), ${Math.round(budget.spentMs / 1000)}s`,
+    '',
+    'Work directly in this repository. Keep or undo the previous changes as the remaining goal requires —',
+    'the earlier attempt is not a decision you must preserve, and its files may be wrong or incomplete.',
+    'Do not repeat the previous transcript, do not use the network, and do not modify files unrelated to this goal.',
+    'Report each changed path with a concise 1-2 line summary, then report the acceptance command and its result.',
+  ].filter(line => line !== '').join('\n')
+}
+
+/**
+ * Compose the bounded native state block describing one captured site.
+ *
+ * It carries facts only: the changed paths with line counts, the host-run
+ * check result, what stays unverified, and the shared budget left. The
+ * previous attempt's prose is reduced to a short excerpt so a repetitive or
+ * corrupted generation cannot travel into the next Decision or the next child.
+ */
+export function recoveryState(site: SiteFacts, budget: ChainBudget): Record<string, unknown> {
+  return {
+    logicalTask: {
+      id: site.logicalTaskId,
+      attempt: site.attempt,
+      maxAttempts: budget.maxAttempts,
+      previousSession: site.childId ?? 'unknown',
+    },
+    site: {
+      patchSha256: site.patchSha256,
+      termination: site.termination,
+      stopReason: site.stopReason,
+      changedFiles: site.files.slice(0, 12).map(file => ({
+        path: file.path, status: file.status, added: file.added, removed: file.removed,
+      })),
+      toolCalls: site.tools.length,
+      toolErrors: site.tools.filter(tool => tool.status === 'error').length,
+      toolUnconfirmed: site.unpaired.length,
+      verified: site.verified.slice(0, 4),
+      unverified: site.unverified.slice(0, 6),
+      acceptance: {
+        command: site.acceptance.command,
+        passed: site.acceptance.passed,
+        output: site.acceptance.output.slice(-300),
+      },
+    },
+    budget: {
+      spentTokens: budget.spentTokens,
+      totalTokenBudget: budget.totalTokenBudget ?? 'uncapped',
+      spentMs: budget.spentMs,
+      totalTimeoutMs: budget.totalTimeoutMs,
+      requests: budget.requests,
+      attemptsLeft: budget.maxAttempts - budget.attempt,
+    },
+    previousAttemptStatement: site.finalText.slice(0, 300),
+  }
+}
+
+/** Split text into lines, keeping no trailing empty line for a final newline. */
+function splitLines(text: string): string[] {
+  if (text === '') return []
+  const normalized = text.replaceAll('\r\n', '\n')
+  const lines = normalized.split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  return lines
+}
+
+/** Longest-common-subsequence diff of two line arrays, bounded in size. */
+function countChanges(before: readonly string[], after: readonly string[]): { added: number; removed: number } {
+  const operations = diffOperations(before, after)
+  let added = 0
+  let removed = 0
+  for (const operation of operations) {
+    if (operation.kind === 'add') added += 1
+    else if (operation.kind === 'remove') removed += 1
+  }
+  return { added, removed }
+}
+
+interface DiffOperation {
+  readonly kind: 'same' | 'add' | 'remove'
+  readonly line: string
+}
+
+/** Line diff above which the table is skipped and the file is replaced wholesale. */
+const DIFF_LINE_LIMIT = 1_500
+
+/** Common-prefix/suffix-trimmed LCS diff; replaced wholesale past the table limit. */
+function diffOperations(before: readonly string[], after: readonly string[]): DiffOperation[] {
+  let start = 0
+  while (start < before.length && start < after.length && before[start] === after[start]) start += 1
+  let endBefore = before.length
+  let endAfter = after.length
+  while (endBefore > start && endAfter > start && before[endBefore - 1] === after[endAfter - 1]) {
+    endBefore -= 1
+    endAfter -= 1
+  }
+  const head = before.slice(0, start).map((line): DiffOperation => ({ kind: 'same', line }))
+  const tail = before.slice(endBefore).map((line): DiffOperation => ({ kind: 'same', line }))
+  const left = before.slice(start, endBefore)
+  const right = after.slice(start, endAfter)
+  if (left.length > DIFF_LINE_LIMIT || right.length > DIFF_LINE_LIMIT) {
+    return [
+      ...head,
+      ...left.map((line): DiffOperation => ({ kind: 'remove', line })),
+      ...right.map((line): DiffOperation => ({ kind: 'add', line })),
+      ...tail,
+    ]
+  }
+  return [...head, ...lcsOperations(left, right), ...tail]
+}
+
+/** Table-backed LCS backtrack over two line arrays. */
+function lcsOperations(left: readonly string[], right: readonly string[]): DiffOperation[] {
+  const rows = left.length + 1
+  const columns = right.length + 1
+  const table = new Uint32Array(rows * columns)
+  const score = (row: number, column: number): number => table[row * columns + column] ?? 0
+  const lineOf = (lines: readonly string[], index: number): string => lines[index] ?? ''
+  for (let i = 1; i < rows; i += 1) {
+    for (let j = 1; j < columns; j += 1) {
+      table[i * columns + j] = lineOf(left, i - 1) === lineOf(right, j - 1)
+        ? score(i - 1, j - 1) + 1
+        : Math.max(score(i - 1, j), score(i, j - 1))
+    }
+  }
+  const operations: DiffOperation[] = []
+  let i = left.length
+  let j = right.length
+  while (i > 0 && j > 0) {
+    if (lineOf(left, i - 1) === lineOf(right, j - 1)) {
+      operations.push({ kind: 'same', line: lineOf(left, i - 1) })
+      i -= 1
+      j -= 1
+    } else if (score(i - 1, j) >= score(i, j - 1)) {
+      operations.push({ kind: 'remove', line: lineOf(left, i - 1) })
+      i -= 1
+    } else {
+      operations.push({ kind: 'add', line: lineOf(right, j - 1) })
+      j -= 1
+    }
+  }
+  while (i > 0) {
+    operations.push({ kind: 'remove', line: lineOf(left, i - 1) })
+    i -= 1
+  }
+  while (j > 0) {
+    operations.push({ kind: 'add', line: lineOf(right, j - 1) })
+    j -= 1
+  }
+  return operations.reverse()
+}
+
+/** Render one file's diff in unified form with three lines of context. */
+function unifiedDiff(path: string, before: string, after: string): string {
+  const operations = diffOperations(splitLines(before), splitLines(after))
+  const changed = operations.flatMap((operation, index) => operation.kind === 'same' ? [] : [index])
+  if (changed.length === 0) return ''
+  // Merge changes separated by six or fewer unchanged lines into one hunk.
+  const groups: { first: number; last: number }[] = []
+  for (const index of changed) {
+    const group = groups.at(-1)
+    if (group !== undefined && index - group.last - 1 <= 6) group.last = index
+    else groups.push({ first: index, last: index })
+  }
+  const hunks = groups.map((group) => {
+    const start = Math.max(0, group.first - 3)
+    const slice = operations.slice(start, Math.min(operations.length, group.last + 4))
+    return hunkHeader(start, slice) + slice.map(renderOperation).join('')
+  })
+  return `--- a/${path}\n+++ b/${path}\n${hunks.join('')}`
+}
+
+/** Unified hunk header for one slice starting at `start`. */
+function hunkHeader(start: number, slice: readonly DiffOperation[]): string {
+  const oldLines = slice.filter(operation => operation.kind !== 'add').length
+  const newLines = slice.filter(operation => operation.kind !== 'remove').length
+  return `@@ -${start + 1},${oldLines} +${start + 1},${newLines} @@\n`
+}
+
+/** One diff line with its unified prefix and terminator. */
+function renderOperation(operation: DiffOperation): string {
+  const prefix = operation.kind === 'same' ? ' ' : operation.kind === 'add' ? '+' : '-'
+  return `${prefix}${operation.line}\n`
+}
+
+/** First path-shaped argument of one tool call, when the call names one. */
+function callPath(name: string, argumentsJson: string): { path?: string } {
+  if (name !== 'read' && name !== 'edit' && name !== 'write' && name !== 'apply_patch') return {}
+  try {
+    const parsed: unknown = JSON.parse(argumentsJson)
+    if (parsed === null || typeof parsed !== 'object') return {}
+    const path = (parsed as Record<string, unknown>)['path']
+    return typeof path === 'string' ? { path: path.slice(0, 200) } : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Concatenated text content of one tool result. */
+function textOf(content: readonly ContentBlock[]): string {
+  return extractTextContent(content)
+}
+
+/** Indent every line of one block. */
+function indent(text: string, prefix: string): string {
+  return text.split('\n').map(line => `${prefix}${line}`).join('\n')
+}

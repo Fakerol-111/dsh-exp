@@ -33,7 +33,11 @@ import {
   DelegationController,
   parseWorkIntent,
   type DelegationOption,
+  type RecoveryAsk,
+  type RecoveryAskResult,
+  type RecoveryPort,
 } from './delegation.ts'
+import { recoveryState } from './recovery.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
 import type {
   DecisionAgentLoopInput,
@@ -167,6 +171,8 @@ export class DecisionRoutingService extends Service {
   private readonly signals = new SessionSignalTracker()
   /** Private work-segment execution; absent when delegation is off. */
   private readonly delegation: DelegationController | undefined
+  /** Native port the delegation controller uses before a replacement session starts. */
+  private readonly recoveryPort: RecoveryPort = { ask: input => this.askRecovery(input) }
 
   /**
    * @param ctx - context carrying the LLM capability service.
@@ -524,6 +530,75 @@ export class DecisionRoutingService extends Service {
   }
 
   /**
+   * Ask the native Decision whether one captured site is worth continuing in a
+   * new child session, or whether the parent should take the work back.
+   *
+   * The question is the same native `handoff` choice the segment path uses, so
+   * `continue` keeps its meaning: the parent resumes and the chain is rolled
+   * back. A failed call or an unusable answer is a host fault fallback, never a
+   * silent `delegate`.
+   * @param input - captured site, declared segment, and shared budget.
+   * @returns the Decision's choice, or `unavailable` when no real answer exists.
+   */
+  private async askRecovery(input: RecoveryAsk): Promise<RecoveryAskResult> {
+    const route = this.config.decision
+    const maxStateBytes = this.config.maxStateBytes
+    const client = this.client
+    if (route === undefined || maxStateBytes === undefined || client === undefined) {
+      return { kind: 'unavailable', reason: 'routing_disabled' }
+    }
+    const baseline: Readonly<ModelSelection> = {
+      provider: input.option.candidate.provider,
+      model: input.option.candidate.model,
+    }
+    const state = boundedState({
+      stage: 'recovery',
+      baseline: {
+        provider: baseline.provider,
+        model: baseline.model,
+        ...input.option.candidate.effort === undefined ? {} : { effort: input.option.candidate.effort },
+      },
+      progress: { lastAssistantClaim: input.intent.text },
+      handoff: {
+        repositoryPath: input.session.header.cwd ?? 'unknown',
+        alreadyChangedFiles: input.site.files.map(file => file.path),
+      },
+      ...recoveryState(input.site, input.budget),
+    }, currentTask(input.session, []), maxStateBytes)
+    if (state === undefined) return { kind: 'unavailable', reason: 'state_too_large' }
+    const questions: Record<string, NativeQuestion> = {
+      [HANDOFF_QUESTION]: handoffQuestion([input.option], 'recovery'),
+    }
+    const decisionId = `decision:${randomUUID()}`
+    const deadline = startDeadline(route.timeoutMs)
+    let result: NativeDecisionResult
+    try {
+      result = await client.decide(
+        { model: route.model, state, questions },
+        input.signal,
+        input.signal,
+        deadline.signal,
+        native => intentAudit(native, questions),
+      )
+    } finally {
+      deadline.dispose()
+    }
+    if (result.kind === 'failure') {
+      return { kind: 'unavailable', decisionId, reason: `decision_${result.reason}` }
+    }
+    const mapped = mapAnswers(result, baseline, [], this.config, questions, [input.option])
+    const answer = mapped.suggestions.find(entry => entry.check === 'handoff')
+    if (answer?.kind === 'suggestion' && answer.value === input.option.optionKey) {
+      return { kind: 'delegate', decisionId }
+    }
+    if (answer?.kind === 'abstain') return { kind: 'continue', decisionId }
+    if (answer?.kind === 'unavailable') {
+      return { kind: 'unavailable', decisionId, reason: `invalid_answer:${answer.reason}` }
+    }
+    return { kind: 'unavailable', decisionId, reason: 'invalid_answer:missing_handoff' }
+  }
+
+  /**
    * Route one explicitly declared work segment.
    *
    * The parent calls this from a tool, so the declaration and the host's choice
@@ -627,7 +702,7 @@ export class DecisionRoutingService extends Service {
     }
     const outcome = await delegation.spawn(
       input.agent, option, decisionId, signals.turn, signals.step, input.signal,
-      mapped.intent, intentLine, signals.changedFiles, 'inline',
+      mapped.intent, intentLine, signals.changedFiles, 'inline', this.recoveryPort,
     )
     return {
       status: 'delegated',
@@ -1242,6 +1317,7 @@ export class DecisionRoutingService extends Service {
           input.agent, option, decisionId, input.turn, input.step, input.signal, intent,
           this.signals.of(session).lastAssistant,
           this.signals.of(session).changedFiles,
+          'notice', this.recoveryPort,
         )
         delegated = delegation.status === 'completed'
         if (delegated) {
@@ -2098,27 +2174,40 @@ function buildQuestions(
  */
 function handoffQuestion(
   delegationOptions: readonly DelegationOption[],
-  source: 'loop' | 'request' = 'loop',
+  source: 'loop' | 'request' | 'recovery' = 'loop',
 ): NativeChoiceQuestion {
   const criteria: Record<string, string> = {
-    [CONTINUE_PARENT]: 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
-      + 'or cannot be verified and delivered as one bounded work segment.',
+    [CONTINUE_PARENT]: source === 'recovery'
+      ? 'Stop the small-model chain, roll the captured site back, and let the parent Agent do that work itself.'
+      : 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
+        + 'or cannot be verified and delivered as one bounded work segment.',
   }
   for (const option of delegationOptions) {
-    criteria[option.optionKey] = `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
-      + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
-      + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
-      + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
+    criteria[option.optionKey] = source === 'recovery'
+      ? `Start one new session of ${option.candidate.provider}/${option.candidate.model} from the captured site, `
+        + 'which gets a compact recovery pack and no previous transcript, and finish exactly the declared segment in the shared repository, '
+        + 'only when the remaining work is still bounded, its acceptance command can verify it, and the captured site is safe to continue from.'
+        + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
+      : `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
+        + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
+        + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
+        + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
   }
-  const instructions = source === 'request'
-    ? 'Can one listed candidate execute the declared segment while the parent waits? '
-      + 'The candidate receives that statement and repository access, not the parent conversation. '
-      + 'The parent declared this segment and called the host before starting it, so it is not complete yet. '
-      + 'Choose continue only when the segment needs the parent conversation, cannot be verified by its acceptance command, or is not a bounded piece of work.'
-    : 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
-      + 'The candidate receives that statement and repository access, not the parent conversation. '
-      + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
-      + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.'
+  const instructions = source === 'recovery'
+    ? 'The first small-model attempt on this segment ended without a verified result. Its changes are still on disk. '
+      + 'Should one new session of the listed candidate continue from that site, or should the parent take the work back? '
+      + 'The new session receives a compact recovery pack (changed files, failed check, remaining goal, shared budget), not the previous transcript. '
+      + 'Choose continue when the remaining work needs the parent conversation, the captured site cannot be trusted, '
+      + 'or the same failure is likely to repeat.'
+    : source === 'request'
+      ? 'Can one listed candidate execute the declared segment while the parent waits? '
+        + 'The candidate receives that statement and repository access, not the parent conversation. '
+        + 'The parent declared this segment and called the host before starting it, so it is not complete yet. '
+        + 'Choose continue only when the segment needs the parent conversation, cannot be verified by its acceptance command, or is not a bounded piece of work.'
+      : 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
+        + 'The candidate receives that statement and repository access, not the parent conversation. '
+        + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
+        + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.'
   return { type: 'choice', instructions, criteria }
 }
 
