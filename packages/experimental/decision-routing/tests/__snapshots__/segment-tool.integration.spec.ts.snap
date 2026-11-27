@@ -1,0 +1,62 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`explicit segment routing through the real Agent Loop > delegates the declared segment and reports the verified result in the tool result 1`] = `
+{
+  "childBrief": "Complete exactly the declared work-intent segment below. You are running as a private one-shot worker; the parent is suspended and will resume after host verification.
+
+Work intent: goal create sub.txt with one line of text; scope sub.txt; known facts sub.txt is absent; the acceptance checks its existence.; independence This creates a new file with no shared state or dependency changes.; expected result patch; acceptance node -e "process.exit(require('node:fs').existsSync('sub.txt')?0:3)"
+
+Repository path: <workspace>
+Already changed files: (none reported)
+Acceptance command: node -e "process.exit(require('node:fs').existsSync('sub.txt')?0:3)"
+Work directly in this repository path. Do not use parent history or contact other agents. Do not modify files unrelated to this intent. Do not use the network: no curl, wget, pip download, and no fetching upstream patches, tests, or issues; solve the segment from this repository only. Report each changed path with a concise 1-2 line summary, then report the acceptance command and its result.",
+  "parentRule": "After inspecting the repository and before your first implementation edit, submit your next concrete work segment with \`request_delegation\`. Choose the smallest useful unit with its own acceptance command. Keep changes that share lifecycle state together; separate independent user requirements instead of declaring the whole task as one segment.
+
+Give goal, scope, known_facts, independence, expected_result, and acceptance. known_facts names concrete code observations and dependencies you have confirmed. independence describes which dependencies are satisfied, what still needs the parent conversation, and any shared invariant or uncertainty. Do not certify the segment as independent just to get it delegated: the Decision model judges suitability from your report. acceptance is one command the host runs from the repository root and must pass when this unit is complete.
+
+The host asks the Decision model who executes that unit. If it keeps the unit with you, implement that unit yourself. If it delegates, the host suspends the call, a small model works in this repository, the host runs acceptance, and the tool returns the changed files and actual verification outcome. Failed changes are rolled back; then complete the unit yourself. Re-read files changed by the child before editing them.
+
+After a unit settles, submit another candidate only when the goal, scope, dependencies, or acceptance materially change. Do not ask repeatedly about an unchanged unit, submit already implemented work, or nominate commits, cleanup, or routine final test execution. If you still lack code facts, inspect first; report uncertainties explicitly instead of inventing facts.",
+  "tool": {
+    "description": "Declare one bounded, independently verifiable work segment and let the host decide whether the parent or a delegated candidate executes it. Call it before starting that segment. Returns whether the segment was delegated and verified, or kept with you to do yourself.",
+    "name": "request_delegation",
+    "parameters": {
+      "properties": {
+        "acceptance": {
+          "description": "One command line the host runs verbatim from the repository root; it must pass once the segment is complete.",
+          "type": "string",
+        },
+        "expected_result": {
+          "description": "What the segment must produce: a patch, an analysis, or a verification.",
+          "type": "string",
+        },
+        "goal": {
+          "description": "The specific problem this segment solves, in one sentence.",
+          "type": "string",
+        },
+        "independence": {
+          "description": "Why the parent conversation and coupled shared invariants are not required for this segment.",
+          "type": "string",
+        },
+        "known_facts": {
+          "description": "Concrete code facts and dependencies already confirmed before this call.",
+          "type": "string",
+        },
+        "scope": {
+          "description": "The files, symbols, or directories the segment may inspect or change.",
+          "type": "string",
+        },
+      },
+      "required": [
+        "goal",
+        "scope",
+        "known_facts",
+        "independence",
+        "expected_result",
+        "acceptance",
+      ],
+      "type": "object",
+    },
+  },
+}
+`;

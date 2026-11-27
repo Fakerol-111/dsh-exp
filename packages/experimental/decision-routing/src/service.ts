@@ -544,11 +544,18 @@ export class DecisionRoutingService extends Service {
       ({ status: 'blocked', reason, message })
     const session = input.agent.session
     const delegation = this.delegation
-    if (delegation === undefined || this.config.delegation?.mode !== 'apply') {
+    if (!this.config.enabled || this.config.mode !== 'apply'
+      || delegation === undefined || this.config.delegation?.mode !== 'apply') {
       return blocked('delegation_disabled', 'The host is not routing explicit segments; do this work yourself now.')
     }
     if (session.header.origin === 'subagent') {
       return blocked('subagent_session', 'A delegated worker may not delegate again; do this work yourself now.')
+    }
+    if (input.request.knownFacts.trim() === '' || input.request.independence.trim() === '') {
+      return blocked(
+        'segment_evidence_missing',
+        'The host needs concrete known_facts and an independence explanation before asking the Decision; inspect the repository and call again, or do this work yourself now.',
+      )
     }
     const intentLine = segmentIntentLine(input.request)
     if (parseWorkIntent(intentLine) === undefined) {
@@ -587,7 +594,7 @@ export class DecisionRoutingService extends Service {
         repositoryPath: session.header.cwd ?? 'unknown',
         alreadyChangedFiles: signals.changedFiles,
       },
-    }, currentTask(session, []), maxStateBytes)
+    }, input.request.goal.trim(), maxStateBytes)
     if (state === undefined) {
       return blocked('state_too_large', 'The host could not bound the routing state; do this work yourself now.')
     }
@@ -598,10 +605,18 @@ export class DecisionRoutingService extends Service {
     try {
       result = await client.decide(
         { model: route.model, state, questions },
-        input.signal,
+        AbortSignal.any([input.signal, deadline.signal]),
         input.signal,
         deadline.signal,
-        native => intentAudit(native, questions),
+        native => ({
+          ...intentAudit(native, questions),
+          decisionId,
+          parentAgentId: input.agent.id,
+          parentSessionId: session.id,
+          turn: signals.turn,
+          step: signals.step,
+          source: 'request',
+        }),
       )
     } finally {
       deadline.dispose()
@@ -614,6 +629,12 @@ export class DecisionRoutingService extends Service {
     }
     const mapped = mapAnswers(result, baseline, [], this.config, questions, options)
     const answer = mapped.suggestions.find(entry => entry.check === 'handoff')
+    if (answer?.kind === 'unavailable') {
+      return {
+        status: 'kept', decisionId, reason: `decision_${answer.reason}`,
+        message: 'The routing decision was unavailable, so the host kept this segment with you. Do it yourself now.',
+      }
+    }
     const suggestion = answer?.kind === 'suggestion' ? answer : undefined
     const option = suggestion === undefined
       ? undefined
@@ -629,10 +650,17 @@ export class DecisionRoutingService extends Service {
       input.agent, option, decisionId, signals.turn, signals.step, input.signal,
       mapped.intent, intentLine, signals.changedFiles, 'inline',
     )
+    if (outcome.status === 'blocked') {
+      return {
+        status: 'blocked', decisionId, candidateId: outcome.candidateId,
+        ...outcome.reason === undefined ? {} : { reason: outcome.reason },
+        message: 'The host could not start the selected worker; no delegated work was completed. Do this segment yourself now.',
+      }
+    }
     return {
       status: 'delegated',
       decisionId,
-      ...outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId },
+      candidateId: outcome.candidateId,
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
       message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
     }
@@ -2130,6 +2158,8 @@ function handoffQuestion(
  */
 function segmentIntentLine(request: DecisionSegmentRequest): string {
   return `Work intent: goal ${request.goal.trim()}; scope ${request.scope.trim()}; `
+    + `known facts ${request.knownFacts.trim().replace(/\s+/gu, ' ')}; `
+    + `independence ${request.independence.trim().replace(/\s+/gu, ' ')}; `
     + `expected result ${request.expectedResult.trim()}; acceptance ${request.acceptance.trim()}`
 }
 

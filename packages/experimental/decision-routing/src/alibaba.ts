@@ -251,6 +251,8 @@ export class AlibabaDecisionClient {
         ...result.kind === 'success'
           ? {
             answers: result.answers,
+            ...result.requestId === undefined ? {} : { requestId: result.requestId },
+            ...result.serverLatencyMs === undefined ? {} : { serverLatencyMs: result.serverLatencyMs },
             ...result.nativeModel === undefined ? {} : { nativeModel: result.nativeModel },
             ...result.usage === undefined ? {} : { usage: result.usage },
           }

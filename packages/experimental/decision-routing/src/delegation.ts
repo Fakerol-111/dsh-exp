@@ -50,6 +50,7 @@ interface FileState {
 
 type FileSnapshot = ReadonlyMap<string, FileState>
 
+/** Declared segment text and the host-executed acceptance command. */
 export interface WorkIntent {
   readonly text: string
   readonly acceptance: string
@@ -214,6 +215,7 @@ export class DelegationController {
    * @param intentClarity - the Decision's classification of the declared intent.
    * @param intentText - assistant text that declared the work intent.
    * @param changedFiles - paths already changed before this segment started.
+   * @param deliver - queue one notice or return the settlement inside the calling tool.
    * @returns the outcome the parent records for this step.
    */
   async spawn(
@@ -262,12 +264,12 @@ export class DelegationController {
       return this.blocked(option, 'delegation_start_failed')
     }
 
-    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, ...intentClarity === undefined ? {} : { intentClarity } })
+    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, parentAgentId: agent.id, parentSessionId: session.id, childSessionId: activation.childId, ...intentClarity === undefined ? {} : { intentClarity } })
     let timeout: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
     const interrupt = new Promise<'timeout' | 'cancelled'>((resolveInterrupt) => {
-      timeout = setTimeout(() => resolveInterrupt('timeout'), this.config.timeoutMs)
-      onAbort = () => resolveInterrupt('cancelled')
+      timeout = setTimeout(() => { resolveInterrupt('timeout') }, this.config.timeoutMs)
+      onAbort = () => { resolveInterrupt('cancelled') }
       signal.addEventListener('abort', onAbort, { once: true })
       if (signal.aborted) resolveInterrupt('cancelled')
     })
@@ -275,7 +277,7 @@ export class DelegationController {
     let failure: string | undefined
     try {
       const settled = await Promise.race([
-        activation.result.then(value => ({ kind: 'result' as const, value }), error => ({ kind: 'error' as const, error })),
+        activation.result.then(value => ({ kind: 'result' as const, value }), (error: unknown) => ({ kind: 'error' as const, error })),
         interrupt.then(reason => ({ kind: reason })),
       ])
       if (settled.kind === 'result') result = settled.value
@@ -351,6 +353,11 @@ const ACCEPTANCE_FIELD = /(?:^|[;；])\s*(?:acceptance|验收)\s*[:：]?\s*([^;�
 /** Acceptance values that declare no runnable command. */
 const NO_ACCEPTANCE = /^(?:unknown|未知)$/iu
 
+/**
+ * Parse the first declared segment with a concrete acceptance command.
+ * @param text - assistant declaration or an explicit tool's assembled brief.
+ * @returns the segment and command, or undefined when either is missing.
+ */
 export function parseWorkIntent(text: string): WorkIntent | undefined {
   if (!text.trim()) return undefined
   const line = text.split(/\r?\n/).find(value => WORK_INTENT_PREFIX.test(value))

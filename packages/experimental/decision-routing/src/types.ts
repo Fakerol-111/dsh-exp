@@ -231,6 +231,10 @@ export interface DecisionSegmentRequest {
   readonly goal: string
   /** Code areas the segment may inspect or change. */
   readonly scope: string
+  /** Concrete code facts and dependencies already confirmed before the call. */
+  readonly knownFacts: string
+  /** Why the parent conversation and coupled changes are not required. */
+  readonly independence: string
   /** What the segment must produce: a patch, analysis, or verification. */
   readonly expectedResult: string
   /** One command line the host runs verbatim from the repository root. */

@@ -23,13 +23,13 @@ export const SEGMENT_TOOL_NAME = 'request_delegation'
 export const SEGMENT_PROMPT_SECTION = 'decision-routing:segment-tool'
 
 /** Model-facing rule for the explicit segment tool. */
-export const SEGMENT_TOOL_PROMPT = `To route one bounded piece of work, call \`${SEGMENT_TOOL_NAME}\` before you start it instead of doing it yourself.
+export const SEGMENT_TOOL_PROMPT = `After inspecting the repository and before your first implementation edit, submit your next concrete work segment with \`request_delegation\`. Choose the smallest useful unit with its own acceptance command. Keep changes that share lifecycle state together; separate independent user requirements instead of declaring the whole task as one segment.
 
-Call it only when the next piece of work is independent of what you are holding in this conversation, its inputs are already on disk, one command line can verify it from the repository root, and it is not already done. Give goal, scope, expected_result, and acceptance; acceptance is one shell command the host runs verbatim from the repository root.
+Give goal, scope, known_facts, independence, expected_result, and acceptance. known_facts names concrete code observations and dependencies you have confirmed. independence describes which dependencies are satisfied, what still needs the parent conversation, and any shared invariant or uncertainty. Do not certify the segment as independent just to get it delegated: the Decision model judges suitability from your report. acceptance is one command the host runs from the repository root and must pass when this unit is complete.
 
-The host asks the Decision model who executes the segment. If the Decision keeps it with you, you get a short message and do the work yourself. If the Decision delegates, the host suspends the call, a small model executes exactly that segment in this repository, the host runs the acceptance command, and the result reports the changed files and the verification outcome. A segment that fails verification is rolled back; then do the work yourself.
+The host asks the Decision model who executes that unit. If it keeps the unit with you, implement that unit yourself. If it delegates, the host suspends the call, a small model works in this repository, the host runs acceptance, and the tool returns the changed files and actual verification outcome. Failed changes are rolled back; then complete the unit yourself. Re-read files changed by the child before editing them.
 
-Do not call it for work that needs your conversation context, for several coupled changes that must land together, for analysis no command can verify, or for a segment you have already started.`
+After a unit settles, submit another candidate only when the goal, scope, dependencies, or acceptance materially change. Do not ask repeatedly about an unchanged unit, submit already implemented work, or nominate commits, cleanup, or routine final test execution. If you still lack code facts, inspect first; report uncertainties explicitly instead of inventing facts.`
 
 const TEXT_OUTPUT = {
   schema: { type: 'string' as const },
@@ -69,6 +69,16 @@ export function registerSegmentTool(ctx: Context, service: DecisionRoutingServic
           required: true,
           description: 'The files, symbols, or directories the segment may inspect or change.',
         },
+        known_facts: {
+          type: 'string',
+          required: true,
+          description: 'Concrete code facts and dependencies already confirmed before this call.',
+        },
+        independence: {
+          type: 'string',
+          required: true,
+          description: 'Why the parent conversation and coupled shared invariants are not required for this segment.',
+        },
         expected_result: {
           type: 'string',
           required: true,
@@ -91,6 +101,8 @@ export function registerSegmentTool(ctx: Context, service: DecisionRoutingServic
           request: {
             goal: args.goal,
             scope: args.scope,
+            knownFacts: args.known_facts,
+            independence: args.independence,
             expectedResult: args.expected_result,
             acceptance: args.acceptance,
           },

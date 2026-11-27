@@ -85,6 +85,8 @@ The rule covers only the next piece of work, not the whole task. The parent upda
 
 This is a soft constraint. The host neither verifies that the statement is true nor blocks a tool call that drifts from it. The Decision sees the declaration only on the next Agent Loop step, after the tool batch it announced has already run, so a decision can inform later work but cannot intercept or change an executed call.
 
+After investigation and before its first implementation edit, the parent nominates its next useful unit with `request_delegation`. The portable brief includes `goal`, `scope`, `known_facts`, `independence`, `expected_result`, and one executable `acceptance` command. The parent reports dependencies and uncertainty; Decision judges suitability. These claims reach both Decision and the child and are not certified by the host. Explicit routing sends the current segment goal as `task`; the full parent task and execution instructions stay with the parent. Empty evidence is rejected before a native call. A Decision that keeps the unit returns control to the parent; a selected child runs and is verified inside the tool call, then its result returns to the same parent Session. The request honors the Decision deadline; a failed worker start is reported as blocked. Native and delegation audits share the Decision id and parent identity, and the start record identifies the child Session.
+
 ### Delegation rules
 
 - A handoff judgment classifies only the next-work intent in `progress.lastAssistantClaim`, not the whole task. It requires `evidence: true`; the Decision sees the intent and candidate models, while the host requires a concrete acceptance command in the declaration before offering a handoff.

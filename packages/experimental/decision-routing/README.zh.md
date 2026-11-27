@@ -86,6 +86,8 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 
 这是软约束。宿主既不验证声明是否真实，也不阻止偏离意图的工具调用。Decision 只会在下一个 Agent Loop 步骤、也就是被声明的工具批次已经执行之后读取该意图，因此它能影响后续决策，但无法拦截或改变已执行的调用。
 
+父 Agent 完成调查后，在首次实现编辑前通过 `request_delegation` 提名下一项有用的工作。可独立交付的说明包含 `goal`、`scope`、`known_facts`、`independence`、`expected_result` 和一条可执行的 `acceptance` 命令。父 Agent 报告依赖与未知项，由 Decision 判断适合度。这些声明会同时交给 Decision 和子 Agent，宿主不为其真实性背书。显式路由的 `task` 仅包含当前工作段目标，完整父任务和执行说明仍由父 Agent 保留。空证据会在原生调用前被拒绝。Decision 选择保留时由父 Agent 继续；选择子 Agent 时在工具调用内执行和验收，结果回到同一父 Session。请求遵守 Decision 截止时间，子 Agent 启动失败会报告为阻塞。原生审计与委派审计共享 Decision 标识及父身份，启动记录还标明子 Session。
+
 ### 委派规则
 
 - 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。

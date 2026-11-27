@@ -5,7 +5,7 @@
  */
 
 import { afterEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,6 +28,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
+import { SEGMENT_TOOL_PROMPT } from '../src/tool.ts'
 import { startDecisionServer, type DecisionTestServer } from './fixtures/server.ts'
 
 const KEY_ENV = 'DECISION_ROUTING_SEGMENT_TEST_KEY'
@@ -119,47 +120,52 @@ interface Harness {
   readonly changedPath: string
   readonly child: PromiseWithResolvers<ChildResult>
   readonly started: PromiseWithResolvers<true>
-  readonly observed: { childCwd: string; started: boolean }
+  readonly observed: { childCwd: string; started: boolean; childPrompt: string }
 }
 
 /**
  * Boot the real Agent Loop, the plugin with the explicit tool, and a scripted
  * parent that requests one segment in its first reply.
  */
-async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> {
+async function setup(choice: string, acceptance = ACCEPTANCE, knownFacts = 'sub.txt is absent; the acceptance checks its existence.', options: { readonly decisionGate?: Promise<true>; readonly timeoutMs?: number; readonly failStart?: boolean; readonly routingEnabled?: boolean; readonly loopStage?: boolean } = {}): Promise<Harness> {
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-segment-'))
   activeDir = workspace
-  mkdirSync(workspace, { recursive: true })
+  mkdirSync(join(workspace, '.git'), { recursive: true })
   const changedPath = join(workspace, 'sub.txt')
   const child = Promise.withResolvers<ChildResult>()
   const started = Promise.withResolvers<true>()
-  const observed = { childCwd: '', started: false }
+  const observed = { childCwd: '', started: false, childPrompt: '' }
   const adapter = new ScriptedAdapter([
     () => segmentCallChunks('call-segment', {
       goal: 'create sub.txt with one line of text',
       scope: 'sub.txt',
+      known_facts: knownFacts,
+      independence: 'This creates a new file with no shared state or dependency changes.',
       expected_result: 'patch',
       acceptance,
     }),
     () => textChunks('done'),
   ])
-  const server = await startDecisionServer(() => ({
-    status: 200,
-    body: {
-      model: 'decision-model-preview',
-      request_id: 'segment-fixture',
-      answers: {
-        handoff: {
-          type: 'choice',
-          choice,
-          confidence: 0.9,
-          probabilities: { [choice]: 0.9 },
+  const server = await startDecisionServer(async (body) => {
+    if (Object.keys(body['questions'] as object).includes('handoff')) await options.decisionGate
+    return {
+      status: 200,
+      body: {
+        model: 'decision-model-preview',
+        request_id: 'segment-fixture',
+        answers: {
+          handoff: {
+            type: 'choice',
+            choice,
+            confidence: 0.9,
+            probabilities: { [choice]: 0.9 },
+          },
         },
+        usage: { input_tokens: 9 },
+        latency_ms: 1,
       },
-      usage: { input_tokens: 9 },
-      latency_ms: 1,
-    },
-  }))
+    }
+  })
   activeServer = server
   const ctx = new Context()
   activeCtx = ctx
@@ -174,8 +180,10 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
   ctx.llm.registerAdapter(['mock'], adapter)
   ctx.provide('subagents', {
     startActivation: async (spec: Record<string, unknown>) => {
+      if (options.failStart === true) throw new Error('worker unavailable')
       observed.childCwd = spec['cwd'] as string
       observed.started = true
+      observed.childPrompt = JSON.stringify(spec['prompt'])
       writeFileSync(join(observed.childCwd, 'sub.txt'), 'child\n')
       started.resolve(true)
       return {
@@ -188,15 +196,16 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
   })
   process.env[KEY_ENV] = 'test-key'
   await ctx.plugin(plugin, {
-    enabled: true,
+    enabled: options.routingEnabled ?? true,
     mode: 'apply',
-    stages: { taskStart: false, agentLoop: true },
+    stages: { taskStart: false, agentLoop: options.loopStage ?? true },
     decision: {
       provider: 'alibaba',
       model: 'decision-model-preview',
       endpoint: server.url,
       apiKeyEnv: KEY_ENV,
-      timeoutMs: 2_000,
+      timeoutMs: options.timeoutMs ?? 2_000,
+      auditPath: join(workspace, '.git', 'native-audit.jsonl'),
     },
     candidates: [],
     effortSelection: 'off',
@@ -207,6 +216,7 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
     delegation: {
       mode: 'apply',
       provider: 'spawn',
+      auditPath: join(workspace, '.git', 'delegation-audit.jsonl'),
       maxPerTask: 1,
       offerAfterToolBatches: 1,
       timeoutMs: 60_000,
@@ -226,9 +236,9 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
 function toolResultText(agent: Agent, name: string): string {
   const events = agent.session.snapshotEvents()
   const call = events.find(event => event.type === 'tool/call' && event.data.name === name)
-  if (call === undefined) return ''
+  if (call === undefined || call.type !== 'tool/call') return ''
   const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === call.data.callId)
-  if (result === undefined) return ''
+  if (result === undefined || result.type !== 'tool/result') return ''
   return result.data.message.content
     .flatMap(block => block.type === 'text' ? [block.text] : [])
     .join('\n')
@@ -261,6 +271,23 @@ describe('explicit segment routing through the real Agent Loop', () => {
     // The parent is suspended inside the tool call, so its second request has not started.
     expect(harness.adapter.requests).toHaveLength(1)
     expect(harness.observed.childCwd).toBe(harness.workspace)
+    expect(harness.observed.childPrompt).toContain('sub.txt is absent')
+    expect(harness.observed.childPrompt).toContain('no shared state')
+    const parentPrompt = harness.adapter.requests[0]!.messages.filter(message => message.role === 'system')
+      .flatMap(message => message.content).flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+    expect(parentPrompt).toContain(SEGMENT_TOOL_PROMPT)
+    expect({
+      parentRule: parentPrompt.slice(
+        parentPrompt.indexOf(SEGMENT_TOOL_PROMPT), parentPrompt.indexOf(SEGMENT_TOOL_PROMPT) + SEGMENT_TOOL_PROMPT.length,
+      ),
+      tool: harness.adapter.requests[0]!.tools?.find(tool => tool.name === 'request_delegation'),
+      childBrief: (JSON.parse(harness.observed.childPrompt) as { text: string }[])[0]!.text.replaceAll(harness.workspace, '<workspace>'),
+    }).toMatchSnapshot()
+    const request = harness.server.requests.find(request => Object.keys(request.body['questions'] as object).join() === 'handoff')!
+    expect(JSON.stringify(request.body['state'])).toContain('sub.txt is absent')
+    expect(JSON.stringify(request.body['state'])).toContain('no shared state')
+    expect((request.body['state'] as { task: string }).task).toBe('create sub.txt with one line of text')
+    expect(JSON.stringify(request.body['state'])).not.toContain('do the task')
     expect(existsSync(harness.changedPath)).toBe(true)
 
     harness.child.resolve({ output: [{ type: 'text', text: 'wrote sub.txt' }], stopReason: 'completed' })
@@ -278,6 +305,12 @@ describe('explicit segment routing through the real Agent Loop', () => {
     const handoff = calls[0]!['handoff'] as { instructions?: string }
     expect(handoff.instructions).toContain('before starting it')
     expect(handoff.instructions).not.toContain('preceded the observed tool results')
+    const native = readFileSync(join(harness.workspace, '.git', 'native-audit.jsonl'), 'utf8').trim().split('\n')
+      .map(line => JSON.parse(line) as { mapped?: { source?: string; decisionId: string; parentSessionId: string }; requestId?: string })
+      .find(record => record.mapped?.source === 'request')!
+    const start = JSON.parse(readFileSync(join(harness.workspace, '.git', 'delegation-audit.jsonl'), 'utf8').split('\n')[0]!) as Record<string, unknown>
+    expect(native.requestId).toBe('segment-fixture')
+    expect(start).toMatchObject({ decisionId: native.mapped!.decisionId, parentSessionId: native.mapped!.parentSessionId, parentAgentId: 'segment-parent', childSessionId: 'child-1' })
   })
 
   it('keeps the segment with the parent when the Decision says continue', async () => {
@@ -290,6 +323,79 @@ describe('explicit segment routing through the real Agent Loop', () => {
     const result = toolResultText(harness.agent, 'request_delegation')
     expect(result).toContain('kept this segment with you')
     expect(segmentCalls(harness.server)).toHaveLength(1)
+  })
+
+  it('continues the same parent when the native segment request exceeds its deadline', async () => {
+    const gate = Promise.withResolvers<true>()
+    try {
+      const harness = await setup('delegate:flash', ACCEPTANCE, 'sub.txt is absent', { decisionGate: gate.promise, timeoutMs: 50 })
+      send(harness.agent)
+      await harness.agent.whenIdle()
+      expect(harness.observed.started).toBe(false)
+      expect(toolResultText(harness.agent, 'request_delegation')).toContain('decision was unavailable')
+      expect(harness.adapter.requests).toHaveLength(2)
+    } finally {
+      gate.resolve(true)
+    }
+  })
+
+  it('reports a worker start failure without claiming delegated changes were completed', async () => {
+    const harness = await setup('delegate:flash', ACCEPTANCE, 'sub.txt is absent', { failStart: true })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+    expect(harness.observed.started).toBe(false)
+    expect(existsSync(harness.changedPath)).toBe(false)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('could not start the selected worker')
+    expect(harness.adapter.requests).toHaveLength(2)
+  })
+
+  it('rolls back a failed explicit segment and returns the failure to the same parent', async () => {
+    const harness = await setup('delegate:flash', 'node -e "process.exit(3)"')
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'claimed complete' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+    expect(existsSync(harness.changedPath)).toBe(false)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('已回滚')
+    expect(harness.adapter.requests).toHaveLength(2)
+  })
+
+  it('routes explicit work without per-step routing when the loop stage is disabled', async () => {
+    const harness = await setup('continue', ACCEPTANCE, 'sub.txt is absent', { loopStage: false })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+    expect(harness.observed.started).toBe(false)
+    expect(harness.server.requests).toHaveLength(1)
+    expect(segmentCalls(harness.server)).toHaveLength(1)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('kept this segment with you')
+  })
+
+  it('honors the global routing switch for direct explicit tool calls', async () => {
+    const harness = await setup('delegate:flash', ACCEPTANCE, 'sub.txt is absent', { routingEnabled: false })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+    expect(harness.observed.started).toBe(false)
+    expect(segmentCalls(harness.server)).toHaveLength(0)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('not routing explicit segments')
+  })
+
+  it('reports an unoffered native choice as an unavailable decision rather than a valid continue', async () => {
+    const harness = await setup('delegate:unknown')
+    send(harness.agent)
+    await harness.agent.whenIdle()
+    expect(harness.observed.started).toBe(false)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('decision was unavailable')
+    expect(segmentCalls(harness.server)).toHaveLength(1)
+  })
+
+  it('returns missing segment evidence without asking the Decision or starting a child', async () => {
+    const harness = await setup('delegate:flash', ACCEPTANCE, '   ')
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    expect(harness.observed.started).toBe(false)
+    expect(segmentCalls(harness.server)).toHaveLength(0)
+    expect(toolResultText(harness.agent, 'request_delegation')).toContain('needs concrete known_facts')
   })
 
   it('blocks an acceptance the host cannot parse without calling the Decision', async () => {
