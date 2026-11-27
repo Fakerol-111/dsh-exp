@@ -1,11 +1,11 @@
 /**
  * Explicit segment routing through the real Agent Loop: the parent calls
  * `request_delegation`, the host asks the Decision who executes the declared
- * segment, and the outcome returns in that tool result.
+ * segment, and the host settlement returns in that tool result.
  */
 
 import { afterEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,20 +28,35 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
-import { startDecisionServer, type DecisionTestServer } from './fixtures/server.ts'
+import { startDecisionServer, type DecisionReply, type DecisionTestServer } from './fixtures/server.ts'
 
 const KEY_ENV = 'DECISION_ROUTING_SEGMENT_TEST_KEY'
 const ACCEPTANCE = 'node -e "process.exit(require(\'node:fs\').existsSync(\'sub.txt\')?0:3)"'
+const FAILING_ACCEPTANCE = 'node -e "process.exit(3)"'
 
 /** One child result the fixture controls. */
 interface ChildResult {
   readonly output: readonly ContentBlock[]
   readonly stopReason: string
+  readonly diagnostic?: string
+}
+
+interface HarnessOptions {
+  readonly choice?: string
+  readonly acceptance?: string
+  readonly scope?: string
+  /** Effect the fake child applies in the shared workspace before it settles. */
+  readonly childEffect?: (workspace: string) => void
+  readonly childResult?: ChildResult
+  readonly decision?: DecisionReply
+  readonly artifactDir?: string
+  readonly budget?: { readonly maxRequests: number; readonly maxTokens: number; readonly stallResponses: number }
 }
 
 let activeCtx: Context | undefined
 let activeServer: DecisionTestServer | undefined
 let activeDir: string | undefined
+let activeArtifactDir: string | undefined
 
 afterEach(async () => {
   Reflect.deleteProperty(process.env, KEY_ENV)
@@ -51,7 +66,16 @@ afterEach(async () => {
   activeServer = undefined
   if (activeDir !== undefined) rmSync(activeDir, { recursive: true, force: true })
   activeDir = undefined
+  if (activeArtifactDir !== undefined) rmSync(activeArtifactDir, { recursive: true, force: true })
+  activeArtifactDir = undefined
 })
+
+/** A temporary directory outside the workspace for one run's segment artifacts. */
+function artifactDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'decision-routing-artifacts-'))
+  activeArtifactDir = dir
+  return dir
+}
 
 function textChunks(text: string): StreamChunk[] {
   return [
@@ -63,7 +87,7 @@ function textChunks(text: string): StreamChunk[] {
   ]
 }
 
-/** Stream one `request_delegation` call with the given segment fields. */
+/** Stream one `request_delegation` call with the given package fields. */
 function segmentCallChunks(callId: string, args: Record<string, string>): StreamChunk[] {
   const id = brandString<ToolCallId>(callId)
   const argumentsJson = JSON.stringify(args)
@@ -126,7 +150,9 @@ interface Harness {
  * Boot the real Agent Loop, the plugin with the explicit tool, and a scripted
  * parent that requests one segment in its first reply.
  */
-async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> {
+async function setup(options: HarnessOptions = {}): Promise<Harness> {
+  const choice = options.choice ?? 'delegate:flash'
+  const acceptance = options.acceptance ?? ACCEPTANCE
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-segment-'))
   activeDir = workspace
   mkdirSync(workspace, { recursive: true })
@@ -137,13 +163,15 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
   const adapter = new ScriptedAdapter([
     () => segmentCallChunks('call-segment', {
       goal: 'create sub.txt with one line of text',
-      scope: 'sub.txt',
-      expected_result: 'patch',
+      scope: options.scope ?? 'sub.txt',
+      facts: 'sub.txt does not exist yet; acceptance checks its existence',
+      direction: 'create exactly one text line; do not export anything',
       acceptance,
+      stop_if: 'the file cannot be created',
     }),
     () => textChunks('done'),
   ])
-  const server = await startDecisionServer(() => ({
+  const server = await startDecisionServer(() => options.decision ?? ({
     status: 200,
     body: {
       model: 'decision-model-preview',
@@ -176,7 +204,7 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
     startActivation: async (spec: Record<string, unknown>) => {
       observed.childCwd = spec['cwd'] as string
       observed.started = true
-      writeFileSync(join(observed.childCwd, 'sub.txt'), 'child\n')
+      options.childEffect?.(observed.childCwd)
       started.resolve(true)
       return {
         childId: 'child-1',
@@ -202,7 +230,7 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
     effortSelection: 'off',
     modelSwitch: 'off',
     evidence: true,
-    maxStateBytes: 4_096,
+    maxStateBytes: 8_192,
     maxToolSummaryBytes: 512,
     delegation: {
       mode: 'apply',
@@ -211,6 +239,8 @@ async function setup(choice: string, acceptance = ACCEPTANCE): Promise<Harness> 
       offerAfterToolBatches: 1,
       timeoutMs: 60_000,
       acceptanceTimeoutMs: 10_000,
+      ...options.artifactDir === undefined ? {} : { artifactDir: options.artifactDir },
+      ...options.budget === undefined ? {} : options.budget,
       candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     },
   })
@@ -253,7 +283,7 @@ function send(agent: Agent): void {
 
 describe('explicit segment routing through the real Agent Loop', () => {
   it('delegates the declared segment and reports the verified result in the tool result', async () => {
-    const harness = await setup('delegate:flash')
+    const harness = await setup({ childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n') })
     send(harness.agent)
     await harness.started.promise
     await Promise.resolve()
@@ -268,7 +298,7 @@ describe('explicit segment routing through the real Agent Loop', () => {
 
     expect(harness.adapter.requests).toHaveLength(2)
     const result = toolResultText(harness.agent, 'request_delegation')
-    expect(result).toContain('已经完成')
+    expect(result).toContain('委派结算：verified')
     expect(result).toContain('sub.txt')
     // One native call carried only the handoff question.
     const calls = segmentCalls(harness.server)
@@ -277,11 +307,11 @@ describe('explicit segment routing through the real Agent Loop', () => {
     // The tool path states its own evidence rule: the segment has not started yet.
     const handoff = calls[0]!['handoff'] as { instructions?: string }
     expect(handoff.instructions).toContain('before starting it')
-    expect(handoff.instructions).not.toContain('preceded the observed tool results')
+    expect(handoff.instructions).toContain('scoped change')
   })
 
   it('keeps the segment with the parent when the Decision says continue', async () => {
-    const harness = await setup('continue')
+    const harness = await setup({ choice: 'continue' })
     send(harness.agent)
     await harness.agent.whenIdle()
 
@@ -292,8 +322,18 @@ describe('explicit segment routing through the real Agent Loop', () => {
     expect(segmentCalls(harness.server)).toHaveLength(1)
   })
 
+  it('keeps the segment with the parent when the Decision call fails', async () => {
+    const harness = await setup({ decision: { status: 500, body: { error: 'unavailable' } } })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    expect(harness.observed.started).toBe(false)
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('routing decision was unavailable')
+  })
+
   it('blocks an acceptance the host cannot parse without calling the Decision', async () => {
-    const harness = await setup('delegate:flash', 'node -e "1"; rm -rf /')
+    const harness = await setup({ acceptance: 'node -e "1"; rm -rf /' })
     send(harness.agent)
     await harness.agent.whenIdle()
 
@@ -301,5 +341,102 @@ describe('explicit segment routing through the real Agent Loop', () => {
     const result = toolResultText(harness.agent, 'request_delegation')
     expect(result).toContain('must be one command line')
     expect(segmentCalls(harness.server)).toHaveLength(0)
+  })
+
+  it('blocks a scope that names no repository path', async () => {
+    const harness = await setup({ scope: 'the fetch body utility' })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    expect(harness.observed.started).toBe(false)
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('at least one repository-relative')
+    expect(segmentCalls(harness.server)).toHaveLength(0)
+  })
+
+  it('keeps a scoped partial change when acceptance still fails', async () => {
+    const harness = await setup({
+      acceptance: FAILING_ACCEPTANCE,
+      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'partial\n'),
+    })
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'wrote half of it' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('partial_unverified')
+    expect(result).toContain('改动已保留')
+    expect(result).toContain('wrote half of it')
+    // The partial change stays on disk for the parent to read and repair.
+    expect(existsSync(harness.changedPath)).toBe(true)
+    expect(readFileSync(harness.changedPath, 'utf8')).toBe('partial\n')
+  })
+
+  it('reports no_progress when the executor leaves no change', async () => {
+    const harness = await setup()
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'nothing to do' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('no_progress')
+    expect(existsSync(harness.changedPath)).toBe(false)
+  })
+
+  it('archives and rolls back an out-of-scope change without touching the parent change', async () => {
+    const dir = artifactDir()
+    const harness = await setup({
+      scope: 'sub.txt',
+      artifactDir: dir,
+      childEffect: (workspace) => {
+        writeFileSync(join(workspace, 'parent.txt'), 'child overwrote this\n')
+        writeFileSync(join(workspace, 'sub.txt'), 'child\n')
+      },
+    })
+    writeFileSync(join(harness.workspace, 'parent.txt'), 'parent wrote this\n')
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'changed both' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    const result = toolResultText(harness.agent, 'request_delegation')
+    expect(result).toContain('unsafe_or_unknown')
+    expect(result).toContain('已回滚')
+    // Out-of-scope change is undone; the parent's own earlier content is restored.
+    expect(readFileSync(join(harness.workspace, 'parent.txt'), 'utf8')).toBe('parent wrote this\n')
+    expect(existsSync(harness.changedPath)).toBe(false)
+    // The unsafe run is archived before rollback.
+    const run = readdirSync(dir)[0]!
+    expect(readFileSync(join(dir, run, 'SHA256SUMS'), 'utf8')).toContain('patch.diff')
+    expect(JSON.parse(readFileSync(join(dir, run, 'settlement.json'), 'utf8'))).toMatchObject({
+      kind: 'unsafe_or_unknown',
+      unsettledToolCall: false,
+      outOfScope: ['parent.txt'],
+    })
+  })
+
+  it('archives a verified change as a patch with hashes', async () => {
+    const dir = artifactDir()
+    const harness = await setup({
+      artifactDir: dir,
+      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n'),
+    })
+    send(harness.agent)
+    await harness.started.promise
+    harness.child.resolve({ output: [{ type: 'text', text: 'wrote sub.txt' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    const run = readdirSync(dir)[0]!
+    const patch = readFileSync(join(dir, run, 'patch.diff'), 'utf8')
+    expect(patch).toContain('+++ b/sub.txt')
+    const sums = readFileSync(join(dir, run, 'SHA256SUMS'), 'utf8')
+    expect(sums).toContain('patch.diff')
+    expect(sums).toContain('settlement.json')
+    expect(JSON.parse(readFileSync(join(dir, run, 'settlement.json'), 'utf8'))).toMatchObject({
+      kind: 'verified',
+      files: ['sub.txt'],
+    })
   })
 })

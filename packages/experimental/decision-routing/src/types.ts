@@ -75,6 +75,14 @@ export interface DecisionDelegationConfig {
   readonly timeoutMs?: number
   /** Host-side acceptance deadline in milliseconds; defaults to 120000. */
   readonly acceptanceTimeoutMs?: number
+  /** Completed executor responses allowed per segment; defaults to 24. */
+  readonly maxRequests?: number
+  /** Reported executor tokens allowed per segment; defaults to 600000. */
+  readonly maxTokens?: number
+  /** Consecutive responses without a write attempt that stop the executor; defaults to 8. */
+  readonly stallResponses?: number
+  /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
+  readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */
@@ -229,12 +237,53 @@ export interface DecisionAgentLoopOutcome {
 export interface DecisionSegmentRequest {
   /** Specific problem the segment solves. */
   readonly goal: string
-  /** Code areas the segment may inspect or change. */
+  /** Repository-relative paths the segment may inspect or change. */
   readonly scope: string
-  /** What the segment must produce: a patch, analysis, or verification. */
-  readonly expectedResult: string
-  /** One command line the host runs verbatim from the repository root. */
+  /** Located entry points, code facts, source references, and unknown dependencies. */
+  readonly facts: string
+  /** Implementation direction and invariants the segment must preserve. */
+  readonly direction: string
+  /** One command line the host runs verbatim from the repository root, and what it covers. */
   readonly acceptance: string
+  /** Condition under which the executor must stop and hand the segment back. */
+  readonly stopIf: string
+}
+
+/** How one delegated segment's actual workspace state settled. */
+export type DecisionSegmentSettlementKind =
+  | 'verified'
+  | 'partial_unverified'
+  | 'no_progress'
+  | 'unsafe_or_unknown'
+
+/** What the host observed after one delegated executor stopped. */
+export interface DecisionSegmentSettlement {
+  /** Verified keeps changes; partial keeps scoped unverified changes; no_progress changes nothing; unsafe rolls back. */
+  readonly kind: DecisionSegmentSettlementKind
+  /** Repository-relative paths whose content differs from the segment start. */
+  readonly files: readonly string[]
+  /** Whether the declared acceptance ran, and its result; `ran: false` means unexecuted, not failed. */
+  readonly acceptance: { readonly command: string; readonly ran: boolean; readonly passed: boolean; readonly output: string }
+  /** Why the executor stopped, when the runtime reported it. */
+  readonly stopReason?: string
+  /** Child Session the host monitored, when it could resolve that session. */
+  readonly childSessionId?: string
+  /** Host-classified failure, e.g. `MALFORMED_RESPONSE`, `repeated_tool_call`, or `no_progress_stall`. */
+  readonly failureType?: string
+  /** Directory holding the segment patch, hashes, settlement record, and child events, when configured. */
+  readonly artifactDir?: string
+  /** SHA256 of the exported patch file, when one was written. */
+  readonly patchSha256?: string
+  /** Completed assistant responses the executor produced. */
+  readonly requests: number
+  /** Prompt, cache, and completion tokens the executor reported. */
+  readonly tokens: number
+  /** Responses after which the executor reported no usage; unknown, never counted as zero. */
+  readonly unknownUsageRequests: number
+  /** Wall time the executor and its acceptance took, in milliseconds. */
+  readonly durationMs: number
+  /** Whether the host restored the segment-start file contents. */
+  readonly rolledBack: boolean
 }
 
 /**
@@ -258,6 +307,8 @@ export interface DecisionSegmentOutcome {
   readonly candidateId?: string
   /** Paths the delegated execution changed; empty on a kept or blocked segment. */
   readonly files?: readonly string[]
+  /** Observable settlement of a delegated segment; absent when nothing was delegated. */
+  readonly settlement?: DecisionSegmentSettlement
   /** Wall time the delegated execution and its acceptance took, in milliseconds. */
   readonly waitMs?: number
 }

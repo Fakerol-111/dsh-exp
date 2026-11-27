@@ -24,11 +24,8 @@ export const SEGMENT_PROMPT_SECTION = 'decision-routing:segment-tool'
 
 /** Model-facing rule for the explicit segment tool. */
 export const SEGMENT_TOOL_PROMPT = `To route one bounded piece of work, call \`${SEGMENT_TOOL_NAME}\` before you start it instead of doing it yourself.
-
-Call it only when the next piece of work is independent of what you are holding in this conversation, its inputs are already on disk, one command line can verify it from the repository root, and it is not already done. Give goal, scope, expected_result, and acceptance; acceptance is one shell command the host runs verbatim from the repository root.
-
-The host asks the Decision model who executes the segment. If the Decision keeps it with you, you get a short message and do the work yourself. If the Decision delegates, the host suspends the call, a small model executes exactly that segment in this repository, the host runs the acceptance command, and the result reports the changed files and the verification outcome. A segment that fails verification is rolled back; then do the work yourself.
-
+Call it only when the next piece of work is independent of what you are holding in this conversation, its inputs are already on disk, one command line can verify it from the repository root, and it is not already done. Pass a short package: goal, scope (comma-separated repository-relative file or directory paths you allow it to touch), facts (the entry points, code facts, source references, and unknown dependencies you already found), direction (the implementation direction and invariants to preserve), acceptance (one shell command the host runs verbatim from the repository root), and stop_if (when to stop and hand the segment back). Facts and direction are what keep the executor from repeating your investigation, so paste the concrete references instead of asking it to explore; do not write the whole patch or a design document.
+The host asks the Decision model who executes the segment. If the Decision keeps it with you, you get a short message and do the work yourself. If the Decision delegates, the host suspends the call, a small model executes exactly that segment in this repository under a request, token, and time budget, and the host settles what it left on disk. A scoped change that passes acceptance is verified. A scoped change that is incomplete or fails acceptance is kept as partial_unverified, with the changed files, the acceptance result, the stop reason, and the artifact path. An out-of-scope change or a run with an unsettled tool call is archived and rolled back. Read the actual diff before you keep, repair, or revert a partial change.
 Do not call it for work that needs your conversation context, for several coupled changes that must land together, for analysis no command can verify, or for a segment you have already started.`
 
 const TEXT_OUTPUT = {
@@ -36,9 +33,9 @@ const TEXT_OUTPUT = {
   render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }],
 }
 
-const TOOL_DESCRIPTION = 'Declare one bounded, independently verifiable work segment and let the host decide whether the parent or a '
-  + 'delegated candidate executes it. Call it before starting that segment. Returns whether the segment was delegated and '
-  + 'verified, or kept with you to do yourself.'
+const TOOL_DESCRIPTION = 'Declare one bounded, independently verifiable work segment with a short package and let the host decide whether the parent or a '
+  + 'delegated candidate executes it. Call it before starting that segment. Returns the host settlement: verified, partial_unverified, no_progress, '
+  + 'or unsafe_or_unknown with the changed files and check result.'
 
 /**
  * Register the explicit segment tool and its prompt section.
@@ -67,17 +64,27 @@ export function registerSegmentTool(ctx: Context, service: DecisionRoutingServic
         scope: {
           type: 'string',
           required: true,
-          description: 'The files, symbols, or directories the segment may inspect or change.',
+          description: 'Comma-separated repository-relative file or directory paths the segment may change.',
         },
-        expected_result: {
+        facts: {
           type: 'string',
           required: true,
-          description: 'What the segment must produce: a patch, an analysis, or a verification.',
+          description: 'Entry points, code facts, source references, and unknown dependencies already located.',
+        },
+        direction: {
+          type: 'string',
+          required: true,
+          description: 'The implementation direction and the invariants the change must preserve.',
         },
         acceptance: {
           type: 'string',
           required: true,
           description: 'One command line the host runs verbatim from the repository root; it must pass once the segment is complete.',
+        },
+        stop_if: {
+          type: 'string',
+          required: true,
+          description: 'Condition under which the executor must stop and hand the segment back.',
         },
       },
       output: TEXT_OUTPUT,
@@ -91,8 +98,10 @@ export function registerSegmentTool(ctx: Context, service: DecisionRoutingServic
           request: {
             goal: args.goal,
             scope: args.scope,
-            expectedResult: args.expected_result,
+            facts: args.facts,
+            direction: args.direction,
             acceptance: args.acceptance,
+            stopIf: args.stop_if,
           },
           signal: exec.signal,
         })

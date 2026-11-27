@@ -175,6 +175,10 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     offerAfterToolBatches: z.number().step(1).min(0),
     timeoutMs: z.number().step(1).min(1),
     acceptanceTimeoutMs: z.number().step(1).min(1),
+    maxRequests: z.number().step(1).min(1),
+    maxTokens: z.number().step(1).min(1),
+    stallResponses: z.number().step(1).min(1),
+    artifactDir: z.string(),
     candidates: z.array(z.object({
       id: z.string(),
       provider: z.string(),
@@ -217,8 +221,18 @@ export interface ResolvedDelegationConfig {
   readonly offerAfterToolBatches: number
   readonly timeoutMs: number
   readonly acceptanceTimeoutMs: number
+  /** Executor budget for one segment; every limit is checked after each response. */
+  readonly budget: ResolvedSegmentBudget
+  readonly artifactDir: string | undefined
   readonly candidates: readonly DecisionCandidateConfig[]
   readonly auditPath: string | undefined
+}
+
+/** Validated executor budget for one delegated segment. */
+export interface ResolvedSegmentBudget {
+  readonly maxRequests: number
+  readonly maxTokens: number
+  readonly stallResponses: number
 }
 
 /** Validated switch limits with defaults applied. */
@@ -252,6 +266,14 @@ const DEFAULT_ESCALATE_ON_FAILURE = true
 function nonNegativeInteger(name: string, value: number): number {
   if (!Number.isInteger(value) || value < 0) {
     throw new Error(`decision-routing: modelSwitchLimits.${name} must be a non-negative integer`)
+  }
+  return value
+}
+
+/** Validate one positive integer delegation limit. */
+function positiveInteger(name: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`decision-routing: ${name} must be a positive integer`)
   }
   return value
 }
@@ -342,6 +364,11 @@ function resolveDelegation(
   if (!Number.isInteger(acceptanceTimeoutMs) || acceptanceTimeoutMs <= 0) {
     throw new Error('decision-routing: delegation.acceptanceTimeoutMs must be a positive integer')
   }
+  const budget: ResolvedSegmentBudget = {
+    maxRequests: positiveInteger('delegation.maxRequests', config.maxRequests ?? 24),
+    maxTokens: positiveInteger('delegation.maxTokens', config.maxTokens ?? 600_000),
+    stallResponses: positiveInteger('delegation.stallResponses', config.stallResponses ?? 8),
+  }
   const delegationCandidates = candidates(config.candidates)
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
@@ -353,6 +380,8 @@ function resolveDelegation(
     offerAfterToolBatches,
     timeoutMs,
     acceptanceTimeoutMs,
+    budget,
+    artifactDir: config.artifactDir?.trim() || undefined,
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
   }

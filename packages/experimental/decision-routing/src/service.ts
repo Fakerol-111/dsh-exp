@@ -31,6 +31,7 @@ import { resolveCatalog, settleWithCancellation, type ResolvedCandidate, type Ro
 import { agentLoopEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
 import {
   DelegationController,
+  parseScopePaths,
   parseWorkIntent,
   type DelegationOption,
 } from './delegation.ts'
@@ -557,6 +558,13 @@ export class DecisionRoutingService extends Service {
         'The acceptance must be one command line the host runs from the repository root, without ";" or an empty value. Fix the arguments and call again, or do this work yourself now.',
       )
     }
+    const scopePrefixes = parseScopePaths(input.request.scope)
+    if (scopePrefixes.length === 0) {
+      return blocked(
+        'scope_invalid',
+        'The scope must name at least one repository-relative file or directory path, comma separated; the host needs it to tell a scoped change from an out-of-scope one. Fix the arguments and call again, or do this work yourself now.',
+      )
+    }
     const options = delegation.availableFor(session)
     if (options.length === 0) {
       return blocked('delegation_budget_exhausted', 'This task already used its delegation budget; do this work yourself now.')
@@ -583,6 +591,14 @@ export class DecisionRoutingService extends Service {
       },
       ...recentToolResults === undefined ? {} : { recentToolResults },
       progress: { lastAssistantClaim: intentLine },
+      package: {
+        goal: input.request.goal.trim(),
+        allowedPaths: scopePrefixes,
+        facts: input.request.facts.trim(),
+        direction: input.request.direction.trim(),
+        acceptance: input.request.acceptance.trim(),
+        stopIf: input.request.stopIf.trim(),
+      },
       handoff: {
         repositoryPath: session.header.cwd ?? 'unknown',
         alreadyChangedFiles: signals.changedFiles,
@@ -628,12 +644,20 @@ export class DecisionRoutingService extends Service {
     const outcome = await delegation.spawn(
       input.agent, option, decisionId, signals.turn, signals.step, input.signal,
       mapped.intent, intentLine, signals.changedFiles, 'inline',
+      {
+        request: input.request,
+        scopePrefixes,
+        budget: this.config.delegation.budget,
+        artifactDir: this.config.delegation.artifactDir,
+      },
     )
     return {
       status: 'delegated',
       decisionId,
       ...outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId },
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+      files: outcome.files,
+      settlement: outcome.settlement,
       message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
     }
   }
@@ -2112,8 +2136,10 @@ function handoffQuestion(
   }
   const instructions = source === 'request'
     ? 'Can one listed candidate execute the declared segment while the parent waits? '
-      + 'The candidate receives that statement and repository access, not the parent conversation. '
+      + 'The candidate receives that package and repository access, not the parent conversation. '
       + 'The parent declared this segment and called the host before starting it, so it is not complete yet. '
+      + 'The host keeps a scoped change even when the segment stops early or the check still fails, and returns it to the parent for review; '
+      + 'it rolls back only a change outside the declared paths or a run with an unsettled tool call. '
       + 'Choose continue only when the segment needs the parent conversation, cannot be verified by its acceptance command, or is not a bounded piece of work.'
     : 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
       + 'The candidate receives that statement and repository access, not the parent conversation. '
@@ -2130,7 +2156,8 @@ function handoffQuestion(
  */
 function segmentIntentLine(request: DecisionSegmentRequest): string {
   return `Work intent: goal ${request.goal.trim()}; scope ${request.scope.trim()}; `
-    + `expected result ${request.expectedResult.trim()}; acceptance ${request.acceptance.trim()}`
+    + `facts ${request.facts.trim()}; direction ${request.direction.trim()}; `
+    + `stop ${request.stopIf.trim()}; acceptance ${request.acceptance.trim()}`
 }
 
 /**

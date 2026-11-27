@@ -91,7 +91,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。
 - `mode` 控制是否执行：`shadow` 只记录建议；`apply` 会在再次确认父 Agent 的选择后启动选定候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`acceptanceTimeoutMs` 限制宿主验收时长。
 - 父 Agent 的请求会挂起，直到候选执行完成、宿主计算改动文件集并运行验收命令。小模型直接在父工作区工作，只收到意图、仓库路径、此前已改动路径和验收命令；它看不到父历史。
-- 验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次执行修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。父 Agent 随后自行完成这段工作；消息会提醒它此前读取的改动文件内容已经过期。
+- Agent Loop 委派只在验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次执行修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。显式 `request_delegation` 工具按工作区实际现场结算：`verified` 保留通过验收的范围内改动；`partial_unverified` 保留提前停止或检查未通过的范围内改动，让父 Agent 读取实际 diff 后决定保留、修复或撤销；`no_progress` 不留改动；`unsafe_or_unknown`（越界文件或未结算的工具调用）先归档再回滚。请求、token 与停滞预算在响应后停止子执行者，结算记录带上文件、检查结果、失败类型和产物路径。父 Agent 随后自行完成这段工作；消息会提醒它此前读取的改动文件内容已经过期。
 - 子 Agent 是由宿主持有的私有一次性执行。`list_agents` 不会显示它；`send_message` 和祖先中断操作会拒绝其 Session id。父 Agent 不会收到启动通知、句柄或子 Agent 身份，只会在请求恢复时看到唯一的完成消息。
 - 子 Session 标记为 `origin: 'subagent'`，插件不会在其中继续路由，因此委派深度为一层且不会递归。委派对当前步骤优先于原地换模，父 Agent 保持自己的模型。
 - `auditPath` 可写入 Decision id、执行 run id、候选、耗时、改动路径和验收结果，不暴露子 Agent 句柄。原生 `decision.auditPath` 记录会在原始 `intent` 回答旁写入 `mapped.intent`。
