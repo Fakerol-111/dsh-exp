@@ -39,6 +39,7 @@ import {
   type RecoveryPort,
 } from './delegation.ts'
 import { recoveryState } from './recovery.ts'
+import { CheckpointSettlement } from './settlement.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
 import type {
   CandidateFieldSource,
@@ -181,6 +182,8 @@ export class DecisionRoutingService extends Service {
   private readonly signals = new SessionSignalTracker()
   /** Private work-segment execution; absent when delegation is off. */
   private readonly delegation: DelegationController | undefined
+  /** Host checkpoint verification and per-request budget gate. */
+  readonly settlement: CheckpointSettlement
   /** Host-derived candidate segments; absent when candidate generation is off. */
   private readonly candidates: CandidateTracker | undefined
   /** Native port the delegation controller uses before a replacement session starts. */
@@ -194,9 +197,10 @@ export class DecisionRoutingService extends Service {
     super(ctx, 'decisionRouting')
     this.config = config
     this.client = config.decision === undefined ? undefined : new AlibabaDecisionClient(config.decision)
+    this.settlement = new CheckpointSettlement(ctx, config.settlement)
     this.delegation = config.delegation === undefined
       ? undefined
-      : new DelegationController(ctx, config.delegation)
+      : new DelegationController(ctx, config.delegation, this.settlement)
     this.candidates = config.delegation?.candidateGeneration.enabled === true
       ? new CandidateTracker(ctx, config.delegation.candidateGeneration,
         session => this.signals.of(session).changedFiles)

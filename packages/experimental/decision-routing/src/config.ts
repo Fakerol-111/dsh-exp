@@ -19,6 +19,11 @@ import type {
   DecisionMode,
   DecisionRecoveryConfig,
 } from './types.ts'
+import {
+  resolveSettlementConfig,
+  type DecisionSettlementConfig,
+  type ResolvedSettlementConfig,
+} from './settlement.ts'
 
 /**
  * Native Alibaba Decision route; `provider`, `model`, and `endpoint` are required
@@ -97,6 +102,8 @@ export interface DecisionRoutingConfig {
   readonly requireToolBatch?: boolean
   /** Candidate models for private, host-verified execution of declared work segments. */
   readonly delegation?: DecisionDelegationConfig
+  /** Host-side checkpoint verification, settlement, and per-request budget gate. */
+  readonly settlement?: DecisionSettlementConfig
 }
 
 /**
@@ -204,6 +211,32 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       artifactDir: z.string(),
     }),
   }) as unknown as z<DecisionDelegationConfig>,
+  settlement: z.object({
+    enabled: z.boolean(),
+    applyTo: z.union(['top-level', 'subagent', 'all']),
+    checkpoint: z.object({
+      id: z.string(),
+      command: z.string(),
+      label: z.string(),
+    }),
+    sequence: z.array(z.object({
+      id: z.string(),
+      command: z.string(),
+      label: z.string(),
+    })),
+    maxRuns: z.number().step(1).min(1),
+    checkTimeoutMs: z.number().step(1).min(1),
+    artifactDir: z.string(),
+    continueAfterPass: z.boolean(),
+    budget: z.object({
+      totalTokens: z.number().step(1).min(0),
+      spentTokens: z.number().step(1).min(0),
+      totalRequests: z.number().step(1).min(0),
+      spentRequests: z.number().step(1).min(0),
+      totalMs: z.number().step(1).min(0),
+      spentMs: z.number().step(1).min(0),
+    }),
+  }) as unknown as z<DecisionSettlementConfig>,
 })
 
 /** Validated routing policy; values that are irrelevant while disabled stay absent. */
@@ -226,6 +259,8 @@ export interface ResolvedDecisionConfig {
   readonly requireToolBatch: boolean
   /** Resolved delegation policy; absent when delegation is off or unconfigured. */
   readonly delegation: ResolvedDelegationConfig | undefined
+  /** Resolved checkpoint settlement policy; absent when the mechanism is off. */
+  readonly settlement: ResolvedSettlementConfig | undefined
 }
 
 /** Validated delegation policy. */
@@ -506,6 +541,11 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
   const modelSwitchLimits = resolveSwitchLimits(config.modelSwitchLimits)
   const delegation = resolveDelegation(config.delegation)
+  // Settlement is host-side and independent of the Decision client: it mounts
+  // whenever it is enabled, including a pin with no native route at all.
+  const settlement = config.settlement?.enabled === true
+    ? resolveSettlementConfig(config.settlement)
+    : undefined
   // The four editable switches stay live references, so the Plugins page can
   // turn routing on or off without reloading the profile.
   const liveSwitches = {
@@ -536,6 +576,7 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
       maxStateBytes: undefined,
       maxToolSummaryBytes: undefined,
       delegation,
+      settlement,
     }
   }
 
@@ -579,6 +620,7 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     maxStateBytes,
     maxToolSummaryBytes: agentLoop && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
     delegation,
+    settlement,
   }
 }
 

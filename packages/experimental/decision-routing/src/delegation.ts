@@ -1,8 +1,8 @@
 /** Host-side execution of one work-intent segment selected by Decision. */
 
 import { exec } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { promisify } from 'node:util'
@@ -26,12 +26,12 @@ import {
   type SiteFacts,
   type AttemptTermination,
 } from './recovery.ts'
+import type { CheckpointSettlement, SettlementBudgetConfig, SettlementCheckpoint, SettlementOutcome } from './settlement.ts'
+import { changedSet, snapshot, type FileChange, type FileSnapshot } from './workspace.ts'
 import type { DecisionCandidateConfig, DecisionDelegationOutcome, DecisionIntentClarity } from './types.ts'
 import type { SessionSignals } from './signals.ts'
 
 const runCommand = promisify(exec)
-const IGNORED_DIRECTORIES = new Set(['.git', 'node_modules', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox'])
-const IGNORED_SUFFIXES = ['.pyc', '.pyo']
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -60,10 +60,7 @@ interface FileState {
   readonly hash: string
 }
 
-type FileSnapshot = ReadonlyMap<string, FileState>
-
-/** One child activation's captured result. */
-interface ActivationOutcome {
+/** One child activation's captured result. */interface ActivationOutcome {
   readonly output: readonly ContentBlock[]
   readonly stopReason: string
   readonly diagnostic?: string
@@ -89,6 +86,8 @@ interface AttemptRecord {
   readonly output: readonly ContentBlock[]
   /** The subagent runtime refused to start this attempt. */
   readonly startFailed?: true
+  /** Host settlement result, when the checkpoint mechanism was bound to this child. */
+  readonly settlement?: SettlementOutcome
 }
 
 /** Declared segment text and the host-executed acceptance command. */
@@ -169,7 +168,11 @@ export class DelegationController {
     readonly message: ReturnType<typeof createDeveloperMessage>
   }>()
 
-  constructor(private readonly ctx: Context, private readonly config: ResolvedDelegationConfig) {
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: ResolvedDelegationConfig,
+    private readonly settlement?: CheckpointSettlement,
+  ) {
     ctx.on('agent/disposed', ({ agent }) => { this.disposedAgents.add(agent) })
     ctx.on('session/event', (session, event) => {
       switch (event.type) {
@@ -335,8 +338,15 @@ export class DelegationController {
     let site: SiteFacts | undefined
     let passed = false
     let failure: string | undefined
+    // A delegated chain walks the configured checkpoint sequence one attempt at
+    // a time. Without a sequence every attempt owns the single configured
+    // checkpoint, and passing it completes the segment as before.
+    const plan = this.settlement?.active === true
+      ? this.settlement.sequence ?? (this.settlement.checkpoint === undefined ? undefined : [this.settlement.checkpoint])
+      : undefined
     while (true) {
       const attemptNumber = attempts.length + 1
+      const checkpoint = plan === undefined ? undefined : plan[attemptNumber - 1] ?? plan.at(-1)
       const attemptBefore = snapshot(cwd)
       const outcome = await this.runAttempt({
         runtime,
@@ -357,6 +367,16 @@ export class DelegationController {
         step,
         logicalTaskId,
         attemptNumber,
+        ...checkpoint === undefined ? {} : { checkpoint },
+        settlementBudget: {
+          ...policy.totalTokenBudget === undefined ? {} : { totalTokens: policy.totalTokenBudget },
+          totalMs: policy.totalTimeoutMs,
+          spentTokens: attempts.reduce((sum, attempt) => sum
+            + attempt.observation.usage.totalTokens
+            + (attempt.observation.usage.failedTokens ?? 0), 0),
+          spentRequests: attempts.reduce((sum, attempt) => sum + attempt.observation.usage.requests, 0),
+          spentMs: Math.round(performance.now() - chainStarted),
+        },
         ...intentClarity === undefined ? {} : { intentClarity },
       })
       attempts.push(outcome)
@@ -365,7 +385,14 @@ export class DelegationController {
         this.audit({ kind: 'delegation/blocked', decisionId, turn, step, candidateId: option.candidate.id, reason: outcome.failure ?? 'start_failed' })
         return this.blocked(option, 'delegation_start_failed')
       }
-      if (outcome.passed) {
+      // A verified checkpoint completes the segment only when it is the last
+      // one the plan names; otherwise the chain continues into the next one.
+      const lastCheckpoint = plan === undefined || attemptNumber >= plan.length
+      if (outcome.settlement?.verified === true && lastCheckpoint) {
+        passed = true
+        break
+      }
+      if (outcome.passed && plan === undefined) {
         passed = true
         break
       }
@@ -438,6 +465,9 @@ export class DelegationController {
     const files = passed ? finalChanges.map(change => change.path) : []
     const message = passed
       ? chainCompletionMessage(intent.acceptance, attempts, finalChanges)
+        + (last.settlement?.verified === true && last.settlement.verifiedAt === 'runtime_boundary'
+          ? `\n宿主在检查点 \`${last.settlement.checkpoint.id}\` 通过后停止了小模型执行者（受控完成，不是模型自然结束）。`
+          : '')
       : chainFailureMessage(intent.acceptance, attempts, failure ?? 'chain_failed', last.acceptance.output)
     if (deliver === 'notice' && !this.disposedAgents.has(agent)) {
       this.queueNotice(session, {
@@ -460,6 +490,15 @@ export class DelegationController {
         tokens: attempt.observation.usage.totalTokens,
         requests: attempt.observation.usage.requests,
         waitMs: attempt.waitMs,
+        termination: attempt.termination,
+        ...attempt.settlement === undefined ? {} : {
+          hostStopReason: attempt.settlement.hostStopReason,
+          modelStopReason: attempt.settlement.modelStopReason ?? attempt.stopReason,
+          verifiedAt: attempt.settlement.verifiedAt,
+          settlementChecks: attempt.settlement.checks.length,
+          settlementCacheHits: attempt.settlement.cacheHits,
+          settlementPatchSha256: attempt.settlement.patchSha256,
+        },
         ...attempt.failure === undefined ? {} : { failure: attempt.failure },
       })),
       sitePatchSha256: site?.patchSha256,
@@ -501,6 +540,9 @@ export class DelegationController {
     readonly step: number
     readonly logicalTaskId: string
     readonly attemptNumber: number
+    /** Checkpoint this attempt is responsible for; absent uses the configured default. */
+    readonly checkpoint?: SettlementCheckpoint
+    readonly settlementBudget?: SettlementBudgetConfig
     readonly intentClarity?: DecisionIntentClarity
   }): Promise<AttemptRecord> {
     const started = performance.now()
@@ -523,6 +565,17 @@ export class DelegationController {
       })
     }
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
+    // The reserved id is known before the child exists, so the settlement
+    // binding is in place before the child proposes its first step.
+    this.settlement?.bind({
+      sessionId: childId,
+      ...args.checkpoint === undefined ? {} : { checkpoint: args.checkpoint },
+      ...args.settlementBudget === undefined ? {} : { budget: args.settlementBudget },
+      ...this.config.recovery.artifactDir === undefined
+        ? {}
+        : { artifactDir: join(this.config.recovery.artifactDir, args.logicalTaskId, 'settlement') },
+      label: `${args.logicalTaskId} attempt ${args.attemptNumber}`,
+    })
     try {
       activation = await args.runtime.startActivation({
         provider: this.config.provider,
@@ -600,27 +653,45 @@ export class DelegationController {
     const after = snapshot(args.cwd)
     const changes = changedSet(args.attemptBefore, after)
     const chainChanges = changedSet(args.before, after)
+    // Host settlement is the only evidence that the checkpoint passed. When
+    // the executor ended on its own without one, a single post-session check
+    // can still prove the final tree; the outcome records which one it was.
+    let settlement = this.settlement?.outcome(activation.childId)
+    if (settlement !== undefined && !settlement.settled
+      && failure === undefined && result?.stopReason === 'completed') {
+      settlement = await this.settlement?.verifyAfterSession(activation.childId) ?? settlement
+    }
     let acceptance = { command: args.acceptance, passed: false, output: failure ?? result?.diagnostic ?? `子 Agent 结束状态：${result?.stopReason ?? 'unknown'}` }
     let passed = false
     let acceptanceAttempted = false
-    if (failure === undefined && result?.stopReason === 'completed') {
+    if (settlement?.verified === true) {
+      acceptanceAttempted = true
+      passed = true
+      acceptance = {
+        command: settlement.checkpoint.command,
+        passed: true,
+        output: `host settlement verified ${settlement.checkpoint.id} (${settlement.verifiedAt ?? 'unknown'})`,
+      }
+    } else if (failure === undefined && result?.stopReason === 'completed') {
       acceptanceAttempted = true
       const checked = await runAcceptance(args.acceptance, args.cwd, this.config.acceptanceTimeoutMs)
       acceptance = { command: args.acceptance, passed: checked.passed, output: checked.output }
       passed = checked.passed
     }
     const stopReason = result?.stopReason ?? 'unknown'
-    const termination: AttemptTermination = interruptReason === 'timeout'
-      ? 'timeout'
-      : interruptReason === 'cancelled'
-        ? 'cancelled'
-        : interruptReason === 'tool_argument_errors'
-          ? 'error'
-          : stopReason === 'MALFORMED_RESPONSE'
-            ? 'malformed_response'
-            : stopReason === 'completed'
-              ? 'verification_failed'
-              : 'error'
+    const termination: AttemptTermination = settlement?.verified === true
+      ? (settlement.verifiedAt === 'post_session' ? 'verified_after_session' : 'checkpoint_settled')
+      : interruptReason === 'timeout'
+        ? 'timeout'
+        : interruptReason === 'cancelled'
+          ? 'cancelled'
+          : interruptReason === 'tool_argument_errors'
+            ? 'error'
+            : stopReason === 'MALFORMED_RESPONSE'
+              ? 'malformed_response'
+              : stopReason === 'completed'
+                ? 'verification_failed'
+                : 'error'
     return {
       attemptId: `at-${randomUUID()}`,
       childId: activation.childId,
@@ -635,6 +706,7 @@ export class DelegationController {
       changes,
       chainChanges,
       output: result?.output ?? [],
+      ...settlement === undefined ? {} : { settlement },
     }
   }
 
@@ -680,10 +752,24 @@ export class DelegationController {
         passed: args.outcome.acceptance.passed,
         output: args.outcome.acceptance.output.slice(-800),
       },
-      verified: args.outcome.acceptance.passed ? [`acceptance ${args.outcome.acceptance.command}`] : [],
+      verified: args.outcome.settlement?.verified === true
+        ? [`checkpoint ${args.outcome.settlement.checkpoint.id} (host-verified ${args.outcome.settlement.verifiedAt ?? 'unknown'})`]
+        : args.outcome.acceptance.passed ? [`acceptance ${args.outcome.acceptance.command}`] : [],
       unverified: changed.slice(0, 8),
       remaining: [args.intent.text, `acceptance: ${args.intent.acceptance}`],
       finalText: args.outcome.observation.finalText,
+      ...args.outcome.settlement === undefined ? {} : {
+        settlement: {
+          checkpoint: args.outcome.settlement.checkpoint.id,
+          verified: args.outcome.settlement.verified,
+          ...args.outcome.settlement.verifiedAt === undefined ? {} : { verifiedAt: args.outcome.settlement.verifiedAt },
+          hostStopReason: args.outcome.settlement.hostStopReason,
+          ...args.outcome.settlement.modelStopReason === undefined ? {} : { modelStopReason: args.outcome.settlement.modelStopReason },
+          runs: args.outcome.settlement.runs,
+          cacheHits: args.outcome.settlement.cacheHits,
+          ...args.outcome.settlement.patchSha256 === undefined ? {} : { patchSha256: args.outcome.settlement.patchSha256 },
+        },
+      },
     }
     this.audit({
       kind: 'recovery/site', decisionId: args.decisionId, turn: args.turn, step: args.step,
@@ -835,39 +921,6 @@ function selectionOf(candidate: DecisionCandidateConfig): ModelSelection {
     model: candidate.model,
     ...candidate.effort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(candidate.effort) },
   }
-}
-
-function snapshot(root: string, prefix = ''): Map<string, FileState> {
-  const files = new Map<string, FileState>()
-  if (!existsSync(root)) return files
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (entry.isDirectory() && IGNORED_DIRECTORIES.has(entry.name)) continue
-    if (entry.isFile() && IGNORED_SUFFIXES.some(suffix => entry.name.endsWith(suffix))) continue
-    const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-    const fullPath = join(root, entry.name)
-    if (entry.isDirectory()) {
-      for (const [childPath, state] of snapshot(fullPath, path)) files.set(childPath, state)
-    } else if (entry.isFile()) {
-      const content = readFileSync(fullPath)
-      files.set(path, { content, hash: createHash('sha256').update(content).digest('hex') })
-    }
-  }
-  return files
-}
-
-interface FileChange {
-  path: string
-  before: FileState | undefined
-  after: FileState | undefined
-}
-
-function changedSet(before: FileSnapshot, after: FileSnapshot): FileChange[] {
-  const paths = [...new Set([...before.keys(), ...after.keys()])].sort()
-  return paths.flatMap((path) => {
-    const oldState = before.get(path)
-    const newState = after.get(path)
-    return oldState?.hash === newState?.hash ? [] : [{ path, before: oldState, after: newState }]
-  })
 }
 
 function rollback(root: string, before: FileSnapshot, changes: readonly { path: string }[]): void {

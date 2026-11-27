@@ -107,6 +107,23 @@ export interface SiteFacts {
   readonly unverified: readonly string[]
   readonly remaining: readonly string[]
   readonly finalText: string
+  /**
+   * Host settlement facts for the attempt that produced this site.
+   *
+   * A verified checkpoint is a different fact from "the segment passed": it
+   * names exactly which checkpoint the host proved, when, and whether the
+   * executor was stopped by the host or ended on its own.
+   */
+  readonly settlement?: {
+    readonly checkpoint: string
+    readonly verified: boolean
+    readonly verifiedAt?: 'runtime_boundary' | 'post_session'
+    readonly hostStopReason: string
+    readonly modelStopReason?: string
+    readonly runs: number
+    readonly cacheHits: number
+    readonly patchSha256?: string
+  }
 }
 
 /** Why one execution attempt stopped short of a verified result. */
@@ -116,6 +133,10 @@ export type AttemptTermination =
   | 'timeout'
   | 'cancelled'
   | 'error'
+  /** The host verified the checkpoint at a step boundary and stopped the executor. */
+  | 'checkpoint_settled'
+  /** The executor ended on its own; the host proved the final tree afterwards. */
+  | 'verified_after_session'
 
 /** Budget the whole logical task started with, and what the chain already spent. */
 export interface ChainBudget {
@@ -334,6 +355,14 @@ export function renderRecoveryPack(
     site.unpaired.length === 0 ? '' : `[host observation] calls that never reported a result: ${site.unpaired.join(', ')}`,
     site.backgroundJobs === 0 ? '' : `[host observation] ${site.backgroundJobs} shell result(s) reported a background job; the host did not confirm it ended.`,
     '',
+    ...site.settlement === undefined ? [] : [
+      site.settlement.verified
+        ? `[host settlement] checkpoint \`${site.settlement.checkpoint}\` → verified (${site.settlement.verifiedAt === 'post_session' ? 'after the session ended' : 'at a step boundary'}).`
+        : `[host settlement] checkpoint \`${site.settlement.checkpoint}\` → not verified (${site.settlement.hostStopReason}).`,
+      `[host settlement] host stop reason: ${site.settlement.hostStopReason}; the attempt's own stop reason: ${site.settlement.modelStopReason ?? 'unknown'} — these are separate.`,
+      `[host settlement] host checks: ${site.settlement.runs} run, ${site.settlement.cacheHits} served from an identical tree.`,
+      '',
+    ],
     acceptance,
     site.acceptance.attempted && site.acceptance.output.trim() !== ''
       ? indent(site.acceptance.output.trim().slice(-800), '  ')
@@ -390,6 +419,17 @@ export function recoveryState(site: SiteFacts, budget: ChainBudget): Record<stri
       toolUnconfirmed: site.unpaired.length,
       verified: site.verified.slice(0, 4),
       unverified: site.unverified.slice(0, 6),
+      ...site.settlement === undefined ? {} : {
+        settlement: {
+          checkpoint: site.settlement.checkpoint,
+          verified: site.settlement.verified,
+          verifiedAt: site.settlement.verifiedAt ?? 'not_verified',
+          hostStopReason: site.settlement.hostStopReason,
+          modelStopReason: site.settlement.modelStopReason ?? 'unknown',
+          runs: site.settlement.runs,
+          cacheHits: site.settlement.cacheHits,
+        },
+      },
       acceptance: {
         command: site.acceptance.command,
         state: site.acceptance.attempted ? (site.acceptance.passed ? 'passed' : 'failed') : 'not_executed',
