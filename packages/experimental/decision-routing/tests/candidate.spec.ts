@@ -187,6 +187,20 @@ describe('candidate derivation from observed evidence', () => {
     expect(relaxed.kind).toBe('proposed')
   })
 
+  it('treats a non-zero check command without parsed counts as the acceptance entry', () => {
+    const facts: CandidateBasis[] = [
+      readFact(1, 'src/fetch/Request.ts'),
+      readFact(1, 'src/fetch/Response.ts'),
+      { kind: 'check', turn: 1, step: 1, toolCallId: 'check-1', command: CHECK, ok: false },
+    ]
+    const derivation = deriveCandidate({
+      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation.kind).toBe('proposed')
+    if (derivation.kind !== 'proposed') return
+    expect(derivation.acceptance.command).toBe(CHECK)
+  })
+
   it('needs more than one located file', () => {
     const derivation = deriveCandidate({
       turn: 1, step: 1,

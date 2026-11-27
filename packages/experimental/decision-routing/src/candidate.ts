@@ -64,6 +64,8 @@ export interface CandidateBasis {
   readonly passed?: number
   /** Failed test count the result reported, when it could be parsed. */
   readonly failed?: number
+  /** For a check: whether its command exited successfully. */
+  readonly ok?: boolean
 }
 
 /** A relation the host verified by reading the files' own import statements. */
@@ -297,7 +299,10 @@ export function deriveCandidate(input: DerivationInput): CandidateDerivation {
   }
   const checks = window.filter((fact): fact is CandidateFact & { command: string } =>
     fact.kind === 'check' && fact.command !== undefined && RUNNABLE_COMMAND.test(fact.command))
-  const failing = checks.filter(fact => (fact.failed ?? 0) > 0)
+  // An observed check counts as failing either because it reported failed
+  // tests or because its command exited non-zero; the host only needs an entry
+  // it can re-run after the segment, never a claim about what it proves.
+  const failing = checks.filter(fact => (fact.failed ?? 0) > 0 || fact.ok === false)
   const acceptance = failing.at(-1) ?? (input.requireFailingCheck ? undefined : checks.at(-1))
   if (acceptance === undefined) {
     return { kind: 'suppressed', reason: input.requireFailingCheck ? 'no_failing_check' : 'no_observed_check' }
@@ -390,7 +395,7 @@ export function renderBasis(basis: readonly CandidateBasis[]): string {
   return basis.map((fact) => {
     if (fact.kind === 'check') {
       const counts = fact.passed === undefined && fact.failed === undefined
-        ? ''
+        ? fact.ok === false ? '（命令非零退出）' : ''
         : `（${fact.passed ?? 0} 通过 / ${fact.failed ?? 0} 失败）`
       return `step ${fact.step} 运行 \`${fact.command}\`${counts}`
     }
@@ -622,7 +627,7 @@ export class CandidateTracker {
       const passed = countOf(PASSED_COUNT.exec(text))
       const failed = countOf(FAILED_COUNT.exec(text))
       state.facts.push({
-        kind: 'check', turn, step, toolCallId, command: pending.command,
+        kind: 'check', turn, step, toolCallId, command: pending.command, ok,
         ...passed === undefined ? {} : { passed },
         ...failed === undefined ? {} : { failed },
       })
