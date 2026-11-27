@@ -127,7 +127,17 @@ interface PendingCall {
   readonly paths?: readonly string[]
   readonly pattern?: string
   readonly command?: string
+  /** Job id one `job_output` call reads. */
+  readonly jobId?: string
   readonly mutates: boolean
+}
+
+/** A check the parent launched in the background, waiting for its output tool. */
+interface PendingJob {
+  readonly command: string
+  readonly turn: number
+  readonly step: number
+  readonly toolCallId: string
 }
 
 /** Per-Session candidate state. */
@@ -137,6 +147,8 @@ interface SessionEvidence {
   facts: CandidateFact[]
   mutations: MutationFact[]
   calls: Map<string, PendingCall>
+  /** Background checks the parent launched, by job id, until their output arrives. */
+  jobs: Map<string, PendingJob>
   candidates: MutableCandidate[]
   proposals: number
   lastFingerprint: string | undefined
@@ -178,6 +190,7 @@ function emptyEvidence(): SessionEvidence {
     facts: [],
     mutations: [],
     calls: new Map(),
+    jobs: new Map(),
     candidates: [],
     proposals: 0,
     lastFingerprint: undefined,
@@ -293,9 +306,6 @@ export function deriveCandidate(input: DerivationInput): CandidateDerivation {
   const inScope = (path: string | undefined): boolean => path !== undefined && scope.includes(path)
   if (input.mutations.some(fact => inScope(fact.path)) || input.changedFiles.some(inScope)) {
     return { kind: 'suppressed', reason: 'scope_already_changed' }
-  }
-  if (input.mutations.some(fact => fact.turn === input.turn && fact.step > input.step - input.windowSteps)) {
-    return { kind: 'suppressed', reason: 'mutation_in_window' }
   }
   const checks = window.filter((fact): fact is CandidateFact & { command: string } =>
     fact.kind === 'check' && fact.command !== undefined && RUNNABLE_COMMAND.test(fact.command))
@@ -555,6 +565,7 @@ export class CandidateTracker {
         state.facts = []
         state.mutations = []
         state.calls = new Map()
+        state.jobs = new Map()
         state.pending = undefined
         return
       case 'step/start':
@@ -587,6 +598,7 @@ export class CandidateTracker {
     const command = typeof args?.['command'] === 'string' && ['bash', 'pwsh', 'shell', 'sh'].includes(tool)
       ? args['command'].slice(0, 240)
       : undefined
+    const jobId = tool === 'job_output' && typeof args?.['job_id'] === 'string' ? args['job_id'] : undefined
     const mutates = MUTATING_TOOLS.has(tool) && !(tool === 'str_replace_editor' && args?.['command'] === 'view')
     return {
       tool,
@@ -594,6 +606,7 @@ export class CandidateTracker {
       ...paths === undefined ? {} : { paths },
       ...pattern === undefined ? {} : { pattern },
       ...command === undefined ? {} : { command },
+      ...jobId === undefined ? {} : { jobId },
       mutates,
     }
   }
@@ -619,6 +632,33 @@ export class CandidateTracker {
       for (const path of changed) {
         state.mutations.push({ turn, step, path: workspaceRelative(session, path) })
       }
+      return
+    }
+    // A shell check launched in the background reports only its job id here;
+    // its real outcome arrives through the job-output tool, which may run a
+    // step or more later.
+    const launched = /started background job (\S+)/u.exec(text)
+    if (launched?.[1] !== undefined) {
+      if (pending.command !== undefined && CHECK_COMMAND.test(pending.command)) {
+        state.jobs.set(launched[1], { command: pending.command, turn, step, toolCallId })
+      }
+      return
+    }
+    if (pending.tool === 'job_output' && pending.jobId !== undefined) {
+      const job = state.jobs.get(pending.jobId)
+      if (job === undefined) return
+      if (!/\[status: (?:completed|failed|killed)[^\]]*\]/u.test(text)) return
+      const passed = countOf(PASSED_COUNT.exec(text))
+      const failed = countOf(FAILED_COUNT.exec(text))
+      const exit = /exit(?: code)?[:=] ?(-?\d+)/iu.exec(text)
+      const jobOk = exit === null ? undefined : Number(exit[1]) === 0
+      state.facts.push({
+        kind: 'check', turn, step, toolCallId: job.toolCallId, command: job.command,
+        ...jobOk === undefined ? {} : { ok: jobOk },
+        ...passed === undefined ? {} : { passed },
+        ...failed === undefined ? {} : { failed },
+      })
+      state.jobs.delete(pending.jobId)
       return
     }
     // A check that fails is exactly the observation a candidate needs, so the

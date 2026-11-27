@@ -165,14 +165,14 @@ describe('candidate derivation from observed evidence', () => {
     expect(derivation).toEqual({ kind: 'suppressed', reason: 'scope_already_changed' })
   })
 
-  it('refuses to propose while an unrelated edit is in the same window', () => {
+  it('does not treat an unrelated edit as implementation of the candidate', () => {
     const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 0, 1)]
     const derivation = deriveCandidate({
       turn: 1, step: 1, facts,
-      mutations: [{ turn: 1, step: 1, path: 'test/other.test.ts' }],
-      changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+      mutations: [{ turn: 1, step: 1, path: 'test/zz-tmp-probe.test.ts' }],
+      changedFiles: ['test/zz-tmp-probe.test.ts'], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
     })
-    expect(derivation).toEqual({ kind: 'suppressed', reason: 'mutation_in_window' })
+    expect(derivation.kind).toBe('proposed')
   })
 
   it('requires an observed failing check by default and uses the latest passing one when relaxed', () => {
@@ -344,6 +344,53 @@ describe('candidate lifecycle at step boundaries', () => {
     h.emit(resultEvent(2, 'patch-1', 'applied'))
     h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
     expect(h.tracker.resolve(h.session, 'seg-1')?.reason).toBe('scope_changed')
+  })
+
+  it('reads a background check through its job output before proposing', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    h.emit(callEvent(1, 'read-a', 'read', { file_path: 'src/fetch/Request.ts' }))
+    h.emit(resultEvent(1, 'read-a', 'contents'))
+    h.emit(callEvent(1, 'read-b', 'read', { file_path: 'src/fetch/Response.ts' }))
+    h.emit(resultEvent(1, 'read-b', 'contents'))
+    h.emit(callEvent(1, 'check-1', 'pwsh', { command: CHECK }))
+    h.emit(resultEvent(1, 'check-1', 'started background job pwsh-abc'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+
+    // The launch alone is not an outcome: nothing may be proposed yet.
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+    expect(h.appended).toHaveLength(0)
+
+    h.emit(callEvent(2, 'job-1', 'job_output', { job_id: 'pwsh-abc', wait: true }))
+    h.emit(resultEvent(2, 'job-1', 'Tests  4 failed | 99 passed (103)\n[status: completed, exit code: 1]'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 3 } })
+    await Promise.resolve()
+
+    expect(h.appended).toHaveLength(1)
+    const text = JSON.stringify(h.appended[0])
+    expect(text).toContain(CHECK)
+    expect(text).toContain('4 失败')
+  })
+
+  it('ignores a job output that is still running', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    h.emit(callEvent(1, 'read-a', 'read', { file_path: 'src/fetch/Request.ts' }))
+    h.emit(resultEvent(1, 'read-a', 'contents'))
+    h.emit(callEvent(1, 'read-b', 'read', { file_path: 'src/fetch/Response.ts' }))
+    h.emit(resultEvent(1, 'read-b', 'contents'))
+    h.emit(callEvent(1, 'check-1', 'pwsh', { command: CHECK }))
+    h.emit(resultEvent(1, 'check-1', 'started background job pwsh-abc'))
+    h.emit(callEvent(1, 'job-1', 'job_output', { job_id: 'pwsh-abc' }))
+    h.emit(resultEvent(1, 'job-1', 'still running'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+    expect(h.appended).toHaveLength(0)
   })
 
   it('proposes nothing when generation is disabled', async () => {    const h = harness(workspace(), { enabled: false })

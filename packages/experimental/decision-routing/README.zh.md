@@ -104,9 +104,9 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 <a id="host-derived-candidates"></a>
 ### 宿主自动候选
 
-- `delegation.candidateGeneration.enabled` 默认为 `false`。为 `true` 时，宿主只根据父 Agent 已经完成的工具批次推导候选工作段，每个任务 run 至多 `maxProposals` 个：它读过哪些文件、`grep` 结果按哪些路径分组命中、以及哪些 shell 命令被判为检查并解析出通过/失败计数。每条引用都保留 turn、step 与 tool call id，且绝不引用尚未发生的步骤。
+- `delegation.candidateGeneration.enabled` 默认为 `false`。为 `true` 时，宿主只根据父 Agent 已经完成的工具批次推导候选工作段，每个任务 run 至多 `maxProposals` 个：它读过哪些文件、`grep` 结果按哪些路径分组命中、以及哪些 shell 命令被判为检查并解析出通过/失败计数或退出状态。父 Agent 放到后台运行的检查会跟到其 `job_output` 结果，宿主读取命令真实产生的结果，而不是启动提示。每条引用都保留 turn、step 与 tool call id，且绝不引用尚未发生的步骤。
 - 候选给出证据所在目录的文件范围、观察为通过的不变量、宿主可重跑的失败检查作为验收、宿主读取源码确认的 import 关系、仅因共现而并列的文件，以及未知项（命中但未读的搜索文件、同窗口范围外改动）。检查报出失败计数或命令以非零退出，都算“失败”；宿主不宣称该失败能证明什么。它不编造行为目标，不宣称独立，也不把共现当作依赖。
-- 宿主在批次结束后的步骤边界提出候选，因此候选会随父 Agent 的下一次请求到达。引用证据完全相同不会重复提出；范围内改动、验收检查开始通过、更新候选或 turn 结束都会使其失效，而同一批次已经修改范围内文件时不会提出候选。
+- 宿主在批次结束后的步骤边界提出候选，因此候选会随父 Agent 的下一次请求到达。引用证据完全相同不会重复提出；范围内改动、验收检查开始通过、更新候选或 turn 结束都会使其失效，而同一批次已经修改范围内文件时不会提出候选。范围外的改动（例如临时探针测试）不会抑制候选：只有候选自己的文件才算“已开始实现”。
 - 父 Agent 仍通过 `request_delegation` 回答：传入 `candidate`、一句话 `goal`，需要时覆盖任意字段；`stale=true` 表示候选过时且不发起原生调用。宿主记录哪些字段来自算法、哪些来自父 Agent，并把确认步骤中已经修改范围的提交标为晚提交（`proposedBeforeImplementation: false`）。候选不是批准，也不证明独立性；执行者仍由判据未变的 Decision 选择。
 
 ### 配置规则
