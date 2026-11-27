@@ -179,6 +179,7 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     timeoutMs: z.number().step(1).min(1),
     acceptanceTimeoutMs: z.number().step(1).min(1),
     maxToolArgumentErrors: z.number().step(1).min(1),
+    editLimit: z.number().step(1).min(1),
     candidates: z.array(z.object({
       id: z.string(),
       provider: z.string(),
@@ -238,6 +239,8 @@ export interface ResolvedDelegationConfig {
   readonly acceptanceTimeoutMs: number
   /** Child tool-schema rejection limit; omission leaves this limit disabled. */
   readonly maxToolArgumentErrors?: number
+  /** Characters one edit/write string field may carry; omission leaves it unbounded. */
+  readonly editLimit: number | undefined
   readonly candidates: readonly DecisionCandidateConfig[]
   readonly auditPath: string | undefined
   /** Host-derived candidate policy; `enabled: false` leaves the parent the only nominator. */
@@ -423,6 +426,10 @@ function resolveDelegation(
   if (maxToolArgumentErrors !== undefined && (!Number.isSafeInteger(maxToolArgumentErrors) || maxToolArgumentErrors < 1)) {
     throw new Error('decision-routing: delegation.maxToolArgumentErrors must be a positive safe integer')
   }
+  const editLimit = config.editLimit
+  if (editLimit !== undefined && (!Number.isSafeInteger(editLimit) || editLimit < 1)) {
+    throw new Error('decision-routing: delegation.editLimit must be a positive safe integer')
+  }
   const delegationCandidates = candidates(config.candidates ?? [])
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
@@ -436,6 +443,7 @@ function resolveDelegation(
     timeoutMs,
     acceptanceTimeoutMs,
     ...maxToolArgumentErrors === undefined ? {} : { maxToolArgumentErrors },
+    editLimit,
     candidates: delegationCandidates,
     auditPath,
     candidateGeneration: resolveCandidateGeneration(config.candidateGeneration),

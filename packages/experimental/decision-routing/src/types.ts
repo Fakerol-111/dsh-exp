@@ -99,6 +99,12 @@ export interface DecisionDelegationConfig {
   readonly acceptanceTimeoutMs?: number
   /** Stop the child after this many schema-rejected tool calls; omission leaves this limit disabled. */
   readonly maxToolArgumentErrors?: number
+  /**
+   * Maximum characters one edit/write string field may carry, stated in the
+   * worker brief and in a recovery pack. A host guard may enforce the same
+   * value; omission leaves the size of one call unbounded.
+   */
+  readonly editLimit?: number
   /** Candidate models eligible for the declared work-intent segment. */
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */

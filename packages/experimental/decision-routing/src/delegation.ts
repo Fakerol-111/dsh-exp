@@ -343,7 +343,7 @@ export class DelegationController {
         agent,
         option,
         cwd,
-        prompt: prompt ?? buildBrief(intent, cwd, changedFiles),
+        prompt: prompt ?? buildBrief(intent, cwd, changedFiles, this.config.editLimit),
         acceptance: intent.acceptance,
         attemptBefore,
         before,
@@ -387,7 +387,7 @@ export class DelegationController {
       // The site and the pack it implies are evidence in their own right: they
       // are archived before any refusal, so a declined or failed recovery is
       // still reproducible from the same facts the Decision saw.
-      const pack = renderRecoveryPack(captured, budget)
+      const pack = renderRecoveryPack(captured, budget, this.config.editLimit === undefined ? {} : { editLimit: this.config.editLimit })
       this.writePack(captured, pack, logicalTaskId, attemptNumber)
       const refusal = this.recoveryRefusal({
         enabled: recoveryPort !== undefined && policy.enabled,
@@ -554,6 +554,7 @@ export class DelegationController {
       parentAgentId: args.agent.id,
       parentSessionId: args.agent.session.id,
       childSessionId: activation.childId,
+      ...this.config.editLimit === undefined ? {} : { editLimit: this.config.editLimit },
       ...args.intentClarity === undefined ? {} : { intentClarity: args.intentClarity },
     })
     const observer = new ChildObserver(this.ctx, activation.childId)
@@ -789,7 +790,12 @@ export function parseWorkIntent(text: string): WorkIntent | undefined {
   return { text: line.trim(), acceptance }
 }
 
-function buildBrief(intent: WorkIntent, cwd: string, changedFiles: readonly string[]): string {
+function buildBrief(
+  intent: WorkIntent,
+  cwd: string,
+  changedFiles: readonly string[],
+  editLimit?: number,
+): string {
   return [
     'Complete exactly the declared work-intent segment below. You are running as a private one-shot worker; the parent is suspended and will resume after host verification.',
     '',
@@ -798,8 +804,15 @@ function buildBrief(intent: WorkIntent, cwd: string, changedFiles: readonly stri
     `Repository path: ${cwd}`,
     `Already changed files: ${changedFiles.length === 0 ? '(none reported)' : changedFiles.join(', ')}`,
     `Acceptance command: ${intent.acceptance}`,
+    ...editLimit === undefined ? [] : [editLimitLine(editLimit)],
     'Work directly in this repository path. Do not use parent history or contact other agents. Do not modify files unrelated to this intent. Do not use the network: no curl, wget, pip download, and no fetching upstream patches, tests, or issues; solve the segment from this repository only. Report each changed path with a concise 1-2 line summary, then report the acceptance command and its result.',
   ].join('\n')
+}
+
+/** The one-call size rule a worker brief and a recovery pack both state. */
+export function editLimitLine(editLimit: number): string {
+  return `Keep every edit or write call small: each string field (old_string, new_string, content) may carry at most ${editLimit} characters. `
+    + 'Split a larger change into several sequential calls, each small enough to finish.'
 }
 
 function selectionOf(candidate: DecisionCandidateConfig): ModelSelection {

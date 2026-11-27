@@ -241,7 +241,11 @@ export function buildSitePatch(changes: readonly SiteChange[]): { patch: string;
 }
 
 /** Render the pack one replacement session starts from. */
-export function renderRecoveryPack(site: SiteFacts, budget: ChainBudget): string {
+export function renderRecoveryPack(
+  site: SiteFacts,
+  budget: ChainBudget,
+  options: { readonly editLimit?: number } = {},
+): string {
   const files = site.files.length === 0
     ? '(none — the attempt changed no file)'
     : site.files.map(file => `- ${file.path} (${file.status}, +${file.added} -${file.removed})`).join('\n')
@@ -287,6 +291,7 @@ export function renderRecoveryPack(site: SiteFacts, budget: ChainBudget): string
     'Work directly in this repository. Keep or undo the previous changes as the remaining goal requires —',
     'the earlier attempt is not a decision you must preserve, and its files may be wrong or incomplete.',
     'Do not repeat the previous transcript, do not use the network, and do not modify files unrelated to this goal.',
+    options.editLimit === undefined ? '' : `Keep every edit or write call small: each string field (old_string, new_string, content) may carry at most ${options.editLimit} characters. Split a larger change into several sequential calls.`,
     'Report each changed path with a concise 1-2 line summary, then report the acceptance command and its result.',
   ].filter(line => line !== '').join('\n')
 }

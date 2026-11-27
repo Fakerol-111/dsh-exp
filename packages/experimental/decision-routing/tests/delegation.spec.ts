@@ -176,6 +176,23 @@ describe('shared workspace execution', () => {
     expect(message).not.toContain('apply-patch')
   })
 
+  it('states the configured one-call edit limit in the worker brief', async () => {
+    let seen: Record<string, unknown> | undefined
+    const h = harness(async (spec) => {
+      seen = spec
+      return {
+        childId: 'private-child',
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: async () => undefined,
+      }
+    }, { editLimit: 2_000 })
+    const option = h.controller.available(h.session, signals())[0]!
+    await h.controller.spawn(h.agent, option, 'd-2', 1, 2, new AbortController().signal, 'clear', intent)
+    const prompt = String(JSON.stringify(seen?.['prompt']))
+    expect(prompt).toContain('at most 2000 characters')
+    expect(prompt).toContain('Split a larger change into several sequential calls')
+  })
+
   it('rolls back only files in the child changeset when acceptance fails', async () => {
     const h = harness(async () => {
       writeFileSync(join(h.cwd, 'src', 'parser.ts'), 'broken\n')

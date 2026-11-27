@@ -223,6 +223,12 @@ describe('recovery pack', () => {
     expect(pack).toContain('Read the actual files')
   })
 
+  it('states the one-call size rule only when a limit is configured', () => {
+    const limited = renderRecoveryPack(siteFacts(), budget, { editLimit: 2_000 })
+    expect(limited).toContain('at most 2000 characters')
+    expect(renderRecoveryPack(siteFacts(), budget)).not.toContain('at most 2000 characters')
+  })
+
   it('says so when the attempt changed no file', () => {
     const pack = renderRecoveryPack(siteFacts({ files: [], tools: [] }), budget)
     expect(pack).toContain('none — the attempt changed no file')
@@ -308,6 +314,19 @@ describe('recovery policy', () => {
       ...base,
       delegation: { ...base.delegation, recovery: { enabled: true, totalTokenBudget: 0 } },
     })).toThrow(/totalTokenBudget must be a positive integer/)
+  })
+
+  it('resolves a positive edit limit and rejects a zero one', () => {
+    const resolved = resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, editLimit: 2_000 },
+    })
+    expect(resolved.delegation?.editLimit).toBe(2_000)
+    expect(resolveConfig(base).delegation?.editLimit).toBeUndefined()
+    expect(() => resolveConfig({
+      ...base,
+      delegation: { ...base.delegation, editLimit: 0 },
+    })).toThrow(/editLimit must be a positive safe integer/)
   })
 
   it('leaves recovery disabled when the block is explicitly off', () => {
