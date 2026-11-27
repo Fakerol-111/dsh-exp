@@ -16,6 +16,7 @@ import { agentLoopEnabled, Config as ConfigSchema, resolveConfig, type DecisionR
 import { createStepAdmissionHook, createStepFallbackHook, createStepModelHook } from './hook.ts'
 import { registerWorkIntentPrompt } from './prompt.ts'
 import { DecisionRoutingService } from './service.ts'
+import { registerSegmentTool } from './tool.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'decision-routing'
@@ -52,4 +53,7 @@ export function apply(ctx: Context, config: Config): void {
   // The rule describes work the Agent Loop Decision judges, so it exists only
   // while that stage is enabled.
   if (agentLoopEnabled(resolved)) registerWorkIntentPrompt(ctx)
+  // The explicit segment tool is the only path that can route work the parent
+  // has not started, so it mounts only where the host may actually delegate.
+  if (resolved.delegation?.mode === 'apply') registerSegmentTool(ctx, service)
 }

@@ -224,3 +224,40 @@ export interface DecisionAgentLoopOutcome {
    */
   readonly blockingMs: number
 }
+
+/** One work segment the parent explicitly asks the host to route. */
+export interface DecisionSegmentRequest {
+  /** Specific problem the segment solves. */
+  readonly goal: string
+  /** Code areas the segment may inspect or change. */
+  readonly scope: string
+  /** What the segment must produce: a patch, analysis, or verification. */
+  readonly expectedResult: string
+  /** One command line the host runs verbatim from the repository root. */
+  readonly acceptance: string
+}
+
+/**
+ * Effective result of one explicit segment request.
+ *
+ * Unlike the Agent Loop offer, this path needs no announced-tool-batch evidence:
+ * the parent calls a tool, the host asks the Decision who executes the declared
+ * segment, and the outcome returns in the tool result so the parent resumes in
+ * the same step.
+ */
+export interface DecisionSegmentOutcome {
+  /** Whether a candidate executed the segment, the parent kept it, or nothing ran. */
+  readonly status: 'delegated' | 'kept' | 'blocked'
+  /** Model-facing text returned as the tool result. */
+  readonly message: string
+  /** Machine-readable reason for `kept` and `blocked`. */
+  readonly reason?: string
+  /** Native Decision id the host recorded, when a call was made. */
+  readonly decisionId?: string
+  /** Candidate the Decision selected, when it delegated. */
+  readonly candidateId?: string
+  /** Paths the delegated execution changed; empty on a kept or blocked segment. */
+  readonly files?: readonly string[]
+  /** Wall time the delegated execution and its acceptance took, in milliseconds. */
+  readonly waitMs?: number
+}

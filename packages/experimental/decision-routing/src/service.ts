@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
 import { type ContentBlock, type ReasoningEffortId, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import type { DecisionDiagnostic, DecisionTelemetryRecord } from '@deepseek-ai/dsh-token-meter'
@@ -31,6 +31,7 @@ import { resolveCatalog, settleWithCancellation, type ResolvedCandidate, type Ro
 import { agentLoopEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
 import {
   DelegationController,
+  parseWorkIntent,
   type DelegationOption,
 } from './delegation.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
@@ -43,6 +44,8 @@ import type {
   DecisionStepAdmissionInput,
   DecisionStepFallbackInput,
   DecisionSuggestion,
+  DecisionSegmentOutcome,
+  DecisionSegmentRequest,
   DecisionTaskStartInput,
   DecisionTaskStartOutcome,
 } from './types.ts'
@@ -517,6 +520,121 @@ export class DecisionRoutingService extends Service {
         this.disposeAdmissionBudget(session)
         this.admissionBudgets.set(session.id, admissionBudget)
       }
+    }
+  }
+
+  /**
+   * Route one explicitly declared work segment.
+   *
+   * The parent calls this from a tool, so the declaration and the host's choice
+   * happen inside one step: when the Decision selects a candidate, the host
+   * suspends the tool call, runs the candidate in the shared repository,
+   * verifies the declared acceptance, and returns the outcome as the tool
+   * result. Otherwise the parent keeps the segment and is told to do it itself.
+   * This is the only path that can route a segment the parent has not started.
+   * @param input - calling agent, declared segment, and call cancellation.
+   * @returns the effective outcome and its model-facing text.
+   */
+  async requestSegment(input: {
+    readonly agent: Agent
+    readonly request: DecisionSegmentRequest
+    readonly signal: AbortSignal
+  }): Promise<DecisionSegmentOutcome> {
+    const blocked = (reason: string, message: string): DecisionSegmentOutcome =>
+      ({ status: 'blocked', reason, message })
+    const session = input.agent.session
+    const delegation = this.delegation
+    if (delegation === undefined || this.config.delegation?.mode !== 'apply') {
+      return blocked('delegation_disabled', 'The host is not routing explicit segments; do this work yourself now.')
+    }
+    if (session.header.origin === 'subagent') {
+      return blocked('subagent_session', 'A delegated worker may not delegate again; do this work yourself now.')
+    }
+    const intentLine = segmentIntentLine(input.request)
+    if (parseWorkIntent(intentLine) === undefined) {
+      return blocked(
+        'acceptance_invalid',
+        'The acceptance must be one command line the host runs from the repository root, without ";" or an empty value. Fix the arguments and call again, or do this work yourself now.',
+      )
+    }
+    const options = delegation.availableFor(session)
+    if (options.length === 0) {
+      return blocked('delegation_budget_exhausted', 'This task already used its delegation budget; do this work yourself now.')
+    }
+    const route = this.config.decision
+    const maxStateBytes = this.config.maxStateBytes
+    const client = this.client
+    if (route === undefined || maxStateBytes === undefined || client === undefined) {
+      return blocked('routing_disabled', 'The host is not routing explicit segments; do this work yourself now.')
+    }
+    const signals = this.signals.of(session)
+    const baseline: Readonly<ModelSelection> = input.agent.model.current()
+      ?? { provider: route.provider, model: route.model }
+    const summaryBytes = this.config.maxToolSummaryBytes
+    const recentToolResults = summaryBytes === undefined
+      ? undefined
+      : boundedRecentResults(recentToolFacts(signals), summaryBytes)
+    const state = boundedState({
+      stage: 'agent_loop',
+      baseline: {
+        provider: baseline.provider,
+        model: baseline.model,
+        ...baseline.reasoningEffort === undefined ? {} : { effort: String(baseline.reasoningEffort) },
+      },
+      ...recentToolResults === undefined ? {} : { recentToolResults },
+      progress: { lastAssistantClaim: intentLine },
+      handoff: {
+        repositoryPath: session.header.cwd ?? 'unknown',
+        alreadyChangedFiles: signals.changedFiles,
+      },
+    }, currentTask(session, []), maxStateBytes)
+    if (state === undefined) {
+      return blocked('state_too_large', 'The host could not bound the routing state; do this work yourself now.')
+    }
+    const questions: Record<string, NativeQuestion> = { [HANDOFF_QUESTION]: handoffQuestion(options, 'request') }
+    const decisionId = `decision:${randomUUID()}`
+    const deadline = startDeadline(route.timeoutMs)
+    let result: NativeDecisionResult
+    try {
+      result = await client.decide(
+        { model: route.model, state, questions },
+        input.signal,
+        input.signal,
+        deadline.signal,
+        native => intentAudit(native, questions),
+      )
+    } finally {
+      deadline.dispose()
+    }
+    if (result.kind === 'failure') {
+      return {
+        status: 'kept', decisionId, reason: `decision_${result.reason}`,
+        message: 'The routing decision was unavailable, so the host kept this segment with you. Do it yourself now.',
+      }
+    }
+    const mapped = mapAnswers(result, baseline, [], this.config, questions, options)
+    const answer = mapped.suggestions.find(entry => entry.check === 'handoff')
+    const suggestion = answer?.kind === 'suggestion' ? answer : undefined
+    const option = suggestion === undefined
+      ? undefined
+      : options.find(entry => entry.optionKey === suggestion.value)
+    if (option === undefined) {
+      return {
+        status: 'kept', decisionId,
+        reason: suggestion === undefined ? 'continue' : 'unknown_handoff_option',
+        message: 'The host kept this segment with you. Do it yourself now.',
+      }
+    }
+    const outcome = await delegation.spawn(
+      input.agent, option, decisionId, signals.turn, signals.step, input.signal,
+      mapped.intent, intentLine, signals.changedFiles, 'inline',
+    )
+    return {
+      status: 'delegated',
+      decisionId,
+      ...outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId },
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+      message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
     }
   }
 
@@ -1964,26 +2082,73 @@ function buildQuestions(
   // Delegation judges the intent declared in the current state, so it needs
   // the evidence state that carries `progress.lastAssistantClaim`.
   if (delegationOptions.length > 0 && config.evidence) {
-    const criteria: Record<string, string> = {
-      [CONTINUE_PARENT]: 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
-        + 'or cannot be verified and delivered as one bounded work segment.',
-    }
-    for (const option of delegationOptions) {
-      criteria[option.optionKey] = `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
-        + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
-        + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
-        + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
-    }
-    questions[HANDOFF_QUESTION] = {
-      type: 'choice',
-      instructions: 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
-        + 'The candidate receives that statement and repository access, not the parent conversation. '
-        + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
-        + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.',
-      criteria,
-    } satisfies NativeChoiceQuestion
+    questions[HANDOFF_QUESTION] = handoffQuestion(delegationOptions)
   }
   return questions
+}
+
+/**
+ * Build the native handoff question for the candidates one step may use.
+ * The explicit segment tool reuses the same choices, but states its own
+ * evidence rule: that declaration has not been started, so the loop's
+ * "the statement preceded the observed tool results" warning does not apply.
+ * @param delegationOptions - candidates the host is willing to start.
+ * @param source - whether the segment arrives from the loop offer or the tool.
+ * @returns the Choice question submitted under `handoff`.
+ */
+function handoffQuestion(
+  delegationOptions: readonly DelegationOption[],
+  source: 'loop' | 'request' = 'loop',
+): NativeChoiceQuestion {
+  const criteria: Record<string, string> = {
+    [CONTINUE_PARENT]: 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
+      + 'or cannot be verified and delivered as one bounded work segment.',
+  }
+  for (const option of delegationOptions) {
+    criteria[option.optionKey] = `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
+      + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
+      + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
+      + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
+  }
+  const instructions = source === 'request'
+    ? 'Can one listed candidate execute the declared segment while the parent waits? '
+      + 'The candidate receives that statement and repository access, not the parent conversation. '
+      + 'The parent declared this segment and called the host before starting it, so it is not complete yet. '
+      + 'Choose continue only when the segment needs the parent conversation, cannot be verified by its acceptance command, or is not a bounded piece of work.'
+    : 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
+      + 'The candidate receives that statement and repository access, not the parent conversation. '
+      + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
+      + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.'
+  return { type: 'choice', instructions, criteria }
+}
+
+/**
+ * Compose the canonical work-intent line for one explicit segment request, in
+ * the exact form the host's parser accepts.
+ * @param request - the model-supplied segment fields.
+ * @returns one line the parser maps back to its intent and acceptance.
+ */
+function segmentIntentLine(request: DecisionSegmentRequest): string {
+  return `Work intent: goal ${request.goal.trim()}; scope ${request.scope.trim()}; `
+    + `expected result ${request.expectedResult.trim()}; acceptance ${request.acceptance.trim()}`
+}
+
+/**
+ * Bounded whitelisted facts for the newest tool outcomes, in the same shape the
+ * loop state carries. An explicit segment request includes them so the Decision
+ * can judge whether the segment's inputs are already observed.
+ * @param signals - the calling Session's tracked facts.
+ * @returns at most six outcome records, newest last.
+ */
+function recentToolFacts(signals: SessionSignals): readonly Readonly<Record<string, unknown>>[] {
+  return signals.batches.flatMap(batch => batch.outcomes).slice(-6).map(outcome => ({
+    tool: outcome.tool,
+    status: outcome.ok ? 'ok' : 'error',
+    ...outcome.errorCode === undefined ? {} : { errorCode: outcome.errorCode },
+    ...outcome.commandClass === undefined ? {} : { commandClass: outcome.commandClass },
+    ...outcome.path === undefined ? {} : { path: outcome.path },
+    ...outcome.tests === undefined ? {} : { tests: outcome.tests },
+  }))
 }
 
 /** Build an outcome that performs no native call. */

@@ -50,7 +50,7 @@ interface FileState {
 
 type FileSnapshot = ReadonlyMap<string, FileState>
 
-interface WorkIntent {
+export interface WorkIntent {
   readonly text: string
   readonly acceptance: string
 }
@@ -165,9 +165,20 @@ export class DelegationController {
    * @returns the eligible options; empty when the step may not delegate.
    */
   available(session: Session, signals: SessionSignals): DelegationOption[] {
-    if (session.header.origin === 'subagent' || (this.budgets.get(session) ?? 0) >= this.config.maxPerTask) return []
     if (signals.batches.filter(batch => batch.outcomes.length > 0).length < this.config.offerAfterToolBatches) return []
     if (parseWorkIntent(signals.lastAssistant) === undefined) return []
+    return this.availableFor(session)
+  }
+
+  /**
+   * List the candidates a still-open delegation budget allows, without judging
+   * whether the parent has declared an intent: the explicit request tool supplies
+   * the declaration itself.
+   * @param session - parent Session whose origin and budget gate delegation.
+   * @returns the eligible options; empty when the session may not delegate.
+   */
+  availableFor(session: Session): DelegationOption[] {
+    if (session.header.origin === 'subagent' || (this.budgets.get(session) ?? 0) >= this.config.maxPerTask) return []
     return this.config.candidates.map(candidate => ({ optionKey: delegationOptionKey(candidate.id), candidate }))
   }
 
@@ -215,7 +226,8 @@ export class DelegationController {
     intentClarity?: DecisionIntentClarity,
     intentText = '',
     changedFiles: readonly string[] = [],
-  ): Promise<DecisionDelegationOutcome> {
+    deliver: 'notice' | 'inline' = 'notice',
+  ): Promise<DecisionDelegationOutcome & { readonly notice?: string }> {
     const session = agent.session
     const intent = parseWorkIntent(intentText)
     if (intent === undefined) return this.blocked(option, 'work_intent_or_acceptance_missing')
@@ -293,7 +305,7 @@ export class DelegationController {
     const message = passed
       ? completionMessage(intent.acceptance, changes, result?.output ?? [])
       : failureMessage(intent.acceptance, changes, acceptanceOutput)
-    if (!this.disposedAgents.has(agent)) {
+    if (deliver === 'notice' && !this.disposedAgents.has(agent)) {
       this.queueNotice(session, {
         turn,
         step,
@@ -306,6 +318,7 @@ export class DelegationController {
       status: 'completed', candidateId: option.candidate.id,
       provider: option.candidate.provider, model: option.candidate.model, waitMs: elapsedMs,
       ...passed ? {} : { reason: 'delegated_segment_failed' },
+      ...deliver === 'inline' ? { notice: message } : {},
     }
   }
 
@@ -338,7 +351,7 @@ const ACCEPTANCE_FIELD = /(?:^|[;；])\s*(?:acceptance|验收)\s*[:：]?\s*([^;�
 /** Acceptance values that declare no runnable command. */
 const NO_ACCEPTANCE = /^(?:unknown|未知)$/iu
 
-function parseWorkIntent(text: string): WorkIntent | undefined {
+export function parseWorkIntent(text: string): WorkIntent | undefined {
   if (!text.trim()) return undefined
   const line = text.split(/\r?\n/).find(value => WORK_INTENT_PREFIX.test(value))
   if (line === undefined) return undefined
