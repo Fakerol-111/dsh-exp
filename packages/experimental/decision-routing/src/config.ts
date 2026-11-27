@@ -13,6 +13,7 @@ import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
 import type {
   DecisionCandidateConfig,
+  DecisionCandidateGenerationConfig,
   DecisionDelegationConfig,
   DecisionMode,
 } from './types.ts'
@@ -184,6 +185,14 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       description: z.string(),
     })),
     auditPath: z.string(),
+    candidateGeneration: z.object({
+      enabled: z.boolean(),
+      windowSteps: z.number().step(1).min(1),
+      minFiles: z.number().step(1).min(1),
+      maxProposals: z.number().step(1).min(0),
+      requireFailingCheck: z.boolean(),
+      auditPath: z.string(),
+    }),
   }) as unknown as z<DecisionDelegationConfig>,
 })
 
@@ -221,6 +230,21 @@ export interface ResolvedDelegationConfig {
   /** Child tool-schema rejection limit; omission leaves this limit disabled. */
   readonly maxToolArgumentErrors?: number
   readonly candidates: readonly DecisionCandidateConfig[]
+  readonly auditPath: string | undefined
+  /** Host-derived candidate policy; `enabled: false` leaves the parent the only nominator. */
+  readonly candidateGeneration: ResolvedCandidateConfig
+}
+
+/**
+ * Validated candidate-generation policy. Every field only decides when the host
+ * may propose; none of them selects an executor or scores suitability.
+ */
+export interface ResolvedCandidateConfig {
+  readonly enabled: boolean
+  readonly windowSteps: number
+  readonly minFiles: number
+  readonly maxProposals: number
+  readonly requireFailingCheck: boolean
   readonly auditPath: string | undefined
 }
 
@@ -315,6 +339,32 @@ function candidates(list: readonly DecisionCandidateConfig[]): readonly Decision
   })
 }
 
+/** Apply documented defaults to the optional candidate-generation policy. */
+function resolveCandidateGeneration(
+  config: DecisionCandidateGenerationConfig | undefined,
+): ResolvedCandidateConfig {
+  const windowSteps = config?.windowSteps ?? 6
+  if (!Number.isInteger(windowSteps) || windowSteps < 1) {
+    throw new Error('decision-routing: delegation.candidateGeneration.windowSteps must be a positive integer')
+  }
+  const minFiles = config?.minFiles ?? 2
+  if (!Number.isInteger(minFiles) || minFiles < 1) {
+    throw new Error('decision-routing: delegation.candidateGeneration.minFiles must be a positive integer')
+  }
+  const maxProposals = config?.maxProposals ?? 3
+  if (!Number.isInteger(maxProposals) || maxProposals < 0) {
+    throw new Error('decision-routing: delegation.candidateGeneration.maxProposals must be a non-negative integer')
+  }
+  return {
+    enabled: config?.enabled ?? false,
+    windowSteps,
+    minFiles,
+    maxProposals,
+    requireFailingCheck: config?.requireFailingCheck ?? true,
+    auditPath: config?.auditPath?.trim() || undefined,
+  }
+}
+
 /** Validate the optional delegation policy. */
 function resolveDelegation(
   config: Partial<DecisionDelegationConfig> | undefined,
@@ -363,6 +413,7 @@ function resolveDelegation(
     ...maxToolArgumentErrors === undefined ? {} : { maxToolArgumentErrors },
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
+    candidateGeneration: resolveCandidateGeneration(config.candidateGeneration),
   }
 }
 

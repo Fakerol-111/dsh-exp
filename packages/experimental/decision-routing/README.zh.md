@@ -15,6 +15,7 @@ kind: "package-bundle"
 
 - [使用本包](#use-this-package)
 - [工作意图声明](#work-intent-declaration)
+- [宿主自动候选](#host-derived-candidates)
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
 - [模型体验](#model-experience)
@@ -100,6 +101,14 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 子 Session 标记为 `origin: 'subagent'`，插件不会在其中继续路由，因此委派深度为一层且不会递归。委派对当前步骤优先于原地换模，父 Agent 保持自己的模型。
 - `auditPath` 可写入 Decision id、执行 run id、候选、耗时、改动路径和验收结果，不暴露子 Agent 句柄。原生 `decision.auditPath` 记录会在原始 `intent` 回答旁写入 `mapped.intent`。
 
+<a id="host-derived-candidates"></a>
+### 宿主自动候选
+
+- `delegation.candidateGeneration.enabled` 默认为 `false`。为 `true` 时，宿主只根据父 Agent 已经完成的工具批次推导候选工作段，每个任务 run 至多 `maxProposals` 个：它读过哪些文件、`grep` 结果按哪些路径分组命中、以及哪些 shell 命令被判为检查并解析出通过/失败计数。每条引用都保留 turn、step 与 tool call id，且绝不引用尚未发生的步骤。
+- 候选给出证据所在目录的文件范围、观察为通过的不变量、宿主可重跑的失败检查作为验收、宿主读取源码确认的 import 关系、仅因共现而并列的文件，以及未知项（命中但未读的搜索文件、同窗口范围外改动）。它不编造行为目标，不宣称独立，也不把共现当作依赖。
+- 宿主在批次结束后的步骤边界提出候选，因此候选会随父 Agent 的下一次请求到达。引用证据完全相同不会重复提出；范围内改动、验收检查开始通过、更新候选或 turn 结束都会使其失效，而同一批次已经修改范围内文件时不会提出候选。
+- 父 Agent 仍通过 `request_delegation` 回答：传入 `candidate`、一句话 `goal`，需要时覆盖任意字段；`stale=true` 表示候选过时且不发起原生调用。宿主记录哪些字段来自算法、哪些来自父 Agent，并把确认步骤中已经修改范围的提交标为晚提交（`proposedBeforeImplementation: false`）。候选不是批准，也不证明独立性；执行者仍由判据未变的 Decision 选择。
+
 ### 配置规则
 
 - `enabled` 默认为 `false`，是总开关。`mode` 默认为 `shadow`；即使其它字段存在，`off` 也不发起任何原生调用。
@@ -113,6 +122,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 配置 `routeFitThreshold` 时会附加 companion Noul 问题，并把低于阈值的概率视为弃权。省略该字段就省略该问题；阈值仍是一个显式策略决定，而不是接口事实。
 - `evidence` 默认为 `false`。为 `true` 时，loop `state` 额外携带最近助手文本作为 `progress.lastAssistantClaim`，供意图判断和委派判断使用；没有文本时明确传 `unknown`。工具结果只通过有界的 `recentToolResults` 传入，包含工具名、成功状态，以及可用的错误码、命令类别、路径和测试计数。state 不复制 todo、错误计数、预算或宿主执行约束。任务文本与固定事实共享 `maxStateBytes`；固定事实超预算时保留基线。
 - `requireToolBatch` 默认为 `false`。为 `true` 时，尚无已结算工具批次的步骤不发起原生调用而保持基线，使第一次路由请求建立在已观察到的工具证据之上。
+- `delegation.candidateGeneration` 限制宿主自动候选：`enabled`（默认 false）开启推导，`windowSteps`（默认 6）限制可引用的回溯步数，`minFiles`（默认 2）是最少定位文件数，`maxProposals`（默认 3）限制每个任务 run 的候选数，`requireFailingCheck`（默认 true）要求以观察到的失败检查作为验收，其 `auditPath` 每个生命周期事件写一行。这些值只决定何时可以提出候选，不选择执行者，也不给适合度打分。
 - 凭据在调用时从 `process.env[decision.apiKeyEnv]` 读取，绝不写日志，也绝不写入 Session。完整端点已经包含工作空间与地域，因此不会另行猜测 WorkspaceId 字段。
 
 ### 原生请求与回答映射

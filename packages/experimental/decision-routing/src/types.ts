@@ -81,6 +81,43 @@ export interface DecisionDelegationConfig {
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */
   readonly auditPath?: string
+  /** Host-derived candidate segments; absent leaves the parent as the only nominator. */
+  readonly candidateGeneration?: DecisionCandidateGenerationConfig
+}
+
+/**
+ * Policy for deriving candidate work segments from the parent's own tool
+ * activity. These values decide when a candidate may be proposed; they never
+ * choose an executor or score suitability.
+ */
+export interface DecisionCandidateGenerationConfig {
+  /** Whether the host derives and proposes candidates; defaults to false. */
+  readonly enabled?: boolean
+  /** Completed steps of evidence a candidate may cite; defaults to 6. */
+  readonly windowSteps?: number
+  /** Distinct located files required before a candidate is ripe; defaults to 2. */
+  readonly minFiles?: number
+  /** Candidates one task run may propose; defaults to 3. */
+  readonly maxProposals?: number
+  /** Require an observed failing check as the acceptance entry; defaults to true. */
+  readonly requireFailingCheck?: boolean
+  /** Optional JSONL audit file receiving one line per candidate lifecycle event. */
+  readonly auditPath?: string
+}
+
+/** Provenance of one field of a confirmed candidate segment. */
+export type CandidateFieldSource = 'algorithm' | 'parent' | 'host_default'
+
+/** What the host tells the Decision about the candidate the parent confirmed. */
+export interface DecisionSegmentCandidateState {
+  /** Candidate id the parent confirmed. */
+  readonly id: string
+  /** Always host-derived: the candidate came from observed tool activity. */
+  readonly source: 'host_evidence'
+  /** Whether the target was still unedited when the parent confirmed. */
+  readonly proposedBeforeImplementation: boolean
+  /** Which fields the algorithm proposed, the parent corrected, or the host defaulted. */
+  readonly provenance: Readonly<Record<string, CandidateFieldSource>>
 }
 
 /** What one loop Decision did with the currently declared work segment. */
@@ -266,4 +303,21 @@ export interface DecisionSegmentOutcome {
   readonly files?: readonly string[]
   /** Wall time the delegated execution and its acceptance took, in milliseconds. */
   readonly waitMs?: number
+  /** Host-derived candidate the parent answered, when the call named one. */
+  readonly candidate?: {
+    readonly id: string
+    readonly status: 'delegated' | 'kept' | 'rejected' | 'expired' | 'blocked'
+    /** Whether the target was still unedited when the parent confirmed it. */
+    readonly proposedBeforeImplementation?: boolean
+  }
+}
+
+/** What the parent says about one host-derived candidate, if anything. */
+export interface DecisionSegmentCandidateAnswer {
+  /** Candidate id the host proposed. */
+  readonly id: string
+  /** The parent reports the candidate as stale, wrong, or already done. */
+  readonly stale?: boolean
+  /** One-line correction recorded when the parent rejects the candidate. */
+  readonly correction?: string
 }

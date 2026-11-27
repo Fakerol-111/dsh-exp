@@ -31,6 +31,7 @@ export const Config = ConfigSchema
 export type Config = DecisionRoutingRuntimeConfig
 export { DecisionRoutingService } from './service.ts'
 export type * from './types.ts'
+export type * from './candidate.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -55,5 +56,9 @@ export function apply(ctx: Context, config: Config): void {
   if (agentLoopEnabled(resolved)) registerWorkIntentPrompt(ctx)
   // The explicit segment tool is the only path that can route work the parent
   // has not started, so it mounts only where the host may actually delegate.
-  if (resolved.delegation?.mode === 'apply') registerSegmentTool(ctx, service)
+  if (resolved.delegation?.mode === 'apply') {
+    registerSegmentTool(ctx, service, {
+      candidateGeneration: resolved.delegation.candidateGeneration.enabled,
+    })
+  }
 }

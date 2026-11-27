@@ -1,0 +1,371 @@
+/**
+ * Keyless tests of the evidence-based candidate generator: what it may cite,
+ * when it is ripe, how it de-duplicates, and how a candidate expires.
+ */
+
+import { afterEach, describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createToolResultMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  CandidateTracker,
+  deriveCandidate,
+  importRelations,
+  renderProposal,
+  searchHitPaths,
+  type CandidateBasis,
+} from '../src/candidate.ts'
+import type { ResolvedCandidateConfig } from '../src/config.ts'
+
+const roots: string[] = []
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+function workspace(): string {
+  const root = mkdtempSync(join(tmpdir(), 'decision-routing-candidate-'))
+  roots.push(root)
+  return root
+}
+
+function readFact(step: number, path: string): CandidateBasis {
+  return { kind: 'read', turn: 1, step, toolCallId: `call-${step}-${path}`, path }
+}
+
+function checkFact(step: number, command: string, passed: number, failed: number): CandidateBasis {
+  return { kind: 'check', turn: 1, step, toolCallId: `call-${step}-check`, command, passed, failed }
+}
+
+const CHECK = 'node segment-check.mjs --probe=request-abort'
+
+interface Harness {
+  readonly tracker: CandidateTracker
+  readonly session: Session
+  readonly appended: { readonly type: string; readonly data: { readonly message?: { readonly content: readonly unknown[] } } }[]
+  readonly emit: (event: unknown) => void
+  readonly setChanged: (paths: string[]) => void
+}
+
+function harness(cwd: string, overrides: Partial<ResolvedCandidateConfig> = {}): Harness {
+  const listeners: ((session: Session, event: SessionEvent) => void)[] = []
+  const ctx = {
+    on: (name: string, handler: (session: Session, event: SessionEvent) => void) => {
+      if (name === 'session/event') listeners.push(handler)
+      return () => {}
+    },
+  } as unknown as Context
+  const appended: Harness['appended'] = []
+  const session = {
+    header: { cwd, origin: undefined },
+    append: (type: string, data: unknown) => { appended.push({ type, data: data as Harness['appended'][number]['data'] }) },
+  } as unknown as Session
+  let changed: string[] = []
+  const tracker = new CandidateTracker(ctx, {
+    enabled: true, windowSteps: 6, minFiles: 2, maxProposals: 3, requireFailingCheck: true, auditPath: undefined,
+    ...overrides,
+  }, () => changed)
+  return {
+    tracker,
+    session,
+    appended,
+    emit: (event: unknown) => { for (const listener of listeners) listener(session, event as SessionEvent) },
+    setChanged: (paths: string[]) => { changed = paths },
+  }
+}
+
+/** One scripted tool call event. */
+function callEvent(step: number, callId: string, name: string, args: Record<string, unknown>): unknown {
+  return { type: 'tool/call', data: { turn: 1, step, callId: brandString<ToolCallId>(callId), name, arguments: JSON.stringify(args) } }
+}
+
+/** One scripted tool result event. */
+function resultEvent(step: number, callId: string, text: string, isError = false): unknown {
+  return {
+    type: 'tool/result',
+    data: {
+      turn: 1, step,
+      message: createToolResultMessage({
+        callId: brandString<ToolCallId>(callId),
+        content: [{ type: 'text', text }],
+        ...isError ? { isError: true } : {},
+      }),
+    },
+    surfaceOp: 'append',
+  }
+}
+
+/** Run one investigation batch: two reads in one directory and a failing check. */
+function investigation(h: Harness, step: number): void {
+  h.emit(callEvent(step, `read-a-${step}`, 'read', { file_path: 'src/fetch/Request.ts' }))
+  h.emit(resultEvent(step, `read-a-${step}`, 'export class Request {}'))
+  h.emit(callEvent(step, `read-b-${step}`, 'read', { file_path: 'src/fetch/Response.ts' }))
+  h.emit(resultEvent(step, `read-b-${step}`, 'export class Response {}'))
+  h.emit(callEvent(step, `check-${step}`, 'pwsh', { command: CHECK }))
+  h.emit(resultEvent(step, `check-${step}`, 'Tests  1 failed | 99 passed (100)', true))
+}
+
+describe('candidate derivation from observed evidence', () => {
+  it('proposes the located directory with the failing check as acceptance', () => {
+    const facts = [
+      readFact(1, 'src/fetch/Request.ts'),
+      readFact(2, 'src/fetch/Response.ts'),
+      checkFact(2, CHECK, 0, 1),
+    ]
+    const derivation = deriveCandidate({
+      turn: 1, step: 2, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation.kind).toBe('proposed')
+    if (derivation.kind !== 'proposed') return
+    expect(derivation.scope).toEqual(['src/fetch/Request.ts', 'src/fetch/Response.ts'])
+    expect(derivation.acceptance.command).toBe(CHECK)
+  })
+
+  it('never cites evidence that had not happened when the candidate was proposed', () => {
+    const facts = [
+      readFact(1, 'src/fetch/Request.ts'),
+      readFact(2, 'src/fetch/Response.ts'),
+      checkFact(2, CHECK, 0, 1),
+      readFact(9, 'src/fetch/FetchBodyUtility.ts'),
+    ]
+    const derivation = deriveCandidate({
+      turn: 1, step: 2, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation.kind).toBe('proposed')
+    if (derivation.kind !== 'proposed') return
+    expect(JSON.stringify(derivation.basis)).not.toContain('FetchBodyUtility')
+    expect(derivation.scope).not.toContain('src/fetch/FetchBodyUtility.ts')
+  })
+
+  it('does not turn a co-occurring search hit into a known dependency', () => {
+    const facts = [
+      readFact(1, 'src/fetch/Request.ts'),
+      readFact(1, 'src/fetch/Response.ts'),
+      { kind: 'search' as const, turn: 1, step: 1, toolCallId: 'grep-1', path: 'src/window/DetachedWindowAPI.ts', pattern: 'AbortError' },
+      checkFact(1, CHECK, 0, 1),
+    ]
+    const derivation = deriveCandidate({
+      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation.kind).toBe('proposed')
+    if (derivation.kind !== 'proposed') return
+    expect(derivation.scope).toEqual(['src/fetch/Request.ts', 'src/fetch/Response.ts'])
+    expect(derivation.unknownDependencies.join(' ')).toContain('DetachedWindowAPI.ts')
+    expect(derivation.unknownDependencies.join(' ')).toContain('未读取')
+  })
+
+  it('refuses to propose a target the same batch has already edited', () => {
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 0, 1)]
+    const derivation = deriveCandidate({
+      turn: 1, step: 1, facts,
+      mutations: [{ turn: 1, step: 1, path: 'src/fetch/Request.ts' }],
+      changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation).toEqual({ kind: 'suppressed', reason: 'scope_already_changed' })
+  })
+
+  it('refuses to propose while an unrelated edit is in the same window', () => {
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 0, 1)]
+    const derivation = deriveCandidate({
+      turn: 1, step: 1, facts,
+      mutations: [{ turn: 1, step: 1, path: 'test/other.test.ts' }],
+      changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation).toEqual({ kind: 'suppressed', reason: 'mutation_in_window' })
+  })
+
+  it('requires an observed failing check by default and uses the latest passing one when relaxed', () => {
+    const facts = [readFact(1, 'src/fetch/Request.ts'), readFact(1, 'src/fetch/Response.ts'), checkFact(1, CHECK, 99, 0)]
+    const strict = deriveCandidate({
+      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(strict).toEqual({ kind: 'suppressed', reason: 'no_failing_check' })
+    const relaxed = deriveCandidate({
+      turn: 1, step: 1, facts, mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: false,
+    })
+    expect(relaxed.kind).toBe('proposed')
+  })
+
+  it('needs more than one located file', () => {
+    const derivation = deriveCandidate({
+      turn: 1, step: 1,
+      facts: [readFact(1, 'src/fetch/Request.ts'), checkFact(1, CHECK, 0, 1)],
+      mutations: [], changedFiles: [], windowSteps: 6, minFiles: 2, requireFailingCheck: true,
+    })
+    expect(derivation).toEqual({ kind: 'suppressed', reason: 'evidence_too_thin' })
+  })
+})
+
+describe('candidate lifecycle at step boundaries', () => {
+  it('delivers one proposal into the next step and never re-proposes unchanged evidence', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    expect(h.appended).toHaveLength(1)
+    const text = JSON.stringify(h.appended[0])
+    expect(text).toContain('HOST CANDIDATE seg-1')
+    expect(text).toContain('src/fetch/Request.ts')
+    expect(text).toContain(CHECK)
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
+
+    // The same evidence in a later step must not produce a second candidate.
+    h.emit({ type: 'step/start', data: { turn: 1, step: 3 } })
+    investigation(h, 3)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 3 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 4 } })
+    await Promise.resolve()
+    expect(h.appended).toHaveLength(1)
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
+  })
+
+  it('expires a proposal when its scope file changes', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
+
+    h.emit(callEvent(2, 'edit-1', 'edit', { path: 'src/fetch/Request.ts', old_string: 'a', new_string: 'b' }))
+    h.emit(resultEvent(2, 'edit-1', 'ok'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
+
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('expired')
+    expect(h.tracker.resolve(h.session, 'seg-1')?.reason).toBe('scope_changed')
+  })
+
+  it('expires a proposal when the turn ends and when its check starts passing', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    h.emit(callEvent(2, 'check-2', 'pwsh', { command: CHECK }))
+    h.emit(resultEvent(2, 'check-2', '99 passing'))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
+    expect(h.tracker.resolve(h.session, 'seg-1')?.reason).toBe('acceptance_now_passes')
+
+    h.emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('expired')
+  })
+
+  it('lets the parent confirm once and rejects the same candidate afterwards', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    expect(h.tracker.confirm(h.session, 'seg-1', 'make the read reject with AbortError')?.status).toBe('confirmed')
+    expect(h.tracker.confirm(h.session, 'seg-1', 'again')).toBeUndefined()
+    expect(h.tracker.resolve(h.session, 'seg-1')?.parentGoal).toBe('make the read reject with AbortError')
+  })
+
+  it('records a parent rejection without any Decision path', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    expect(h.tracker.reject(h.session, 'seg-1', 'the abort path is in FetchBodyUtility')).toBe(true)
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('rejected')
+    expect(h.tracker.reject(h.session, 'seg-1', 'again')).toBe(false)
+  })
+
+  it('counts a failing check whose tool result is an error as evidence', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+    expect(h.appended).toHaveLength(1)
+    expect(JSON.stringify(h.appended[0])).toContain(CHECK)
+  })
+
+  it('does not treat a failed edit as a change to the candidate scope', async () => {
+    const h = harness(workspace())
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+
+    h.emit(callEvent(2, 'edit-fail', 'edit', { path: 'src/fetch/Request.ts', old_string: 'a', new_string: 'b' }))
+    h.emit(resultEvent(2, 'edit-fail', 'stale file', true))
+    h.emit({ type: 'step/end', data: { turn: 1, step: 2 } })
+    expect(h.tracker.resolve(h.session, 'seg-1')?.status).toBe('proposed')
+  })
+
+  it('proposes nothing when generation is disabled', async () => {    const h = harness(workspace(), { enabled: false })
+    h.emit({ type: 'turn/start', data: { turn: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 1 } })
+    investigation(h, 1)
+    h.emit({ type: 'step/end', data: { turn: 1, step: 1 } })
+    h.emit({ type: 'step/start', data: { turn: 1, step: 2 } })
+    await Promise.resolve()
+    expect(h.appended).toHaveLength(0)
+  })
+})
+
+describe('verified relations and rendering', () => {
+  it('verifies import edges among scope files and leaves the rest weak', () => {
+    const root = workspace()
+    mkdirSync(join(root, 'src', 'fetch'), { recursive: true })
+    writeFileSync(join(root, 'src', 'fetch', 'Request.ts'), "import { read } from './FetchBodyUtility.ts'\n")
+    writeFileSync(join(root, 'src', 'fetch', 'FetchBodyUtility.ts'), 'export const read = 1\n')
+    writeFileSync(join(root, 'src', 'fetch', 'Response.ts'), 'export class Response {}\n')
+    const result = importRelations(root, [
+      'src/fetch/Request.ts', 'src/fetch/FetchBodyUtility.ts', 'src/fetch/Response.ts',
+    ])
+    expect(result.relations).toEqual([
+      { from: 'src/fetch/Request.ts', to: 'src/fetch/FetchBodyUtility.ts', kind: 'import' },
+    ])
+    expect(result.weak).toEqual(['src/fetch/Response.ts'])
+  })
+
+  it('renders the evidence, the unknowns, and both answers without claiming approval', () => {
+    const record = {
+      id: 'seg-1', turn: 1, proposalStep: 4,
+      scope: ['src/fetch/Request.ts', 'src/fetch/Response.ts'],
+      basis: [
+        { kind: 'read' as const, turn: 1, step: 2, toolCallId: 'c1', path: 'src/fetch/Request.ts' },
+        { kind: 'check' as const, turn: 1, step: 4, toolCallId: 'c2', command: CHECK, passed: 0, failed: 1 },
+      ],
+      observedRelations: [], weakRelations: ['src/fetch/Response.ts'],
+      unknownDependencies: ['src/window/DetachedWindowAPI.ts：同窗口搜索命中但未读取，可能是被遗漏的依赖'],
+      invariants: ['`node public-check.mjs` 在 step 3 通过（99 项通过）'],
+      acceptance: CHECK, acceptanceBasis: { kind: 'check' as const, turn: 1, step: 4, toolCallId: 'c2', command: CHECK },
+      fingerprint: 'f', status: 'proposed' as const,
+    }
+    const text = renderProposal(record)
+    expect(text).toContain('未确认')
+    expect(text).toContain('仅有共现')
+    expect(text).toContain('未知')
+    expect(text).toContain(CHECK)
+    expect(text).toContain('stale=true')
+  })
+
+  it('parses a grep result grouped by file', () => {
+    const text = 'Found 2 matches\n\nsrc/a.ts:\nLine 3: AbortError\n\nsrc/b.ts:\nLine 9: AbortError\n'
+    expect(searchHitPaths(text)).toEqual(['src/a.ts', 'src/b.ts'])
+  })
+})

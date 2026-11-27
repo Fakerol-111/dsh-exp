@@ -28,6 +28,7 @@ import {
   type NativeQuestion,
 } from './alibaba.ts'
 import { resolveCatalog, settleWithCancellation, type ResolvedCandidate, type RoutingCatalog } from './catalog.ts'
+import { CandidateTracker, renderBasis, type CandidateRecord } from './candidate.ts'
 import { agentLoopEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
 import {
   DelegationController,
@@ -36,11 +37,13 @@ import {
 } from './delegation.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
 import type {
+  CandidateFieldSource,
   DecisionAgentLoopInput,
   DecisionAgentLoopOutcome,
   DecisionDelegationOutcome,
   DecisionIntentClarity,
   DecisionLoopAgent,
+  DecisionSegmentCandidateAnswer,
   DecisionStepAdmissionInput,
   DecisionStepFallbackInput,
   DecisionSuggestion,
@@ -76,9 +79,15 @@ type LoopWaitOutcome =
   /** The owner selected another model or effort while the native call was pending. */
   | { readonly kind: 'reselect'; readonly selection: Readonly<ModelSelection> }
 
+/** Facts of a candidate the parent confirmed, retained through one Decision call. */
+interface SegmentConfirmation {
+  readonly record: CandidateRecord
+  readonly late: boolean
+  readonly provenance: Readonly<Record<string, CandidateFieldSource>>
+}
+
 /** One loop Decision held until its step is admitted or its turn closes. */
-interface PendingLoopTelemetry {
-  readonly session: Session
+interface PendingLoopTelemetry {  readonly session: Session
   readonly turn: number
   readonly step: number
   readonly baseline: Readonly<ModelSelection>
@@ -167,6 +176,8 @@ export class DecisionRoutingService extends Service {
   private readonly signals = new SessionSignalTracker()
   /** Private work-segment execution; absent when delegation is off. */
   private readonly delegation: DelegationController | undefined
+  /** Host-derived candidate segments; absent when candidate generation is off. */
+  private readonly candidates: CandidateTracker | undefined
 
   /**
    * @param ctx - context carrying the LLM capability service.
@@ -179,6 +190,10 @@ export class DecisionRoutingService extends Service {
     this.delegation = config.delegation === undefined
       ? undefined
       : new DelegationController(ctx, config.delegation)
+    this.candidates = config.delegation?.candidateGeneration.enabled === true
+      ? new CandidateTracker(ctx, config.delegation.candidateGeneration,
+        session => this.signals.of(session).changedFiles)
+      : undefined
     ctx.on('session/event', (session, event) => {
       this.signals.observe(session, event)
       if (event.type === 'model/selection') {
@@ -539,6 +554,7 @@ export class DecisionRoutingService extends Service {
     readonly agent: Agent
     readonly request: DecisionSegmentRequest
     readonly signal: AbortSignal
+    readonly candidate?: DecisionSegmentCandidateAnswer
   }): Promise<DecisionSegmentOutcome> {
     const blocked = (reason: string, message: string): DecisionSegmentOutcome =>
       ({ status: 'blocked', reason, message })
@@ -551,13 +567,21 @@ export class DecisionRoutingService extends Service {
     if (session.header.origin === 'subagent') {
       return blocked('subagent_session', 'A delegated worker may not delegate again; do this work yourself now.')
     }
-    if (input.request.knownFacts.trim() === '' || input.request.independence.trim() === '') {
+    let request = input.request
+    let confirmation: SegmentConfirmation | undefined
+    if (input.candidate !== undefined) {
+      const resolved = this.confirmCandidate(session, input.candidate, input.request)
+      if ('outcome' in resolved) return resolved.outcome
+      request = resolved.request
+      confirmation = resolved.confirmation
+    }
+    if (request.knownFacts.trim() === '' || request.independence.trim() === '') {
       return blocked(
         'segment_evidence_missing',
         'The host needs concrete known_facts and an independence explanation before asking the Decision; inspect the repository and call again, or do this work yourself now.',
       )
     }
-    const intentLine = segmentIntentLine(input.request)
+    const intentLine = segmentIntentLine(request)
     if (parseWorkIntent(intentLine) === undefined) {
       return blocked(
         'acceptance_invalid',
@@ -594,12 +618,22 @@ export class DecisionRoutingService extends Service {
         repositoryPath: session.header.cwd ?? 'unknown',
         alreadyChangedFiles: signals.changedFiles,
       },
-    }, input.request.goal.trim(), maxStateBytes)
+      ...confirmation === undefined ? {} : {
+        segmentCandidate: candidateState(confirmation.record, confirmation.provenance, confirmation.late, request),
+      },
+    }, request.goal.trim(), maxStateBytes)
     if (state === undefined) {
       return blocked('state_too_large', 'The host could not bound the routing state; do this work yourself now.')
     }
     const questions: Record<string, NativeQuestion> = { [HANDOFF_QUESTION]: handoffQuestion(options, 'request') }
     const decisionId = `decision:${randomUUID()}`
+    const observed = (status: 'delegated' | 'kept'): Pick<DecisionSegmentOutcome, 'candidate'> =>
+      confirmation === undefined
+        ? {}
+        : { candidate: { id: confirmation.record.id, status, proposedBeforeImplementation: !confirmation.late } }
+    const settle = (status: 'delegated' | 'kept', reason?: string): void => {
+      if (confirmation !== undefined) this.candidates?.settle(session, confirmation.record.id, status, reason)
+    }
     const deadline = startDeadline(route.timeoutMs)
     let result: NativeDecisionResult
     try {
@@ -622,16 +656,20 @@ export class DecisionRoutingService extends Service {
       deadline.dispose()
     }
     if (result.kind === 'failure') {
+      settle('kept', `decision_${result.reason}`)
       return {
         status: 'kept', decisionId, reason: `decision_${result.reason}`,
+        ...observed('kept'),
         message: 'The routing decision was unavailable, so the host kept this segment with you. Do it yourself now.',
       }
     }
     const mapped = mapAnswers(result, baseline, [], this.config, questions, options)
     const answer = mapped.suggestions.find(entry => entry.check === 'handoff')
     if (answer?.kind === 'unavailable') {
+      settle('kept', `decision_${answer.reason}`)
       return {
         status: 'kept', decisionId, reason: `decision_${answer.reason}`,
+        ...observed('kept'),
         message: 'The routing decision was unavailable, so the host kept this segment with you. Do it yourself now.',
       }
     }
@@ -640,9 +678,11 @@ export class DecisionRoutingService extends Service {
       ? undefined
       : options.find(entry => entry.optionKey === suggestion.value)
     if (option === undefined) {
+      settle('kept', suggestion === undefined ? 'continue' : 'unknown_handoff_option')
       return {
         status: 'kept', decisionId,
         reason: suggestion === undefined ? 'continue' : 'unknown_handoff_option',
+        ...observed('kept'),
         message: 'The host kept this segment with you. Do it yourself now.',
       }
     }
@@ -651,18 +691,110 @@ export class DecisionRoutingService extends Service {
       mapped.intent, intentLine, signals.changedFiles, 'inline',
     )
     if (outcome.status === 'blocked') {
+      settle('kept', outcome.reason ?? 'delegation_start_failed')
       return {
         status: 'blocked', decisionId, candidateId: outcome.candidateId,
         ...outcome.reason === undefined ? {} : { reason: outcome.reason },
+        ...observed('kept'),
         message: 'The host could not start the selected worker; no delegated work was completed. Do this segment yourself now.',
       }
     }
+    settle('delegated', outcome.reason)
     return {
       status: 'delegated',
       decisionId,
       candidateId: outcome.candidateId,
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+      ...observed('delegated'),
       message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
+    }
+  }
+
+  /**
+   * Validate and consume the parent's answer to one host-derived candidate.
+   *
+   * A candidate is usable exactly once, only while still `proposed`. The parent
+   * may reject it without any Decision call, may correct any field, or may
+   * confirm it with a one-sentence goal; the host records which fields came from
+   * the algorithm and which the parent supplied.
+   * @param session - parent Session that received the proposal.
+   * @param answer - candidate id plus the parent's stale flag and correction.
+   * @returns either a terminal outcome, or the merged request and confirmation facts.
+   */
+  private confirmCandidate(
+    session: Session,
+    answer: DecisionSegmentCandidateAnswer,
+    request: DecisionSegmentRequest,
+  ): { readonly outcome: DecisionSegmentOutcome } | {
+    readonly request: DecisionSegmentRequest
+    readonly confirmation: SegmentConfirmation
+  } {
+    const tracker = this.candidates
+    if (tracker === undefined) {
+      return {
+        outcome: {
+          status: 'blocked', reason: 'candidate_generation_disabled',
+          message: 'The host is not deriving candidates; do this work yourself now.',
+        },
+      }
+    }
+    const record = tracker.resolve(session, answer.id)
+    if (record === undefined) {
+      return {
+        outcome: {
+          status: 'blocked', reason: 'candidate_unknown',
+          message: `候选 ${answer.id} 不是本会话提出过的候选。请不带 candidate 重新提交这段工作，或自己做。`,
+        },
+      }
+    }
+    if (answer.stale === true) {
+      const rejectedNow = tracker.reject(session, record.id, answer.correction)
+      return {
+        outcome: {
+          status: 'kept',
+          reason: rejectedNow ? 'candidate_rejected' : 'candidate_not_pending',
+          candidate: { id: record.id, status: rejectedNow ? 'rejected' : 'expired' },
+          message: rejectedNow
+            ? `已记录：候选 ${record.id} 被你标记为过时或不正确，宿主不会再用同一证据提出它。请按当前代码事实自行判断。`
+            : `候选 ${record.id} 已经失效或被处理过（${record.reason ?? record.status}）。请按当前代码事实自行判断。`,
+        },
+      }
+    }
+    if (record.status !== 'proposed') {
+      return {
+        outcome: {
+          status: 'blocked',
+          reason: `candidate_${record.status}`,
+          candidate: { id: record.id, status: 'expired' },
+          message: `候选 ${record.id} 当前状态是 ${record.status}（${record.reason ?? '已处理'}），不能再确认。重新检查代码后自行完成这段工作。`,
+        },
+      }
+    }
+    if (request.goal.trim() === '') {
+      return {
+        outcome: {
+          status: 'blocked',
+          reason: 'candidate_goal_missing',
+          candidate: { id: record.id, status: 'blocked' },
+          message: `请用 goal 一句话说明候选 ${record.id} 要完成的行为目标，再提交同一个 candidate。`,
+        },
+      }
+    }
+    const late = tracker.isLate(session, record, this.signals.of(session).changedFiles)
+    const merged = mergeCandidateRequest(record, request)
+    const confirmed = tracker.confirm(session, record.id, merged.goal)
+    if (confirmed === undefined) {
+      return {
+        outcome: {
+          status: 'blocked', reason: 'candidate_expired',
+          candidate: { id: record.id, status: 'expired' },
+          message: `候选 ${record.id} 在此步骤里已经失效。重新检查代码后自行完成这段工作。`,
+        },
+      }
+    }
+    return {
+      request: merged,
+      confirmation: { record: confirmed, late, provenance: candidateProvenance(request) },
     }
   }
 
@@ -2161,6 +2293,89 @@ function segmentIntentLine(request: DecisionSegmentRequest): string {
     + `known facts ${request.knownFacts.trim().replace(/\s+/gu, ' ')}; `
     + `independence ${request.independence.trim().replace(/\s+/gu, ' ')}; `
     + `expected result ${request.expectedResult.trim()}; acceptance ${request.acceptance.trim()}`
+}
+
+/** The independence statement the host may state for a host-derived candidate: none. */
+const UNCONFIRMED_INDEPENDENCE = '未确认：宿主自动候选只观察到文件范围与工具结果，没有证明这段工作与父会话上下文无关。'
+
+/**
+ * Merge a confirmed candidate with the fields the parent supplied. A parent
+ * value always wins; the algorithm's scope and evidence fill the rest; only the
+ * independence statement stays an explicit unknown, because the host cannot
+ * prove one.
+ * @param record - the confirmed candidate.
+ * @param request - fields the parent sent with the confirmation.
+ * @returns the complete segment request the Decision and host will use.
+ */
+function mergeCandidateRequest(record: CandidateRecord, request: DecisionSegmentRequest): DecisionSegmentRequest {
+  const prefer = (value: string, fallback: string): string => value.trim() === '' ? fallback : value.trim()
+  return {
+    goal: request.goal.trim(),
+    scope: prefer(request.scope, record.scope.join(', ')),
+    knownFacts: prefer(request.knownFacts, candidateFactsText(record)),
+    independence: prefer(request.independence, UNCONFIRMED_INDEPENDENCE),
+    expectedResult: prefer(request.expectedResult, 'patch'),
+    acceptance: prefer(request.acceptance, record.acceptance),
+  }
+}
+
+/** One bounded sentence list of the evidence a candidate cites. */
+function candidateFactsText(record: CandidateRecord): string {
+  return [
+    `宿主从工具轨迹观察到：${renderBasis(record.basis)}`,
+    record.observedRelations.length > 0
+      ? `源码中确认的导入关系：${record.observedRelations.map(edge => `${edge.from} → ${edge.to}`).join('，')}`
+      : '',
+    record.unknownDependencies.length > 0 ? `未知：${record.unknownDependencies.join('；')}` : '',
+  ].filter(part => part !== '').join('；').slice(0, 700)
+}
+
+/** Record which request fields the algorithm proposed and which the parent supplied. */
+function candidateProvenance(
+  request: DecisionSegmentRequest,
+): Readonly<Record<string, CandidateFieldSource>> {
+  const fields: Readonly<Record<string, string>> = {
+    scope: request.scope,
+    known_facts: request.knownFacts,
+    independence: request.independence,
+    expected_result: request.expectedResult,
+    acceptance: request.acceptance,
+  }
+  const provenance: Record<string, CandidateFieldSource> = { goal: 'parent' }
+  for (const [field, value] of Object.entries(fields)) {
+    provenance[field] = value.trim() !== '' ? 'parent' : field === 'expected_result' ? 'host_default' : 'algorithm'
+  }
+  return provenance
+}
+
+/** What the native Decision receives about the candidate the parent confirmed. */
+function candidateState(
+  record: CandidateRecord,
+  provenance: Readonly<Record<string, CandidateFieldSource>>,
+  late: boolean,
+  request: DecisionSegmentRequest,
+): Record<string, unknown> {
+  return {
+    id: record.id,
+    source: 'host_evidence',
+    proposedAt: { turn: record.turn, step: record.proposalStep },
+    proposedBeforeImplementation: !late,
+    provenance,
+    scope: record.scope,
+    basis: record.basis.slice(-6).map(fact => ({
+      kind: fact.kind,
+      step: fact.step,
+      ...fact.path === undefined ? {} : { path: fact.path },
+      ...fact.pattern === undefined ? {} : { pattern: fact.pattern },
+      ...fact.command === undefined ? {} : { command: fact.command },
+    })),
+    observedRelations: record.observedRelations,
+    weakRelations: record.weakRelations,
+    unknownDependencies: record.unknownDependencies,
+    invariants: record.invariants,
+    observedAcceptance: record.acceptance,
+    acceptance: request.acceptance,
+  }
 }
 
 /**

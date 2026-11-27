@@ -1165,6 +1165,28 @@ export interface DecisionDelegationConfig {
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */
   readonly auditPath?: string
+  /** Host-derived candidate segments; absent leaves the parent as the only nominator. */
+  readonly candidateGeneration?: DecisionCandidateGenerationConfig
+}
+
+/**
+ * Policy for deriving candidate work segments from the parent's own tool
+ * activity. These values decide when a candidate may be proposed; they never
+ * choose an executor or score suitability.
+ */
+export interface DecisionCandidateGenerationConfig {
+  /** Whether the host derives and proposes candidates; defaults to false. */
+  readonly enabled?: boolean
+  /** Completed steps of evidence a candidate may cite; defaults to 6. */
+  readonly windowSteps?: number
+  /** Distinct located files required before a candidate is ripe; defaults to 2. */
+  readonly minFiles?: number
+  /** Candidates one task run may propose; defaults to 3. */
+  readonly maxProposals?: number
+  /** Require an observed failing check as the acceptance entry; defaults to true. */
+  readonly requireFailingCheck?: boolean
+  /** Optional JSONL audit file receiving one line per candidate lifecycle event. */
+  readonly auditPath?: string
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-decision-routing -->
