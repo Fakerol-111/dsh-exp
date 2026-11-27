@@ -83,11 +83,12 @@ type LoopWaitOutcome =
 interface SegmentConfirmation {
   readonly record: CandidateRecord
   readonly late: boolean
-  readonly provenance: Readonly<Record<string, CandidateFieldSource>>
+  readonly fieldSources: Readonly<Record<string, CandidateFieldSource>>
 }
 
 /** One loop Decision held until its step is admitted or its turn closes. */
-interface PendingLoopTelemetry {  readonly session: Session
+interface PendingLoopTelemetry {
+  readonly session: Session
   readonly turn: number
   readonly step: number
   readonly baseline: Readonly<ModelSelection>
@@ -619,7 +620,7 @@ export class DecisionRoutingService extends Service {
         alreadyChangedFiles: signals.changedFiles,
       },
       ...confirmation === undefined ? {} : {
-        segmentCandidate: candidateState(confirmation.record, confirmation.provenance, confirmation.late, request),
+        segmentCandidate: candidateState(confirmation.record, confirmation.fieldSources, confirmation.late, request),
       },
     }, request.goal.trim(), maxStateBytes)
     if (state === undefined) {
@@ -794,7 +795,7 @@ export class DecisionRoutingService extends Service {
     }
     return {
       request: merged,
-      confirmation: { record: confirmed, late, provenance: candidateProvenance(request) },
+      confirmation: { record: confirmed, late, fieldSources: fieldSourcesOf(request) },
     }
   }
 
@@ -2331,7 +2332,7 @@ function candidateFactsText(record: CandidateRecord): string {
 }
 
 /** Record which request fields the algorithm proposed and which the parent supplied. */
-function candidateProvenance(
+function fieldSourcesOf(
   request: DecisionSegmentRequest,
 ): Readonly<Record<string, CandidateFieldSource>> {
   const fields: Readonly<Record<string, string>> = {
@@ -2341,17 +2342,17 @@ function candidateProvenance(
     expected_result: request.expectedResult,
     acceptance: request.acceptance,
   }
-  const provenance: Record<string, CandidateFieldSource> = { goal: 'parent' }
+  const sources: Record<string, CandidateFieldSource> = { goal: 'parent' }
   for (const [field, value] of Object.entries(fields)) {
-    provenance[field] = value.trim() !== '' ? 'parent' : field === 'expected_result' ? 'host_default' : 'algorithm'
+    sources[field] = value.trim() !== '' ? 'parent' : field === 'expected_result' ? 'host_default' : 'algorithm'
   }
-  return provenance
+  return sources
 }
 
 /** What the native Decision receives about the candidate the parent confirmed. */
 function candidateState(
   record: CandidateRecord,
-  provenance: Readonly<Record<string, CandidateFieldSource>>,
+  fieldSources: Readonly<Record<string, CandidateFieldSource>>,
   late: boolean,
   request: DecisionSegmentRequest,
 ): Record<string, unknown> {
@@ -2360,7 +2361,7 @@ function candidateState(
     source: 'host_evidence',
     proposedAt: { turn: record.turn, step: record.proposalStep },
     proposedBeforeImplementation: !late,
-    provenance,
+    fieldSources,
     scope: record.scope,
     basis: record.basis.slice(-6).map(fact => ({
       kind: fact.kind,

@@ -105,7 +105,7 @@ export interface DecisionCandidateGenerationConfig {
   readonly auditPath?: string
 }
 
-/** Provenance of one field of a confirmed candidate segment. */
+/** Which source supplied one field of a confirmed candidate segment. */
 export type CandidateFieldSource = 'algorithm' | 'parent' | 'host_default'
 
 /** What the host tells the Decision about the candidate the parent confirmed. */
@@ -117,7 +117,7 @@ export interface DecisionSegmentCandidateState {
   /** Whether the target was still unedited when the parent confirmed. */
   readonly proposedBeforeImplementation: boolean
   /** Which fields the algorithm proposed, the parent corrected, or the host defaulted. */
-  readonly provenance: Readonly<Record<string, CandidateFieldSource>>
+  readonly fieldSources: Readonly<Record<string, CandidateFieldSource>>
 }
 
 /** What one loop Decision did with the currently declared work segment. */

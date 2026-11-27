@@ -331,7 +331,7 @@ describe('host-derived candidates through the real Agent Loop', () => {
     expect(candidate['scope']).toEqual(['src/fetch/Request.ts', 'src/fetch/Response.ts'])
     expect(candidate['acceptance']).toBe(ACCEPTANCE)
     expect(candidate['observedAcceptance']).toBe(CHECK)
-    expect(candidate['provenance']).toMatchObject({ goal: 'parent', scope: 'algorithm', independence: 'algorithm', acceptance: 'parent' })
+    expect(candidate['fieldSources']).toMatchObject({ goal: 'parent', scope: 'algorithm', independence: 'algorithm', acceptance: 'parent' })
     expect(state['task']).toBe('make the interrupted Request body read reject with AbortError')
     // The search that hit an in-scope file is cited as evidence, not as independence.
     expect(JSON.stringify(candidate['basis'])).toContain('"kind":"search"')
