@@ -5,9 +5,13 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import { brandNumber } from '@deepseek-ai/dsh-brand'
+import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import {
   boundAnswer,
   classifySegment,
+  deliveryOf,
   parseScopePaths,
   SegmentRunMonitor,
   segmentStopOf,
@@ -178,5 +182,38 @@ describe('SegmentRunMonitor', () => {
     expect(second.observe({ kind: 'response', usage: { inputTokens: 10, outputTokens: 10 } }))
       .toBe('token_budget')
     expect(shared.tokens).toBe(100)
+  })
+})
+
+describe('deliveryOf', () => {
+  it('delivers the activation result as the final answer', () => {
+    const delivery = deliveryOf([], [{ type: 'text', text: '  final answer  ' }])
+    expect(delivery.answer).toBe('final answer')
+    expect(delivery.answerSource).toBe('final')
+    expect(delivery.toolCalls).toBe(0)
+  })
+
+  it('falls back to the last assistant text when the host stopped the child early', () => {
+    const first = createAssistantMessage({
+      content: [{ type: 'text', text: 'first observation' }],
+      source: { provider: 'p', model: 'm' },
+    })
+    const last = createAssistantMessage({
+      content: [{ type: 'text', text: 'the abort path never drains the stream' }],
+      source: { provider: 'p', model: 'm' },
+    })
+    const events: SessionEvent[] = [
+      { type: 'assistant/message', seq: brandNumber<SessionSeq>(1), time: 1, surfaceOp: 'append', data: { turn: 1, step: 1, message: first, stream: [] } },
+      { type: 'assistant/message', seq: brandNumber<SessionSeq>(2), time: 2, surfaceOp: 'append', data: { turn: 1, step: 1, message: last, stream: [] } },
+    ]
+    const delivery = deliveryOf(events, [])
+    expect(delivery.answer).toContain('the abort path never drains the stream')
+    expect(delivery.answerSource).toBe('last-message')
+  })
+
+  it('reports no answer when neither the result nor the child Session carries text', () => {
+    const delivery = deliveryOf([], [])
+    expect(delivery.answer).toBe('')
+    expect(delivery.answerSource).toBe('none')
   })
 })

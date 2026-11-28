@@ -1071,6 +1071,7 @@ export class DecisionRoutingService extends Service {
       delivery: {
         answerChars: settlement.delivery.answer.length,
         answerTruncated: settlement.delivery.answerTruncated,
+        answerSource: settlement.delivery.answerSource,
         toolCalls: settlement.delivery.toolCalls,
         tools: settlement.delivery.tools,
       },

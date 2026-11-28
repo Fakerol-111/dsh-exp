@@ -280,7 +280,7 @@ One native call per judged segment, bounded by `execution.maxDecisionsPerTask`; 
 
 #### KV Cache effect
 
-None on the parent prefix from the judgment itself. A `cheap` settlement replaces one pending tool result in the parent history, so the following request diverges there.
+None on the parent prefix from the judgment itself. A `cheap` settlement changes what the following request carries, so that request diverges there: at a generation boundary the settlement is one added user message claimed for the step, and at a tool boundary it replaces the pending calls' results.
 
 ### Delegated child request
 
@@ -314,7 +314,7 @@ The child starts with no parent prefix, so it cannot reuse the parent's cache. T
 - **The complete native answer is not persisted.** Only the outcome, rejection code, usage status, timing, Agent Loop step, and structured per-check diagnostics (option id, status, or reason) reach the Session. Raw answers, tool arguments, and tool output bodies are deliberately excluded.
 - **Endpoint composition is operator-owned.** The plugin requires the complete workspace-scoped URL and does not infer a region or workspace from a key.
 - **Tool evidence is metadata only.** The execution state carries the running label, the producing response's reasoning, and per-call name, path, operation, and status; observed outcomes, their text, and the task itself stay in the host audit and the cheap package. A recorded status describes what the host observed, not what the work achieved.
-- **The automatic trigger covers every model-direct parent call, judged once per response.** A read, search, shell, or write call all reach the same boundary, and the first call of a parent model response opens one judgment for the whole batch that response declared. A nested dispatch and a delegated child Session keep their own call/result pairing and are never routed.
+- **The automatic trigger judges once per boundary.** With the default `pre_generation` trigger the host asks from `agent/pre-step` once per Agent Loop step, before that step's tools, prompt, and request are fixed, so it judges work the parent has not generated yet. With the legacy `tool_batch` trigger it asks when a parent response's declared batch first dispatches, and that one judgment covers the whole batch the response declared. A nested dispatch and a delegated child Session keep their own call/result pairing and are never routed.
 - **An automatic segment has no acceptance unless the parent stated one.** The host reuses an acceptance command only when the parent's own visible text declared one. Otherwise the settlement can be at most `partial_unverified`, because the host can verify only that changes stayed inside the allowed paths and that every tool call settled.
 - **Oversized pending arguments never enter the Decision state.** Arguments stay in the host: the cheap package carries a deterministic head-and-tail excerpt that states how many bytes it omitted, the complete byte length, and a digest of the complete arguments. The state itself carries only name, path, operation, and status, so a large body cannot crowd out the metadata. The cheap package labels a truncated operation as an excerpt and tells the executor to read the target before writing, so an excerpt is never presented as a complete patch or command.
 - **A batch that names no repository path keeps the whole repository in scope.** The host does not invent a narrower scope for the executor, and the settlement still refuses paths outside the repository root.

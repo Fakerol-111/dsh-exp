@@ -368,10 +368,12 @@ export interface DecisionSegmentToolFact {
 
 /** What the executor actually delivered, independent of the files it changed. */
 export interface DecisionSegmentDelivery {
-  /** The executor's final answer text, deterministically bounded; empty when it produced none. */
+  /** The executor's final answer, or its last assistant text when the host stopped it early; bounded. */
   readonly answer: string
-  /** Whether `answer` omits part of the executor's final answer. */
+  /** Whether `answer` omits part of the source text. */
   readonly answerTruncated: boolean
+  /** Which source `answer` came from: the activation result, the last assistant message, or nothing. */
+  readonly answerSource: 'final' | 'last-message' | 'none'
   /** Settled tool calls, bounded to the most recent entries. */
   readonly tools: readonly DecisionSegmentToolFact[]
   /** Number of settled tool calls the child Session recorded. */

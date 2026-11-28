@@ -18,20 +18,20 @@
   en: 4747fcc45a225626
   zh: dc1eb6da0afc0fdb
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-labels:
-  en: 97bae31fc963dd2e
-  zh: 4bdb9546bf6781db
+  en: 0da43445c564fd2f
+  zh: 8c31e90598273c2a
 /deepseek-ai-dsh-decision-routing/use-this-package/work-intent-declaration:
   en: 8d7c85c55352343e
   zh: 3fd21aed71089af7
 /deepseek-ai-dsh-decision-routing/use-this-package/delegation-rules:
-  en: c71edbc3edb1cc75
-  zh: e7872baef28ed09d
+  en: c72e9f61ef4f06ba
+  zh: 21742f6a9e758c42
 /deepseek-ai-dsh-decision-routing/use-this-package/configuration-rules:
   en: 0ebe060aa1a8b00e
   zh: cf42040155eac6ee
 /deepseek-ai-dsh-decision-routing/use-this-package/native-request-and-answer-mapping:
-  en: 7b74bdcc6ccce073
-  zh: 234482a3876b3ca0
+  en: f6c4d9cea600a02b
+  zh: aee7890beee71043
 /deepseek-ai-dsh-decision-routing/use-this-package/agent-loop-integration:
   en: d6960fa9a8340f99
   zh: e50bc0aaf0bf318d
@@ -39,8 +39,8 @@
   en: cd5ce3b1feef9d0b
   zh: 6cb43d870e77cdf2
 /deepseek-ai-dsh-decision-routing/understand-the-implementation:
-  en: fcc077c5db6fb3b6
-  zh: 080d3b0f49cb1e23
+  en: 5dac68e63d0f4353
+  zh: d746b3304ce120ad
 /deepseek-ai-dsh-decision-routing/further-exploration:
   en: e333e9886bc544a2
   zh: dde46ccde0e51d7f
@@ -75,14 +75,14 @@
   en: 56aa596820d0f58f
   zh: 2b3b315f46faab7f
 /deepseek-ai-dsh-decision-routing/model-experience/execution-label-decision/what-the-model-sees:
-  en: c3e3d8d1577fbe9f
-  zh: e27263608907d8ff
+  en: d1e0512f2ae926ed
+  zh: fb822c7180968923
 /deepseek-ai-dsh-decision-routing/model-experience/execution-label-decision/token-effect:
   en: ce5c28c0369c078b
   zh: c2ebcaaba6678ecd
 /deepseek-ai-dsh-decision-routing/model-experience/execution-label-decision/kv-cache-effect:
-  en: 523d3e7ceb4c690c
-  zh: ce461992140c0769
+  en: 6b11bb9ae2fc1aaa
+  zh: 68c49f4c57a407f8
 /deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request:
   en: 12fe56f587cefe78
   zh: 78717969b1158bf9
@@ -96,8 +96,8 @@
   en: 2cc5a9e6cb950779
   zh: a1c5d32c26eb2d27
 /deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work:
-  en: f56be3a96b75a926
-  zh: b36002ef08e029ee
+  en: 7059a8439a8a57d4
+  zh: f7362e9be22e0fb1
 /deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work/dev-note:
   en: 536177183ed6159b
   zh: e5a8068993591401

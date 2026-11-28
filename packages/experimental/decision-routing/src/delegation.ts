@@ -839,8 +839,13 @@ export function boundAnswer(text: string): { readonly answer: string; readonly t
 
 /**
  * Summarize the executor's settled tool calls from its child Session.
+ *
+ * The activation result is the final answer. When the host stopped the child
+ * before it could produce one, its last assistant text is still delivered as a
+ * bounded partial result instead of losing everything it found.
  * @param events - child Session events recorded while the segment ran.
- * @returns the most recent settled calls and the total count.
+ * @param output - activation result content.
+ * @returns the most recent settled calls, the total count, and the delivered text.
  */
 export function deliveryOf(
   events: readonly SessionEvent[],
@@ -858,13 +863,28 @@ export function deliveryOf(
       })
     }
   }
-  const bounded = boundAnswer(extractTextContent(output).trim())
+  const final = extractTextContent(output).trim()
+  const fallback = final === '' ? lastAssistantText(events) : ''
+  const source = final !== '' ? 'final' : fallback !== '' ? 'last-message' : 'none'
+  const bounded = boundAnswer(final !== '' ? final : fallback)
   return {
     answer: bounded.answer,
     answerTruncated: bounded.truncated,
+    answerSource: source,
     tools: [...settled.values()].slice(-DELIVERY_TOOL_LIMIT),
     toolCalls,
   }
+}
+
+/** Read the newest assistant text a child Session recorded, or an empty string. */
+function lastAssistantText(events: readonly SessionEvent[]): string {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'assistant/message') continue
+    const text = extractTextContent(event.data.message.content).trim()
+    if (text !== '') return text
+  }
+  return ''
 }
 
 /** Resolve one settled result's tool name from the child's own call event. */
@@ -1051,11 +1071,11 @@ function toolLine(delivery: DecisionSegmentDelivery): string {
 
 /** Render the executor's final answer as the delivered content. */
 function answerBlock(delivery: DecisionSegmentDelivery): string[] {
-  if (delivery.answer === '') return ['小模型最终答复：<空>']
-  return [
-    `小模型最终答复（原文${delivery.answerTruncated ? '，已确定性截断并标记' : ''}）：`,
-    delivery.answer,
-  ]
+  if (delivery.answer === '') return ['小模型交付文本：<空>']
+  const label = delivery.answerSource === 'final'
+    ? `小模型最终答复（原文${delivery.answerTruncated ? '，已确定性截断并标记' : ''}）`
+    : `小模型停止前的最后一条助手文本（未形成最终答复${delivery.answerTruncated ? '，已确定性截断并标记' : ''}）`
+  return [label + '：', delivery.answer]
 }
 
 /**
