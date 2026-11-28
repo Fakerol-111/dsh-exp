@@ -3,11 +3,11 @@
  * effort, allowed model, or execution label should run a piece of work.
  *
  * Task-start and Agent Loop routing change the parent's own selection. Host
- * execution routing is separate: the host asks before one pending tool batch
- * dispatches and hands that batch's work to a separate executor on a `cheap`
- * answer. Both are disabled by default and perform no call until an explicit
- * native route, resource budget, and (for either execution path) an allowlist
- * are configured.
+ * execution routing is separate: the host asks before the parent's next request
+ * (or, when configured, before one pending tool batch dispatches) and hands that
+ * segment's work to a separate executor on a `cheap` answer. Both are disabled
+ * by default and perform no call until an explicit native route, resource
+ * budget, and (for either execution path) an allowlist are configured.
  *
  * @module @deepseek-ai/dsh-decision-routing
  */
@@ -16,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { registerAutoExecution } from './auto.ts'
 import { agentLoopEnabled, executionEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingRuntimeConfig } from './config.ts'
 import { createStepAdmissionHook, createStepFallbackHook, createStepModelHook } from './hook.ts'
+import { registerPreStepExecution } from './pre-step.ts'
 import { registerWorkIntentPrompt } from './prompt.ts'
 import { DecisionRoutingService } from './service.ts'
 import { registerSegmentTool } from './tool.ts'
@@ -59,7 +60,13 @@ export function apply(ctx: Context, config: Config): void {
   if (executionEnabled(resolved)) {
     // The automatic trigger owns the routing decision, so the parent's own
     // delegation tool is not mounted: one piece of work cannot be routed twice.
-    registerAutoExecution(ctx, service)
+    // Exactly one boundary is mounted: the pre-generation step by default, or
+    // the legacy tool-dispatch boundary when the configuration selects it.
+    if (resolved.execution?.trigger === 'tool_batch') {
+      registerAutoExecution(ctx, service)
+    } else {
+      registerPreStepExecution(ctx, service)
+    }
   } else if (resolved.delegation?.mode === 'apply') {
     // The explicit segment tool is the only path that can route work the parent
     // has not started; it is the parent's own call, not a host trigger.

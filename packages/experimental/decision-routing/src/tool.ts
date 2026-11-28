@@ -34,8 +34,8 @@ const TEXT_OUTPUT = {
 }
 
 const TOOL_DESCRIPTION = 'Declare one bounded, independently verifiable work segment with a short package and let the host decide whether the parent or a '
-  + 'delegated candidate executes it. Call it before starting that segment. Returns the host settlement: verified, partial_unverified, no_progress, '
-  + 'or unsafe_or_unknown with the changed files and check result.'
+  + 'delegated candidate executes it. Call it before starting that segment. Returns the host settlement: verified, partial_unverified, '
+  + 'read_only_completed, no_change, or unsafe_or_unknown with the delivered answer, changed files, and check result.'
 
 /**
  * Register the explicit segment tool and its prompt section.

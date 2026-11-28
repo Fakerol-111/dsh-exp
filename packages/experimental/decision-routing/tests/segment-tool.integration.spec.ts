@@ -397,15 +397,17 @@ describe('explicit segment routing through the real Agent Loop', () => {
     expect(readFileSync(harness.changedPath, 'utf8')).toBe('partial\n')
   })
 
-  it('reports no_progress when the executor leaves no change', async () => {
+  it('delivers a completed read-only answer instead of reporting no progress', async () => {
     const harness = await setup()
     send(harness.agent)
     await harness.started.promise
-    harness.child.resolve({ output: [{ type: 'text', text: 'nothing to do' }], stopReason: 'completed' })
+    harness.child.resolve({ output: [{ type: 'text', text: 'nothing to change; the bug is in fetch/FetchBodyUtility.ts' }], stopReason: 'completed' })
     await harness.agent.whenIdle()
 
     const result = toolResultText(harness.agent, 'request_delegation')
-    expect(result).toContain('no_progress')
+    expect(result).toContain('read_only_completed')
+    expect(result).toContain('the bug is in fetch/FetchBodyUtility.ts')
+    expect(result).toContain('没有文件改动不等于没有进展')
     expect(existsSync(harness.changedPath)).toBe(false)
   })
 

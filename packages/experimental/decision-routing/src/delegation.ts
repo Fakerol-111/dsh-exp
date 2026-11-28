@@ -6,21 +6,25 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlin
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { promisify } from 'node:util'
-import { createDeveloperMessage } from '@deepseek-ai/dsh-llm'
+import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock, ReasoningEffortId, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import type { ResolvedDelegationConfig, ResolvedSegmentBudget } from './config.ts'
 import type {
   DecisionCandidateConfig,
   DecisionDelegationOutcome,
   DecisionIntentClarity,
+  DecisionSegmentDelivery,
   DecisionSegmentRequest,
   DecisionSegmentSettlement,
   DecisionSegmentSettlementKind,
+  DecisionSegmentStop,
+  DecisionSegmentStopClass,
+  DecisionSegmentToolFact,
 } from './types.ts'
 import type { SessionSignals } from './signals.ts'
 
@@ -31,10 +35,38 @@ const IGNORED_SUFFIXES = ['.pyc', '.pyo']
 /** Identical tool calls allowed before the host treats the executor as looping. */
 const REPEATED_CALL_LIMIT = 4
 
+/** Longest final answer the host hands to the parent; the marker states the omission. */
+const ANSWER_MAX_CHARS = 4_000
+
+/** Most settled tool calls named in one settlement. */
+const DELIVERY_TOOL_LIMIT = 12
+
+/** One task run's accumulated executor usage, shared by every segment. */
+interface SegmentLedger {
+  requests: number
+  tokens: number
+}
+
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'decision-delegation': { kind: 'decision-delegation' }
+    'decision-settlement': { kind: 'decision-settlement' }
   }
+}
+
+/**
+ * Build the single user-role message that hands one settlement to the parent.
+ *
+ * The Agent Loop's pre-step boundary accepts messages, so this is the only
+ * channel a settlement uses: the parent sees it once, in the step it resumes.
+ * @param text - complete settlement text.
+ * @returns the identified, immutable user message to claim for that step.
+ */
+export function createSettlementMessage(text: string): UserMessage {
+  return createUserMessage({
+    source: { kind: 'decision-settlement' },
+    content: [{ type: 'text', text }],
+  })
 }
 
 interface SubagentRuntimePort {
@@ -90,25 +122,40 @@ export interface ExplicitSegment {
 
 /**
  * Per-response executor budget. The host feeds it every child response and tool
- * call and stops the child when a limit is reached; usage the runtime does not
- * report stays unknown instead of being counted as zero.
+ * call and stops the child when a segment or task-run limit is reached; usage
+ * the runtime does not report stays unknown instead of being counted as zero.
  */
 export class SegmentRunMonitor {
   requests = 0
   tokens = 0
   unknownUsage = 0
   private readonly calls = new Map<string, number>()
+  private stopped = false
 
-  constructor(private readonly budget: ResolvedSegmentBudget) {}
+  /**
+   * @param budget - per-segment and per-task-run limits.
+   * @param ledger - usage this task run already accumulated across segments.
+   */
+  constructor(private readonly budget: ResolvedSegmentBudget, private readonly ledger: SegmentLedger) {}
 
   /** Fold one child observation and report a stop condition the host must act on. */
   observe(observation: SegmentObservation): SegmentStop | undefined {
+    if (this.stopped) return undefined
+    const stop = this.fold(observation)
+    if (stop !== undefined) this.stopped = true
+    return stop
+  }
+
+  private fold(observation: SegmentObservation): SegmentStop | undefined {
     switch (observation.kind) {
       case 'response':
         this.requests += 1
-        this.readUsage(observation.usage)
+        this.ledger.requests += 1
         if (this.requests >= this.budget.maxRequests) return 'request_budget'
+        if (this.ledger.requests >= this.budget.maxRequestsPerTask) return 'request_budget'
+        this.readUsage(observation.usage)
         if (this.tokens >= this.budget.maxTokens) return 'token_budget'
+        if (this.ledger.tokens >= this.budget.maxTokensPerTask) return 'token_budget'
         return undefined
       case 'tool-call': {
         const key = `${observation.name}\u0000${observation.argumentDigest}`
@@ -124,8 +171,10 @@ export class SegmentRunMonitor {
       this.unknownUsage += 1
       return
     }
-    this.tokens += usage.totalTokens ?? usage.inputTokens + usage.outputTokens
+    const tokens = usage.totalTokens ?? usage.inputTokens + usage.outputTokens
       + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    this.tokens += tokens
+    this.ledger.tokens += tokens
   }
 }
 
@@ -151,6 +200,8 @@ export function parseDelegationOption(key: string): { readonly candidateId: stri
 /** Owns candidate eligibility, shared-workspace execution, verification, and audit. */
 export class DelegationController {
   private readonly budgets = new WeakMap<Session, number>()
+  /** Executor requests and tokens this task run already spent across segments. */
+  private readonly ledgers = new WeakMap<Session, SegmentLedger>()
   private readonly disposedAgents = new WeakSet<Agent>()
   /** Live segment budget monitors keyed by the child Session id. */
   private readonly segmentRuns = new Map<string, {
@@ -277,6 +328,36 @@ export class DelegationController {
    */
   used(session: Session): { readonly used: number; readonly max: number } {
     return { used: this.budgets.get(session) ?? 0, max: this.config.maxPerTask }
+  }
+
+  /**
+   * Report the executor usage this task run already spent across all segments.
+   * @param session - parent Session holding the ledger.
+   * @returns accumulated requests and tokens, and the configured task-run limits.
+   */
+  taskUsage(session: Session): {
+    readonly requests: number
+    readonly tokens: number
+    readonly maxRequests: number
+    readonly maxTokens: number
+  } {
+    const ledger = this.ledgerOf(session)
+    return {
+      requests: ledger.requests,
+      tokens: ledger.tokens,
+      maxRequests: this.config.budget.maxRequestsPerTask,
+      maxTokens: this.config.budget.maxTokensPerTask,
+    }
+  }
+
+  /** Read this task run's shared executor ledger, starting an empty one on first use. */
+  private ledgerOf(session: Session): SegmentLedger {
+    let ledger = this.ledgers.get(session)
+    if (ledger === undefined) {
+      ledger = { requests: 0, tokens: 0 }
+      this.ledgers.set(session, ledger)
+    }
+    return ledger
   }
 
   /**
@@ -414,7 +495,7 @@ export class DelegationController {
         childSessionId = String(child.session.id)
         const events: SessionEvent[] = []
         childEvents = events
-        const monitor = new SegmentRunMonitor(explicit.budget)
+        const monitor = new SegmentRunMonitor(explicit.budget, this.ledgerOf(session))
         const stopChild = (reason: SegmentStop): void => {
           if (stop !== undefined) return
           stop = reason
@@ -472,7 +553,7 @@ export class DelegationController {
         elapsedMs,
         runId,
       })
-      const message = settlementMessage(settlement, result?.output ?? [])
+      const message = settlementMessage(settlement)
       this.audit({
         ...settlement,
         kind: `delegation/${settlement.kind}`, decisionId, turn, step,
@@ -536,9 +617,12 @@ export class DelegationController {
    * Classify and preserve what one explicit segment left on disk.
    *
    * The snapshot and the child Session are the host's evidence; the executor's
-   * own report never decides the settlement. Scoped changes stay when they are
-   * known, even if the acceptance failed, because the parent can still read and
-   * repair them. Out-of-scope changes or an unsettled tool call are unsafe.
+   * own report never decides file changes or verification. The stop reason, the
+   * changed files, the delivered answer, and the acceptance result are recorded
+   * as separate facts: a completed read-only run is a delivery, not "no
+   * progress". Scoped changes stay when they are known, even if the acceptance
+   * failed, because the parent can still read and repair them. Out-of-scope
+   * changes or an unsettled tool call are unsafe.
    */
   private async settleExplicit(args: {
     readonly explicit: ExplicitSegment
@@ -558,13 +642,17 @@ export class DelegationController {
     const outOfScope = files.filter(path => !withinScope(path, explicit.scopePrefixes))
     const unsettled = hasUnsettledToolCall(events)
     const command = explicit.request.acceptance.trim()
+    const delivery = deliveryOf(events, result?.output ?? [])
+    const stopFacts = segmentStopOf({ failure, stop, result })
     let acceptance: DecisionSegmentSettlement['acceptance'] = {
       command,
       ran: false,
       passed: false,
       output: command === ''
-        ? '未声明验收入口（只核对改动范围与工具结算）'
-        : changes.length === 0 ? '未执行（没有改动）' : '未执行（现场不安全）',
+        ? '未声明验证命令（只核对改动范围与工具结算）'
+        : changes.length === 0
+          ? '未执行（没有文件改动；只读交付不需要验证命令）'
+          : '未执行（现场不安全）',
     }
     if (command !== '' && changes.length > 0 && !unsettled && outOfScope.length === 0) {
       const outcome = await runAcceptance(command, cwd, this.config.acceptanceTimeoutMs)
@@ -574,11 +662,12 @@ export class DelegationController {
       changedFiles: changes.length,
       outOfScope: outOfScope.length,
       unsettledToolCall: unsettled,
+      acceptanceRan: acceptance.ran,
       acceptancePassed: acceptance.passed,
-      completed: failure === undefined && result?.stopReason === 'completed',
+      stopClass: stopFacts.class,
+      delivered: delivery.toolCalls > 0 || delivery.answer !== '',
     })
     if (kind === 'unsafe_or_unknown') rollback(cwd, before, changes)
-    const stopReason = stop ?? result?.stopReason ?? (failure === undefined ? undefined : 'host_error')
     const failureType = failureTypeOf({ failure, stop, result })
     const artifact = explicit.artifactDir === undefined
       ? undefined
@@ -589,25 +678,29 @@ export class DelegationController {
         before,
         changes,
         events,
+        delivery,
         record: {
           kind,
+          stop: stopFacts,
           files,
           outOfScope,
           unsettledToolCall: unsettled,
           acceptance,
-          stopReason: stopReason ?? null,
+          delivery,
           failureType: failureType ?? null,
           hostFailure: failure ?? null,
           childSessionId: childSessionId ?? null,
           requests: this.requestsOf(events),
+          tokens: this.tokensOf(events),
           elapsedMs,
         },
       })
     return {
       kind,
+      stop: stopFacts,
       files,
+      delivery,
       acceptance,
-      ...stopReason === undefined ? {} : { stopReason },
       ...failureType === undefined ? {} : { failureType },
       ...childSessionId === undefined ? {} : { childSessionId },
       ...artifact === undefined ? {} : {
@@ -727,25 +820,120 @@ export function segmentObservationOf(event: SessionEvent): SegmentObservation | 
 }
 
 /**
+ * Bound one executor answer deterministically, keeping its head and tail and
+ * stating how many characters it omits. Nothing is summarized or rewritten.
+ * @param text - complete final answer.
+ * @returns the bounded answer and whether it was shortened.
+ */
+export function boundAnswer(text: string): { readonly answer: string; readonly truncated: boolean } {
+  if (text.length <= ANSWER_MAX_CHARS) return { answer: text, truncated: false }
+  const marker = (shown: number): string => `…[truncated: ${String(shown)} of ${String(text.length)} chars]…`
+  const keep = ANSWER_MAX_CHARS - marker(text.length).length
+  const headLength = Math.ceil(keep * 0.6)
+  const tailLength = keep - headLength
+  return {
+    answer: `${text.slice(0, headLength)}${marker(headLength + tailLength)}${text.slice(text.length - tailLength)}`,
+    truncated: true,
+  }
+}
+
+/**
+ * Summarize the executor's settled tool calls from its child Session.
+ * @param events - child Session events recorded while the segment ran.
+ * @returns the most recent settled calls and the total count.
+ */
+export function deliveryOf(
+  events: readonly SessionEvent[],
+  output: readonly ContentBlock[],
+): DecisionSegmentDelivery {
+  const settled = new Map<string, DecisionSegmentToolFact>()
+  let toolCalls = 0
+  for (const event of events) {
+    if (event.type === 'tool/call') toolCalls += 1
+    else if (event.type === 'tool/result') {
+      const name = settledName(events, String(event.data.message.toolCallId)) ?? 'unknown'
+      settled.set(String(event.data.message.toolCallId), {
+        name,
+        status: event.data.message.isError === true ? 'failed' : 'completed',
+      })
+    }
+  }
+  const bounded = boundAnswer(extractTextContent(output).trim())
+  return {
+    answer: bounded.answer,
+    answerTruncated: bounded.truncated,
+    tools: [...settled.values()].slice(-DELIVERY_TOOL_LIMIT),
+    toolCalls,
+  }
+}
+
+/** Resolve one settled result's tool name from the child's own call event. */
+function settledName(events: readonly SessionEvent[], callId: string): string | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'tool/call' && String(event.data.callId) === callId) return event.data.name
+  }
+  return undefined
+}
+
+/**
+ * Record why the executor stopped as an objective class plus the exact runtime
+ * or host reason. The class never depends on changed files or a self-report.
+ * @param args - host failure text, monitor stop, and the runtime's terminal result.
+ * @returns the stop facts the settlement and audit carry.
+ */
+export function segmentStopOf(args: {
+  readonly failure?: string | undefined
+  readonly stop?: SegmentStop | undefined
+  readonly result?: { readonly stopReason: string } | undefined
+}): DecisionSegmentStop {
+  if (args.stop !== undefined) {
+    const budget = args.stop === 'request_budget' || args.stop === 'token_budget'
+    return { class: budget ? 'budget' : args.stop === 'host_timeout' ? 'timeout' : 'error', reason: args.stop }
+  }
+  if (args.failure !== undefined) {
+    const reason = args.failure === '小模型执行超时'
+      ? 'host_timeout'
+      : args.failure === '父请求已取消' ? 'cancelled' : 'host_error'
+    return {
+      class: reason === 'host_timeout' ? 'timeout' : reason === 'cancelled' ? 'cancelled' : 'error',
+      reason,
+    }
+  }
+  const reason = args.result?.stopReason ?? 'unknown'
+  if (reason === 'completed') return { class: 'completed', reason }
+  if (reason === 'max-tokens') return { class: 'budget', reason }
+  if (reason === 'aborted' || reason === 'cancelled') return { class: 'cancelled', reason }
+  return { class: 'error', reason: `executor_${reason}` }
+}
+
+/**
  * Classify one explicit segment from host-observed facts.
  *
- * A scoped, settled change is worth returning even when the check failed: the
- * parent can read and repair it. Only no change, an out-of-scope change, or a
- * run whose tool call never settled is treated as having nothing safe to hand
- * over, and the last two are rolled back.
- * @param facts - changed count, out-of-scope count, tool-call settlement, check result.
+ * File changes and the stop reason are independent: a completed read-only run is
+ * `read_only_completed` even though no file changed, while an interrupted run
+ * with no files is `no_change`. A scoped, settled change is worth returning even
+ * when the check failed: the parent can read and repair it. Only an out-of-scope
+ * change or a run whose tool call never settled is unsafe.
+ * @param facts - changed count, out-of-scope count, tool-call settlement, acceptance, stop class, delivery.
  * @returns the settlement kind the parent is told.
  */
 export function classifySegment(facts: {
   readonly changedFiles: number
   readonly outOfScope: number
   readonly unsettledToolCall: boolean
+  readonly acceptanceRan: boolean
   readonly acceptancePassed: boolean
-  readonly completed: boolean
+  readonly stopClass: DecisionSegmentStopClass
+  readonly delivered: boolean
 }): DecisionSegmentSettlementKind {
-  if (facts.changedFiles === 0) return 'no_progress'
   if (facts.unsettledToolCall || facts.outOfScope > 0) return 'unsafe_or_unknown'
-  return facts.acceptancePassed && facts.completed ? 'verified' : 'partial_unverified'
+  if (facts.changedFiles === 0) {
+    return facts.stopClass === 'completed' && facts.delivered ? 'read_only_completed' : 'no_change'
+  }
+  return facts.stopClass === 'completed' && facts.acceptanceRan && facts.acceptancePassed
+    ? 'verified'
+    : 'partial_unverified'
 }
 
 /**
@@ -792,8 +980,9 @@ function buildPackageBrief(explicit: ExplicitSegment, cwd: string, changedFiles:
     '',
     `Repository path: ${cwd}`,
     `Already changed files: ${changedFiles.length === 0 ? '(none reported)' : changedFiles.join(', ')}`,
-    'Work directly in this repository path. Change only files under the allowed paths. Preserve the stated invariants. Do not use the network: no curl, wget, pip download, and no fetching upstream patches, tests, issues, or reference solutions. Do not ask the parent anything; it cannot answer while you run.',
-    'Your run may stop before the segment is complete. A partial, safely scoped change is still useful, so finish the file you are editing instead of starting new files you cannot finish. Report each changed path with a one-line summary, the check you ran and its result, and what remains undone.',
+    'Work directly in this repository path. Change only files under the allowed paths. Preserve the stated invariants. Do not use the network: no curl, wget, pip download, and no fetching upstream patches, tests, issues, or reference solutions. Do not ask the parent anything; it cannot answer while you run. Do not message other agents: your final answer is the only result the host delivers.',
+    'Your run may stop before the segment is complete. A partial, safely scoped change is still useful, so finish the file you are editing instead of starting new files you cannot finish.',
+    'Your final answer is delivered to the parent verbatim. Report: what you completed, each changed path with a one-line summary, the checks you ran and their results, what remains undone, and anything you are uncertain about. Do not paste whole files.',
   ].join('\n')
 }
 
@@ -842,50 +1031,88 @@ function failureTypeOf(args: {
   return undefined
 }
 
-/** Model-facing settlement report; host observation and executor self-report stay separate. */
-function settlementMessage(settlement: DecisionSegmentSettlement, output: readonly ContentBlock[]): string {
+/** Render the executor's stop as one factual line. */
+function stopLine(stop: DecisionSegmentStop): string {
+  return `停止：${stop.reason}（${stop.class === 'completed' ? '自身完成' : stop.class === 'budget' ? '预算上限'
+    : stop.class === 'timeout' ? '超时' : stop.class === 'cancelled' ? '父请求取消' : '错误'}）`
+}
+
+/** Render the settled tool calls as bounded evidence. */
+function toolLine(delivery: DecisionSegmentDelivery): string {
+  if (delivery.toolCalls === 0) return '工具操作：无（子模型没有调用工具）'
+  const counts = new Map<string, number>()
+  for (const tool of delivery.tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1)
+  const names = [...counts.entries()].map(([name, count]) => `${name}×${String(count)}`).join('、')
+  const failed = delivery.tools.filter(tool => tool.status === 'failed').length
+  return `工具操作：${names}${delivery.toolCalls > delivery.tools.length
+    ? `（共 ${String(delivery.toolCalls)} 次，仅列出最近 ${String(delivery.tools.length)} 个）` : ''}`
+    + `${failed === 0 ? '' : `；失败 ${String(failed)} 个`}`
+}
+
+/** Render the executor's final answer as the delivered content. */
+function answerBlock(delivery: DecisionSegmentDelivery): string[] {
+  if (delivery.answer === '') return ['小模型最终答复：<空>']
+  return [
+    `小模型最终答复（原文${delivery.answerTruncated ? '，已确定性截断并标记' : ''}）：`,
+    delivery.answer,
+  ]
+}
+
+/**
+ * Model-facing settlement report; host observation and executor self-report
+ * stay separate. The report always carries the stop reason, the delivered final
+ * answer, the settled tool operations, the file and acceptance facts, and what
+ * the parent needs to resume. A completed read-only run is reported as delivered
+ * work, never as "no progress".
+ */
+function settlementMessage(settlement: DecisionSegmentSettlement): string {
   const files = settlement.files.join(', ') || '<无>'
   const acceptance = settlement.acceptance.command === ''
-    ? `宿主未声明验证命令 → ${settlement.acceptance.output}`
+    ? `验证：${settlement.acceptance.output}`
     : settlement.acceptance.ran
-      ? `${settlement.acceptance.command} → ${settlement.acceptance.passed ? '通过' : '未通过'}${settlement.acceptance.output === '' ? '' : `（${settlement.acceptance.output.slice(-400)}）`}`
-      : `${settlement.acceptance.command} → ${settlement.acceptance.output}`
+      ? `检查：${settlement.acceptance.command} → ${settlement.acceptance.passed ? '通过' : '未通过'}${settlement.acceptance.output === '' ? '' : `（${settlement.acceptance.output.slice(-400)}）`}`
+      : `检查：${settlement.acceptance.command} → ${settlement.acceptance.output}`
   const artifact = settlement.artifactDir === undefined
     ? ''
-    : `\n产物：${settlement.artifactDir}（patch.diff、SHA256SUMS、settlement.json、child-events.jsonl）`
-  const report = extractTextContent(output).trim()
-  const reason = `失败类型：${settlement.failureType ?? 'unknown'}；结束状态：${settlement.stopReason ?? 'unknown'}`
+    : `\n产物：${settlement.artifactDir}（patch.diff、SHA256SUMS、settlement.json、child-events.jsonl、answer.txt）`
+  const facts = [
+    stopLine(settlement.stop),
+    toolLine(settlement.delivery),
+    acceptance,
+    ...answerBlock(settlement.delivery),
+  ]
   switch (settlement.kind) {
     case 'verified':
       return [
-        '委派结算：verified（改动已保留，公开检查通过）。',
+        '委派结算：verified（有文件改动，公开检查通过，改动已保留）。',
         `改动文件：${files}`,
-        `检查：${acceptance}`,
-        ...report === '' ? [] : [`小模型自述：${report.slice(-600)}`],
+        ...facts,
         '这段工作不要重复。你之前读过的这些文件已过期，编辑前重新读取。',
       ].join('\n') + artifact
     case 'partial_unverified':
       return [
-        '委派结算：partial_unverified（改动已保留，未回滚；这段工作没有完成或检查未通过）。',
+        '委派结算：partial_unverified（有文件改动，改动已保留；未完成或未通过验证）。',
         `改动文件：${files}`,
-        `检查：${acceptance}`,
-        reason,
-        ...report === '' ? [] : [`小模型自述（未经宿主核实）：${report.slice(-600)}`],
+        ...facts,
         '先读取上述文件的实际 diff，再决定保留、修复还是撤销。不要假设这段已完成，也不要重复已经存在的改动。',
       ].join('\n') + artifact
-    case 'no_progress':
+    case 'read_only_completed':
       return [
-        '委派结算：no_progress（没有文件改动，工作区已恢复原状）。',
-        `检查：${acceptance}`,
-        reason,
-        '现在由你自己完成这段工作。',
+        '委派结算：read_only_completed（只读工作已完成，没有文件改动；没有文件改动不等于没有进展）。',
+        ...facts,
+        '这段调查和结论已经交给你；不要从头重复。需要核对时，只复查与结论直接相关的关键点。',
+      ].join('\n') + artifact
+    case 'no_change':
+      return [
+        '委派结算：no_change（子模型没有留下文件改动，也没有完成交付）。',
+        ...facts,
+        '已经完成的调查和工具结果在答复里；从它停下的地方继续，不要重做已完成的调查。',
       ].join('\n') + artifact
     case 'unsafe_or_unknown':
       return [
         '委派结算：unsafe_or_unknown（存在越界修改或未结算的工具调用，宿主已回滚到段起点）。',
         `被回滚的文件：${files}`,
-        `检查：${acceptance}`,
-        reason,
+        ...facts,
         '不要信任这段现场；现在由你自己完成这段工作。',
       ].join('\n') + artifact
   }
@@ -899,6 +1126,7 @@ function writeSegmentArtifact(args: {
   readonly before: FileSnapshot
   readonly changes: readonly FileChange[]
   readonly events: readonly SessionEvent[]
+  readonly delivery: DecisionSegmentDelivery
   readonly record: Readonly<Record<string, unknown>>
 }): { readonly dir: string; readonly patchSha256?: string } {
   const dir = join(args.artifactDir, args.runId)
@@ -907,6 +1135,7 @@ function writeSegmentArtifact(args: {
     mkdirSync(join(dir, 'before'), { recursive: true })
     mkdirSync(join(dir, 'after'), { recursive: true })
     writeFileSync(join(dir, 'request.json'), `${JSON.stringify(args.request, null, 2)}\n`, 'utf8')
+    writeFileSync(join(dir, 'answer.txt'), `${args.delivery.answer}\n`, 'utf8')
     for (const change of args.changes) {
       const previous = args.before.get(change.path)
       if (previous !== undefined) writeTreeFile(dir, 'before', change.path, previous.content)
@@ -921,7 +1150,7 @@ function writeSegmentArtifact(args: {
     }
     writeFileSync(join(dir, 'child-events.jsonl'), args.events.map(event => JSON.stringify(event)).join('\n'), 'utf8')
     writeFileSync(join(dir, 'settlement.json'), `${JSON.stringify(args.record, null, 2)}\n`, 'utf8')
-    for (const name of ['request.json', 'child-events.jsonl', 'settlement.json']) {
+    for (const name of ['request.json', 'answer.txt', 'child-events.jsonl', 'settlement.json']) {
       sha256.push(`${createHash('sha256').update(readFileSync(join(dir, name))).digest('hex')}  ${name}`)
     }
     writeFileSync(join(dir, 'SHA256SUMS'), `${sha256.join('\n')}\n`, 'utf8')

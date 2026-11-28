@@ -3,11 +3,13 @@
  *
  * The Decision chooses only between the `strong` and `cheap` execution labels.
  * The dynamic state carries three facts and nothing else: the label of the
- * executor that is running at this boundary, the reasoning text of the response
- * that produced the pending batch, and the metadata of the most recently settled
- * tool batch beside the pending one. Tool arguments, results, patches, file
- * contents, shell scripts, digests, call ids, task packages, objectives,
- * acceptance entries, scopes, and host judgments never enter it.
+ * executor running at this boundary, the reasoning text of the latest completed
+ * parent response, and the metadata of the most recently settled tool batch
+ * beside any calls that are genuinely waiting to run. At a pre-generation
+ * boundary the waiting list is empty because nothing for that step has been
+ * generated. Tool arguments, results, patches, file contents, shell scripts,
+ * digests, call ids, task packages, objectives, acceptance entries, scopes, and
+ * host judgments never enter it.
  *
  * The fixed question and the two label descriptions are separate from that
  * state. No provider, model, effort, credential, endpoint, or candidate id is
@@ -120,11 +122,11 @@ export interface ToolMeta {
 export interface ExecutionStateInput {
   /** Label of the executor that is running at this boundary. */
   readonly currentExecutor: ExecutionLabel
-  /** Reasoning text of the response that produced the pending batch, or null. */
+  /** Reasoning text of the latest completed parent response, or null. */
   readonly recentReasoning: string | null
   /** Metadata of the most recently settled tool batch, oldest first. */
   readonly recent: readonly ToolMeta[]
-  /** Metadata of the whole undispatched batch, in model order. */
+  /** Metadata of calls that are genuinely waiting to run; empty at a generation boundary. */
   readonly pending: readonly ToolMeta[]
   /** Known executor identities, used only for anonymization and never serialized. */
   readonly identities: readonly string[]
@@ -561,12 +563,15 @@ export function executionQuestions(
   labels: ExecutionLabels,
   identities: readonly string[] = [],
 ): Record<string, NativeChoiceQuestion> {
-  const instructions = 'Choose which executor should carry out the pending tool batch described under tools. '
-    + 'Weigh the recent reasoning, the tool history, and the metadata of the pending tools. Choose the executor '
-    + 'expected to deliver the work at the lower total cost while keeping its quality, including the handoff, '
-    + 'the verification, and any rework a failed attempt would need. A missing or null field is information this '
-    + 'request does not have: let it affect the choice, but do not assume context that is not present. Neither '
-    + 'label is preferred, and no price, latency, or success rate has been measured. Answer with one label.'
+  const instructions = 'Choose which executor should carry out the next segment of work. '
+    + 'The state reports the executor running now under current_executor, the latest completed reasoning under '
+    + 'recent_reasoning, the most recently settled tool batch under tools.recent, and any calls already waiting to run '
+    + 'under tools.pending. At a generation boundary tools.pending is usually empty because the next work has not been '
+    + 'generated yet. Choose the executor expected to deliver the work at the lower total cost while keeping its '
+    + 'quality, including the handoff, the verification, and any rework a failed attempt would need. A missing or null '
+    + 'field is information this request does not have: let it affect the choice, but do not assume context that is '
+    + 'not present. Neither label is preferred, and no price, latency, or success rate has been measured. Answer with '
+    + 'one label.'
   return {
     [EXECUTION_QUESTION]: {
       type: 'choice',
@@ -611,6 +616,77 @@ function describeSettled(tool: ToolMeta): string {
   const target = tool.paths.length === 0 ? '' : ` ${tool.paths.join(', ')}`
   const operation = tool.operation === undefined ? '' : ` ${tool.operation}`
   return `- ${tool.name}${operation}${target}: ${tool.status}`
+}
+
+/** Everything a pre-generation work package is built from. */
+export interface GenerationPackageInput {
+  /** The accepted task text, including host constraints. */
+  readonly task: string
+  /** Reasoning text of the latest completed parent response, or null. */
+  readonly recentReasoning: string | null
+  /** Latest assistant text the parent produced, bounded by the tracker. */
+  readonly lastAssistant: string
+  /** Metadata of the most recently settled tool batch, oldest first. */
+  readonly recent: readonly ToolMeta[]
+  /** Paths the parent already changed in this task run. */
+  readonly changedFiles: readonly string[]
+  /** Parent step the segment starts before. */
+  readonly step: number
+}
+
+/** Longest task text one generation package carries. */
+const PACKAGE_TASK_MAX_CHARS = 6_000
+
+/** Longest conversation text one generation package carries. */
+const PACKAGE_CONTEXT_MAX_CHARS = 2_000
+
+/**
+ * Build the cheap executor's work package for a pre-generation boundary.
+ *
+ * Nothing for this step has been generated, so the package carries the original
+ * task and its host constraints, the parent's latest completed reasoning and
+ * assistant text, the settled tool evidence, and the current workspace state.
+ * That is enough to continue the task without restarting the investigation, and
+ * it never contains the parent's hidden system prompt or another agent's
+ * history.
+ * @param input - task, latest parent context, and settled evidence.
+ * @returns the package and the scope prefixes used to settle its changes.
+ */
+export function generationPackage(input: GenerationPackageInput): ExecutionPackage {
+  const task = input.task.length <= PACKAGE_TASK_MAX_CHARS
+    ? input.task
+    : `${input.task.slice(0, PACKAGE_TASK_MAX_CHARS)}\n…[task truncated at ${String(PACKAGE_TASK_MAX_CHARS)} chars]…`
+  const reasoning = input.recentReasoning === null
+    ? 'none'
+    : boundReasoning(input.recentReasoning, PACKAGE_CONTEXT_MAX_CHARS)
+  const facts = [
+    'Original task and host constraints:',
+    task,
+    '',
+    `Parent's latest completed reasoning:\n${reasoning}`,
+    '',
+    `Parent's latest assistant message:\n${input.lastAssistant.trim() === '' ? 'none' : input.lastAssistant}`,
+    '',
+    input.recent.length === 0
+      ? 'Settled tool operations: none yet.'
+      : `Settled tool operations:\n${input.recent.map(describeSettled).join('\n')}`,
+    '',
+    `Already changed files: ${input.changedFiles.length === 0 ? 'none' : input.changedFiles.join(', ')}`,
+  ].join('\n')
+  return {
+    request: {
+      goal: `Continue the original task from the current repository state (before parent step ${String(input.step)}).`,
+      scope: 'unknown; the parent declared no path, so the whole repository is in scope',
+      facts,
+      direction: 'Continue from the state above instead of restarting the investigation. You may inspect, edit, run '
+        + 'checks, or make a local fix. Keep the repository conventions and do not revert existing work unless it is '
+        + 'wrong. Finish as much of the task as your budget allows, then hand back a precise report.',
+      acceptance: '',
+      stopIf: 'Stop and hand back when the task is complete, when the next step genuinely needs the parent conversation, '
+        + 'or before exceeding your request, token, or time budget.',
+    },
+    scopePrefixes: [REPOSITORY_SCOPE],
+  }
 }
 
 /**

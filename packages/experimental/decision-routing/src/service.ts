@@ -53,6 +53,7 @@ import {
   executionQuestions,
   executionState,
   executionStateDigest,
+  generationPackage,
   mapExecutionChoice,
   pendingBatch,
   pendingToolMeta,
@@ -166,20 +167,26 @@ interface ExecutionBoundary {
   pending?: Promise<DecisionExecutionOutcome>
 }
 
-/** One call's dispatch boundary facts. */
-interface RouteExecutionInput {
-  /** Parent Agent whose tool is being prepared. */
+/**
+ * One routing boundary's facts. The tool-batch trigger supplies `batch` and
+ * `callId`; the pre-generation trigger supplies the step's claimed `messages`
+ * and no batch, because the parent has not generated the work yet.
+ */
+interface BoundaryInput {
+  /** Parent Agent whose work is being routed. */
   readonly agent: Agent
-  /** Every call of the parent model response that produced this one. */
-  readonly batch: PendingBatchRequest
-  /** Call identity the dispatch boundary is preparing. */
-  readonly callId: string
-  /** Turn that owns the call. */
+  /** Turn that owns the boundary. */
   readonly turn: number
-  /** Step that owns the call. */
+  /** Step that owns the boundary. */
   readonly step: number
   /** External cancellation. */
   readonly signal: AbortSignal
+  /** Calls of the already generated parent response, for the tool-batch trigger. */
+  readonly batch?: PendingBatchRequest
+  /** Call identity the dispatch boundary is preparing, for the tool-batch trigger. */
+  readonly callId?: string
+  /** Messages claimed for the step, for the pre-generation trigger. */
+  readonly messages?: readonly UserMessage[]
 }
 
 /** Validated resources one batch judgment needs. */
@@ -753,6 +760,55 @@ export class DecisionRoutingService extends Service {
   }
 
   /**
+   * Ask the Decision which executor should carry out the parent's next segment
+   * of work, before that work is generated.
+   *
+   * The host calls this from its `agent/pre-step` listener, after the previous
+   * tool batch settled and before the step's tools, prompt, and request are
+   * fixed. Nothing the parent would generate for this step exists yet, so a
+   * `cheap` answer replaces work rather than a tool call: the host runs the
+   * configured executor on the current conversation state, then returns one
+   * settlement message that the loop includes in the resumed step. The parent
+   * Agent, Session, provider, model, and effort stay unchanged.
+   * @param input - calling parent Agent, the claimed step messages, step position, and cancellation.
+   * @returns the mapped action; `cheap` carries the settlement text the listener hands to the step.
+   */
+  async routeGeneration(input: BoundaryInput): Promise<DecisionExecutionOutcome> {
+    const config = this.config
+    const execution = config.execution
+    const route = config.decision
+    const maxStateBytes = config.maxStateBytes
+    const summaryBytes = config.maxToolSummaryBytes
+    const client = this.client
+    if (!executionEnabled(config) || execution === undefined || route === undefined
+      || maxStateBytes === undefined || summaryBytes === undefined || client === undefined) {
+      return { status: 'blocked', reason: 'execution_disabled' }
+    }
+    const session = input.agent.session
+    if (session.header.origin === 'subagent') return { status: 'blocked', reason: 'subagent_session' }
+    const position = {
+      trigger: 'host',
+      boundary: 'pre_generation',
+      agentId: String(input.agent.id),
+      sessionId: String(session.id),
+      turn: input.turn,
+      step: input.step,
+    }
+    return this.decideBoundary(input, position, undefined, {
+      execution,
+      route,
+      client,
+      maxStateBytes,
+      summaryBytes,
+      delegation: config.delegation,
+    }).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.name : 'host_error'
+      this.executionAudit({ kind: 'execution/fallback', ...position, reason, action: 'parent' })
+      return { status: 'fallback', reason }
+    })
+  }
+
+  /**
    * Ask the Decision which executor should carry out one pending tool batch.
    *
    * The host calls this from its `tools/pre-execute` listener for every direct
@@ -774,7 +830,10 @@ export class DecisionRoutingService extends Service {
    * @param input - calling parent Agent, the undispatched batch, the call being prepared, step position, and cancellation.
    * @returns the mapped action; `cheap` carries the handoff text the caller returns as every call's result.
    */
-  async routeExecution(input: RouteExecutionInput): Promise<DecisionExecutionOutcome> {
+  async routeExecution(input: BoundaryInput & {
+    readonly batch: PendingBatchRequest
+    readonly callId: string
+  }): Promise<DecisionExecutionOutcome> {
     const config = this.config
     const execution = config.execution
     const route = config.decision
@@ -822,9 +881,9 @@ export class DecisionRoutingService extends Service {
    * @returns the mapped action for every call of the batch.
    */
   private async decideBoundary(
-    input: RouteExecutionInput,
+    input: BoundaryInput,
     position: Readonly<Record<string, unknown>>,
-    pending: PendingBatch,
+    pending: PendingBatch | undefined,
     resolved: BoundaryContext,
   ): Promise<DecisionExecutionOutcome> {
     const { execution, route, client, maxStateBytes, delegation } = resolved
@@ -850,10 +909,22 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'blocked', reason: 'cheap_budget_exhausted' }
     }
+    // The task-run ledger bounds every segment, not only the current one. Once it
+    // is spent the host has no executor to offer, so it records the resource and
+    // keeps the parent without spending another native call.
+    const taskUsage = this.delegation?.taskUsage(session)
+    if (taskUsage !== undefined
+      && (taskUsage.requests >= taskUsage.maxRequests || taskUsage.tokens >= taskUsage.maxTokens)) {
+      this.executionAudit({
+        kind: 'execution/suppressed', ...position, reason: 'cheap_task_budget_exhausted',
+        ...this.executionBudget(run), cheapRequests: taskUsage.requests, cheapTokens: taskUsage.tokens,
+      })
+      return { status: 'blocked', reason: 'cheap_task_budget_exhausted' }
+    }
     const identities = this.executionIdentities(input.agent)
     const settled = signals.batches.at(-1)
     const recent = settled === undefined ? [] : settledToolMeta(settled.outcomes)
-    const pendingTools = pendingToolMeta(pending.calls)
+    const pendingTools = pending === undefined ? [] : pendingToolMeta(pending.calls)
     const recentReasoning = signals.lastReasoning === '' ? null : signals.lastReasoning
     const currentExecutor = currentExecutorLabel(input.agent.model.current(), delegation?.candidates[0])
     const stateInput = { currentExecutor, recentReasoning, recent, pending: pendingTools, identities }
@@ -938,7 +1009,16 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
-    const packageForChild = executionPackage({ recentReasoning, recent, batch: pending })
+    const packageForChild = pending === undefined
+      ? generationPackage({
+        task: currentTask(session, input.messages ?? []),
+        recentReasoning,
+        lastAssistant: signals.lastAssistant,
+        recent,
+        changedFiles: signals.changedFiles,
+        step: input.step,
+      })
+      : executionPackage({ recentReasoning, recent, batch: pending })
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
       undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
@@ -958,13 +1038,19 @@ export class DecisionRoutingService extends Service {
       return { status: 'fallback', reason: outcome.reason ?? 'delegation_blocked', decisionId, label }
     }
     const settlement = outcome.settlement
-    const tools = [...new Set(pending.calls.map(call => call.tool))].join('、')
-    const scope = [...new Set(pending.calls.flatMap(call => call.paths))].join(', ')
-    const handoff = pending.calls.length === 1
-      ? `宿主在派发前接手了这次工具调用（工具：${tools}；目标：${scope === '' ? '未声明路径' : scope}）。`
-        + '该调用本身没有执行。'
-      : `宿主在派发前接手了这一批 ${String(pending.calls.length)} 个工具调用（工具：${tools}；目标：`
-        + `${scope === '' ? '未声明路径' : scope}）。这些调用本身都没有执行。`
+    const tools = pending === undefined
+      ? ''
+      : [...new Set(pending.calls.map(call => call.tool))].join('、')
+    const scope = pending === undefined
+      ? ''
+      : [...new Set(pending.calls.flatMap(call => call.paths))].join(', ')
+    const handoff = pending === undefined
+      ? '宿主在下一次父模型生成之前接手了接下来的一段工作；这段工作没有由父模型生成。'
+      : pending.calls.length === 1
+        ? `宿主在派发前接手了这次工具调用（工具：${tools}；目标：${scope === '' ? '未声明路径' : scope}）。`
+          + '该调用本身没有执行。'
+        : `宿主在派发前接手了这一批 ${String(pending.calls.length)} 个工具调用（工具：${tools}；目标：`
+          + `${scope === '' ? '未声明路径' : scope}）。这些调用本身都没有执行。`
     const message = [handoff, outcome.notice ?? ''].filter(line => line !== '').join('\n')
     this.executionAudit({
       kind: 'execution/cheap',
@@ -980,7 +1066,15 @@ export class DecisionRoutingService extends Service {
       },
       ...settlement.childSessionId === undefined ? {} : { childSessionId: settlement.childSessionId },
       settlementKind: settlement.kind,
+      stop: settlement.stop,
       files: settlement.files,
+      delivery: {
+        answerChars: settlement.delivery.answer.length,
+        answerTruncated: settlement.delivery.answerTruncated,
+        toolCalls: settlement.delivery.toolCalls,
+        tools: settlement.delivery.tools,
+      },
+      acceptance: settlement.acceptance,
       ...settlement.failureType === undefined ? {} : { failureType: settlement.failureType },
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
     })
@@ -1040,7 +1134,7 @@ export class DecisionRoutingService extends Service {
   }
 
   /** Audit fields that name the trigger, the caller, and the pending batch. */
-  private executionPosition(input: RouteExecutionInput, pending: PendingBatch): Record<string, unknown> {
+  private executionPosition(input: BoundaryInput, pending: PendingBatch): Record<string, unknown> {
     return {
       trigger: 'host',
       boundary: 'tool_batch',
@@ -1048,7 +1142,7 @@ export class DecisionRoutingService extends Service {
       sessionId: String(input.agent.session.id),
       turn: input.turn,
       step: input.step,
-      callId: input.callId,
+      ...input.callId === undefined ? {} : { callId: input.callId },
       pendingOperation: {
         complete: pending.complete,
         calls: pending.calls.map(call => ({

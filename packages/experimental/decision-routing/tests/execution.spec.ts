@@ -26,6 +26,7 @@ import {
   executionQuestions,
   executionState,
   executionStateDigest,
+  generationPackage,
   leaksIdentity,
   mapExecutionChoice,
   pendingBatch,
@@ -354,9 +355,11 @@ describe('execution question and answer mapping', () => {
 
   it('names the three state inputs and weighs quality, handoff, verification, and rework', () => {
     const text = executionQuestions(DEFAULT_EXECUTION_LABELS)[EXECUTION_QUESTION]?.instructions ?? ''
-    expect(text).toContain('recent reasoning')
-    expect(text).toContain('tool history')
-    expect(text).toContain('pending tools')
+    expect(text).toContain('current_executor')
+    expect(text).toContain('recent_reasoning')
+    expect(text).toContain('tools.recent')
+    expect(text).toContain('tools.pending')
+    expect(text).toContain('usually empty')
     expect(text).toContain('lower total cost')
     expect(text).toContain('quality')
     expect(text).toContain('handoff')
@@ -626,6 +629,7 @@ describe('configuration isolation', () => {
     const resolved = resolveConfig(baseConfig({ mode: 'apply', maxDecisionsPerTask: 3, auditPath: ' audit.jsonl ' }))
     expect(resolved.execution).toMatchObject({
       mode: 'apply',
+      trigger: 'pre_generation',
       maxDecisionsPerTask: 3,
       cooldownSteps: 0,
       labels: DEFAULT_EXECUTION_LABELS,
@@ -646,5 +650,58 @@ describe('configuration isolation', () => {
       .toThrow(/maxDecisionsPerTask must be a positive integer/u)
     expect(() => resolveConfig(baseConfig({ mode: 'apply', maxDecisionsPerTask: 1, cooldownSteps: -1 })))
       .toThrow(/cooldownSteps must be a non-negative integer/u)
+  })
+})
+
+describe('generationPackage', () => {
+  const settled: ToolMeta[] = [
+    { name: 'read', paths: ['src/a.ts'], status: 'completed' },
+    { name: 'pwsh', operation: 'run', paths: [], status: 'failed' },
+  ]
+
+  it('carries the task, the latest reasoning, the settled evidence, and the workspace state', () => {
+    const built = generationPackage({
+      task: TASK,
+      recentReasoning: 'The bug is in FetchBodyUtility.',
+      lastAssistant: 'I will inspect the fetch body utility.',
+      recent: settled,
+      changedFiles: ['src/partial.ts'],
+      step: 3,
+    })
+    expect(built.request.goal).toContain('before parent step 3')
+    expect(built.request.facts).toContain(TASK)
+    expect(built.request.facts).toContain('The bug is in FetchBodyUtility.')
+    expect(built.request.facts).toContain('I will inspect the fetch body utility.')
+    expect(built.request.facts).toContain('read src/a.ts: completed')
+    expect(built.request.facts).toContain('pwsh run: failed')
+    expect(built.request.facts).toContain('Already changed files: src/partial.ts')
+    expect(built.request.acceptance).toBe('')
+    expect(built.scopePrefixes).toEqual([REPOSITORY_SCOPE])
+  })
+
+  it('states absent reasoning and absent evidence instead of inventing them', () => {
+    const built = generationPackage({
+      task: TASK,
+      recentReasoning: null,
+      lastAssistant: '',
+      recent: [],
+      changedFiles: [],
+      step: 1,
+    })
+    expect(built.request.facts).toContain("Parent's latest completed reasoning:\nnone")
+    expect(built.request.facts).toContain('Settled tool operations: none yet.')
+    expect(built.request.facts).toContain('Already changed files: none')
+  })
+
+  it('bounds an oversized task deterministically', () => {
+    const built = generationPackage({
+      task: 'x'.repeat(7_000),
+      recentReasoning: null,
+      lastAssistant: '',
+      recent: [],
+      changedFiles: [],
+      step: 1,
+    })
+    expect(built.request.facts).toContain('task truncated at 6000 chars')
   })
 })

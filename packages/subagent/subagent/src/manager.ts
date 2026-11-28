@@ -568,6 +568,9 @@ export class SubagentManager {
 
   /**
    * Deliver to another agent in the subagent tree, restoring only the target when absent.
+   *
+   * A private one-shot worker has no outbound channel: its caller receives the
+   * activation result, so a message could only bypass that settlement.
    * @param sender - exact live root or resident continuable Agent.
    * @param targetId - another member's durable Session id.
    * @param content - model-authored message blocks.
@@ -577,6 +580,12 @@ export class SubagentManager {
   async sendMessage(sender: Agent, targetId: SessionId, content: ContentBlock[], options: SubagentSendMessageOptions): Promise<MessageId> {
     options.signal.throwIfAborted()
     const root = this.rootOf(sender)
+    if (this.privateMembers.has(sender.id)) {
+      throw new SubagentError(
+        'a private one-shot worker cannot message other agents; return the result as your final answer',
+        'UNAUTHORIZED',
+      )
+    }
     if (this.privateMembers.has(targetId)) {
       throw new SubagentError(`subagent "${targetId}" is private to its caller`, 'UNAUTHORIZED')
     }

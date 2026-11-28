@@ -379,6 +379,7 @@ async function setup(options: {
     : {
       execution: {
         mode: 'apply' as const,
+        trigger: 'tool_batch' as const,
         // A permissive budget: the tests that exercise the cap set their own.
         maxDecisionsPerTask: 12,
         auditPath: executionAuditPath,
@@ -941,7 +942,7 @@ describe('host-triggered execution routing', () => {
     expect(harness.executionAudit).toHaveLength(0)
   })
 
-  it('reports no_progress when the executor changes nothing and keeps the parent change', async () => {
+  it('reports no_change when the executor stops without a change or an answer', async () => {
     let replies = 0
     const harness = await setup({
       script: [
@@ -967,9 +968,9 @@ describe('host-triggered execution routing', () => {
     expect(existsSync(join(harness.workspace, 'second.txt'))).toBe(false)
     const results = toolResults(harness)
     expect(results).toHaveLength(2)
-    expect(results[1]?.text).toContain('no_progress')
+    expect(results[1]?.text).toContain('no_change')
     expect(harness.executionAudit.find(line => line['kind'] === 'execution/cheap'))
-      .toMatchObject({ settlementKind: 'no_progress', action: 'delegated' })
+      .toMatchObject({ settlementKind: 'no_change', action: 'delegated' })
   })
 
   it('archives and rolls back an out-of-scope executor change without touching the parent change', async () => {
@@ -1024,9 +1025,9 @@ describe('host-triggered execution routing', () => {
     expect(harness.ran).toEqual([])
     const results = toolResults(harness)
     expect(results).toHaveLength(1)
-    expect(results[0]?.text).toContain('no_progress')
+    expect(results[0]?.text).toContain('no_change')
     expect(harness.executionAudit.find(line => line['kind'] === 'execution/cheap'))
-      .toMatchObject({ settlementKind: 'no_progress', failureType: 'host_timeout' })
+      .toMatchObject({ settlementKind: 'no_change', failureType: 'host_timeout' })
     expect(harness.adapter.requests).toHaveLength(2)
   })
 

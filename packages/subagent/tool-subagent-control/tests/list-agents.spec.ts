@@ -144,6 +144,16 @@ describe('list_agents', () => {
       message: 'continue this private work',
     }, parent)
     expect(messaged.isError).toBe(true)
+    // A private one-shot worker has no outbound channel either: its activation
+    // result is the only delivery, so it cannot write the parent's context.
+    const child = ctx.agents.get(started.childId)
+    expect(child).toBeDefined()
+    const outbound = await callTool(ctx, 'send_message', {
+      agent: 'lead',
+      message: 'bypass the settlement',
+    }, child!)
+    expect(outbound.isError).toBe(true)
+    expect(text(outbound)).toContain('private one-shot worker')
     const waitSchema = ctx.tools.schemas().find(schema => schema.name === 'wait_agent')
     expect(Object.keys((waitSchema?.parameters as { properties?: Record<string, unknown> }).properties ?? {}))
       .toEqual(['timeout_ms'])

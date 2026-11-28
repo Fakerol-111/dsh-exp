@@ -79,6 +79,10 @@ export interface DecisionDelegationConfig {
   readonly maxRequests?: number
   /** Reported executor tokens allowed per segment; defaults to 600000. */
   readonly maxTokens?: number
+  /** Reported executor requests allowed across every segment of one task run; defaults to 60. */
+  readonly maxRequestsPerTask?: number
+  /** Reported executor tokens allowed across every segment of one task run; defaults to 1200000. */
+  readonly maxTokensPerTask?: number
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -106,14 +110,24 @@ export interface ExecutionLabels {
 /**
  * Host-triggered execution-label routing.
  *
- * The host asks once per pending tool batch, before any call of that batch can
- * dispatch; the parent model has no routing tool and cannot enable, skip, or
- * repeat a judgment. `apply` starts the cheap executor on `cheap`; `shadow`
- * records the answer and leaves the work with the parent.
+ * The host asks once per routing boundary and owns the cheap segment. With the
+ * `pre_generation` trigger the boundary is the parent's next model request:
+ * nothing the parent would generate for that step exists yet. With the legacy
+ * `tool_batch` trigger the boundary is the first dispatch of an already
+ * generated tool batch. Exactly one trigger is mounted; the host asks once per
+ * piece of work. `apply` starts the cheap executor on `cheap`; `shadow` records
+ * the answer and leaves the work with the parent.
  */
 export interface DecisionExecutionConfig {
   /** Whether the host asks the Decision and applies the chosen label. */
   readonly mode?: DecisionMode
+  /**
+   * Boundary that submits the judgment. `pre_generation` asks before the next
+   * parent request; `tool_batch` asks before an already generated tool batch
+   * dispatches. The two are mutually exclusive, and `pre_generation` is the
+   * default because it can replace work the parent has not generated yet.
+   */
+  readonly trigger?: 'pre_generation' | 'tool_batch'
   /**
    * Decisions one task run may spend. Required whenever the mode is not `off`,
    * because every decision is one native call.
@@ -319,23 +333,63 @@ export interface DecisionSegmentRequest {
   readonly stopIf: string
 }
 
-/** How one delegated segment's actual workspace state settled. */
+/**
+ * How one delegated segment's actual delivery settled.
+ *
+ * The kind states what the host observed on disk and in the child Session. It
+ * never states whether the work was useful: a read-only segment can complete
+ * its whole assignment with no file change, and a changed file can be useless.
+ */
 export type DecisionSegmentSettlementKind =
   | 'verified'
   | 'partial_unverified'
-  | 'no_progress'
+  | 'read_only_completed'
+  | 'no_change'
   | 'unsafe_or_unknown'
+
+/** Why the executor stopped, as one of the four objective outcome classes. */
+export type DecisionSegmentStopClass = 'completed' | 'budget' | 'timeout' | 'cancelled' | 'error'
+
+/** The executor's stop, stated separately from file changes and delivered work. */
+export interface DecisionSegmentStop {
+  /** Objective class of the stop. */
+  readonly class: DecisionSegmentStopClass
+  /** Exact host or runtime reason, e.g. `completed`, `request_budget`, `executor_error`. */
+  readonly reason: string
+}
+
+/** One tool call the executor settled, as host-observed evidence. */
+export interface DecisionSegmentToolFact {
+  /** Registered tool name. */
+  readonly name: string
+  /** Whether the call's result carried an error. */
+  readonly status: 'completed' | 'failed'
+}
+
+/** What the executor actually delivered, independent of the files it changed. */
+export interface DecisionSegmentDelivery {
+  /** The executor's final answer text, deterministically bounded; empty when it produced none. */
+  readonly answer: string
+  /** Whether `answer` omits part of the executor's final answer. */
+  readonly answerTruncated: boolean
+  /** Settled tool calls, bounded to the most recent entries. */
+  readonly tools: readonly DecisionSegmentToolFact[]
+  /** Number of settled tool calls the child Session recorded. */
+  readonly toolCalls: number
+}
 
 /** What the host observed after one delegated executor stopped. */
 export interface DecisionSegmentSettlement {
-  /** Verified keeps changes; partial keeps scoped unverified changes; no_progress changes nothing; unsafe rolls back. */
+  /** Observed disk and delivery state; see {@link DecisionSegmentSettlementKind}. */
   readonly kind: DecisionSegmentSettlementKind
+  /** Why the executor stopped; never inferred from the changed-file count. */
+  readonly stop: DecisionSegmentStop
   /** Repository-relative paths whose content differs from the segment start. */
   readonly files: readonly string[]
+  /** The executor's final answer and settled tool calls. */
+  readonly delivery: DecisionSegmentDelivery
   /** Whether the declared acceptance ran, and its result; `ran: false` means unexecuted, not failed. */
   readonly acceptance: { readonly command: string; readonly ran: boolean; readonly passed: boolean; readonly output: string }
-  /** Why the executor stopped, when the runtime reported it. */
-  readonly stopReason?: string
   /** Child Session the host monitored, when it could resolve that session. */
   readonly childSessionId?: string
   /** Host-classified failure, e.g. `MALFORMED_RESPONSE`, `repeated_tool_call`, or `request_budget`. */

@@ -182,6 +182,8 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     acceptanceTimeoutMs: z.number().step(1).min(1),
     maxRequests: z.number().step(1).min(1),
     maxTokens: z.number().step(1).min(1),
+    maxRequestsPerTask: z.number().step(1).min(1),
+    maxTokensPerTask: z.number().step(1).min(1),
     artifactDir: z.string(),
     candidates: z.array(z.object({
       id: z.string(),
@@ -194,6 +196,7 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   }) as unknown as z<DecisionDelegationConfig>,
   execution: z.object({
     mode: modeSchema,
+    trigger: z.union(['pre_generation', 'tool_batch']),
     maxDecisionsPerTask: z.number().step(1).min(1),
     cooldownSteps: z.number().step(1).min(0),
     labels: z.object({
@@ -244,15 +247,18 @@ export interface ResolvedDelegationConfig {
   readonly auditPath: string | undefined
 }
 
-/** Validated executor budget for one delegated segment. */
+/** Validated executor budget for one delegated segment and the whole task run. */
 export interface ResolvedSegmentBudget {
   readonly maxRequests: number
   readonly maxTokens: number
+  readonly maxRequestsPerTask: number
+  readonly maxTokensPerTask: number
 }
 
 /** Validated host-triggered execution-label routing. */
 export interface ResolvedExecutionConfig {
   readonly mode: DecisionMode
+  readonly trigger: 'pre_generation' | 'tool_batch'
   readonly maxDecisionsPerTask: number
   readonly cooldownSteps: number
   readonly labels: ExecutionLabels
@@ -391,6 +397,14 @@ function resolveDelegation(
   const budget: ResolvedSegmentBudget = {
     maxRequests: positiveInteger('delegation.maxRequests', config.maxRequests ?? 24),
     maxTokens: positiveInteger('delegation.maxTokens', config.maxTokens ?? 600_000),
+    maxRequestsPerTask: positiveInteger(
+      'delegation.maxRequestsPerTask',
+      config.maxRequestsPerTask ?? 60,
+    ),
+    maxTokensPerTask: positiveInteger(
+      'delegation.maxTokensPerTask',
+      config.maxTokensPerTask ?? 1_200_000,
+    ),
   }
   const delegationCandidates = candidates(config.candidates)
   if (delegationCandidates.length === 0) {
@@ -472,8 +486,10 @@ function resolveExecution(
     cheap: config?.labels?.cheap?.trim() || DEFAULT_EXECUTION_LABELS.cheap,
   }
   assertLabelsAnonymized(labels, delegation.candidates)
+  const trigger = config?.trigger ?? 'pre_generation'
   return {
     mode,
+    trigger,
     maxDecisionsPerTask,
     cooldownSteps,
     labels,
