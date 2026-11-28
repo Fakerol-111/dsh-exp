@@ -43,8 +43,10 @@ interface SubagentActivationSpec extends Omit<SubagentStartRequest, 'label' | 's
   readonly childId?: SessionId
   /** Cancellation before publication; callers own later cancellation through dispose. */
   readonly signal: AbortSignal
-  /** Parent delivery notifies the model; caller delivery only returns the result. Local children always enter the parent catalog. */
+  /** Parent delivery notifies the model; caller delivery returns the result without a parent notice. */
   readonly delivery: 'parent' | 'caller'
+  /** Keep a caller-owned local activation out of its parent's discoverable and addressable agent tree. */
+  readonly privateFromParent?: boolean
 }
 ```
 
