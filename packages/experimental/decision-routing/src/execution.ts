@@ -692,6 +692,32 @@ export function generationPackage(input: GenerationPackageInput): ExecutionPacka
 }
 
 /**
+ * Build the cheap executor's package for a shared-workspace continuation.
+ *
+ * The package names the work as a continuation of the parent's own task. The
+ * concrete context is the handoff text, which carries the parent conversation,
+ * its settled tool results, and the changed paths; nothing here restates or
+ * replaces that evidence, and no acceptance command is required to start.
+ * @param input - parent step the continuation starts before.
+ * @returns the package and its repository-wide scope.
+ */
+export function continuationPackage(input: { readonly step: number }): ExecutionPackage {
+  return {
+    request: {
+      goal: `Continue the original task from the current workspace state (before parent step ${String(input.step)}).`,
+      scope: 'the whole repository',
+      facts: 'The host delivers the parent conversation, its settled tool results, and the current changed paths '
+        + 'in the execution context below.',
+      direction: 'Investigate, modify, run checks, and fix what the work needs. Keep existing partial work; the '
+        + 'parent resumes afterwards and decides what to keep, change, or undo.',
+      acceptance: '',
+      stopIf: 'Stop when the work reaches a natural point or the host resource limit is reached.',
+    },
+    scopePrefixes: [REPOSITORY_SCOPE],
+  }
+}
+
+/**
  * Build the cheap executor's work package from the same facts the Decision saw,
  * without anonymization. The package carries the parent's own reasoning when it
  * exists, the pending operations the parent did not run, the settled tool

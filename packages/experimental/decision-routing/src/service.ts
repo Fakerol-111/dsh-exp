@@ -47,6 +47,7 @@ import {
 import {
   CHEAP_LABEL,
   STRONG_LABEL,
+  continuationPackage,
   currentExecutorLabel,
   currentTask,
   executionPackage,
@@ -910,18 +911,23 @@ export class DecisionRoutingService extends Service {
       return { status: 'blocked', reason: 'cheap_budget_exhausted' }
     }
     // The task-run ledger bounds every segment, not only the current one. Once it
-    // can no longer fund one work request beside the reserved final report the
-    // host has no executable segment to offer, so it records the resource and
-    // keeps the parent without spending another native call.
+    // can no longer fund an executable segment the host records the resource and
+    // keeps the parent without spending another native call. A shared-workspace
+    // continuation reserves no report, so only a fully spent allowance stops it.
     const taskUsage = this.delegation?.taskUsage(session)
+    const sharedContinuation = delegation?.continuation === 'shared_workspace'
     const reserve = delegation?.wrapUp
-    if (taskUsage !== undefined && reserve !== undefined
-      && (taskUsage.maxRequests - taskUsage.requests < reserve.reserveRequests + 1
-        || taskUsage.maxTokens - taskUsage.tokens < reserve.reserveTokens + 1)) {
+    const cheapTaskExhausted = taskUsage !== undefined && (sharedContinuation
+      ? taskUsage.requests >= taskUsage.maxRequests || taskUsage.tokens >= taskUsage.maxTokens
+      : reserve !== undefined
+        && (taskUsage.maxRequests - taskUsage.requests < reserve.reserveRequests + 1
+          || taskUsage.maxTokens - taskUsage.tokens < reserve.reserveTokens + 1))
+    if (cheapTaskExhausted) {
       this.executionAudit({
         kind: 'execution/suppressed', ...position, reason: 'cheap_task_budget_exhausted',
         ...this.executionBudget(run), cheapRequests: taskUsage.requests, cheapTokens: taskUsage.tokens,
-        cheapReserve: reserve,
+        cheapContinuation: sharedContinuation,
+        ...reserve === undefined ? {} : { cheapReserve: reserve },
       })
       return { status: 'blocked', reason: 'cheap_task_budget_exhausted' }
     }
@@ -1013,16 +1019,18 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
-    const packageForChild = pending === undefined
-      ? generationPackage({
-        task: currentTask(session, input.messages ?? []),
-        recentReasoning,
-        lastAssistant: signals.lastAssistant,
-        recent,
-        changedFiles: signals.changedFiles,
-        step: input.step,
-      })
-      : executionPackage({ recentReasoning, recent, batch: pending })
+    const packageForChild = delegation.continuation === 'shared_workspace'
+      ? continuationPackage({ step: input.step })
+      : pending === undefined
+        ? generationPackage({
+          task: currentTask(session, input.messages ?? []),
+          recentReasoning,
+          lastAssistant: signals.lastAssistant,
+          recent,
+          changedFiles: signals.changedFiles,
+          step: input.step,
+        })
+        : executionPackage({ recentReasoning, recent, batch: pending })
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
       undefined, recentReasoning ?? '', signals.changedFiles, 'inline',

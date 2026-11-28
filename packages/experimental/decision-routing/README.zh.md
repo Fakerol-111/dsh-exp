@@ -142,6 +142,8 @@ Decision 的 state 保持最小，执行者的输入则不然。在 cheap 工作
 
 用户取消、轮次中止或宿主硬截止时间绝不会为了取得报告而延长：宿主会停止子 Agent，并结算它已有的事实。若没有收到最终回答，结算会把最后一段助手文本标记为没有最终结论的最后可见文本，空回答也不再声称调查已经交付。工作、报告与总用量分别记录；进行中的响应仍可能超出 token 限制，记录会说明超出量，而不会把限制呈现为硬性保证。
 
+`delegation.continuation: shared_workspace` 选择另一种结算方式；`legacy`（默认）保留上面的预留报告。新模式不预留报告请求、不隐藏工具、不要求验收命令、不分类结果、不回滚文件：执行者在请求、token 或墙钟上限（或自行结束）时停止，宿主释放它并确认已静止，父 Agent 收到停止原因、带实测差异与导出补丁的改动路径、执行者有界的工具调用及结果、它留下的答复（如果有），以及子 Agent 是否已静止。该模式的交接还会携带父 Agent 自己的对话——任务、后续用户消息与助手文本——受 `handoff.maxConversation` 与 `handoff.perConversationChars` 约束。该模式只在生成前边界运行；配置 `wrapUp` 或 `tool_batch` 触发会在加载时失败。
+
 <a id="work-intent-declaration"></a>
 ### 工作意图声明
 
@@ -173,6 +175,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 启用路由时 `maxStateBytes` 必填，限制完整的原生 `state` 值。任务文本会被截断以适配预算；其它 state 事实必须按声明大小放入。
 - 启用 `stages.agentLoop` 时 `maxToolSummaryBytes` 必填，且必须小于 `maxStateBytes`。它限制 loop `state` 中携带的近期工具结果摘要；较新的结果优先保留。
 - `candidates` 是完整白名单。只有 provider route 已注册、该 provider 对外提供的模型目录包含精确的 `provider`/`model`、声明的输入模态接受 `text`、且配置的 `effort`（若存在）确实由目标模型声明时，候选才会被提交。精确 route 元数据本身不构成存在性证据：适配器可能为未知 ID 返回通用元数据。白名单之外或未通过检查的候选永远不会出现在请求中。
+- `delegation.continuation` 选择结算方式：`legacy`（默认）预留最终报告并对结果分类；`shared_workspace` 不做预留，把现场作为已记录事实交回。新模式要求生成前触发，并在加载时拒绝配置 `wrapUp`。
 - `effortSelection` 与 `modelSwitch` 默认为 `shadow`，分别控制各自的判断。`off` 会省略对应原生问题。两个功能要改变选择，全局 `mode` 也必须是 `apply`。
 - `modelSwitchLimits` 限制 loop 中的自动换模。`maxPerTask`（默认 1）是一个任务 run 的换模配额，配额为零时第一次切换也会被阻止；切换只有在其步骤真正开启后才计数，因此被拒绝、清空或取消的步骤既不消耗配额也不触发冷却。`cooldownSteps`（默认 0）是已计数切换之后必须经过的已完成步骤数。`reserveTokens`（默认 2048）是检查目标窗口时叠加到目标 route 估算值上的系统提示词与输出预算。 `oneStep`（默认 false）让候选模型只作用于一个步骤：下一步以 Session 的第一个非候选基线做判断与上报；若该步骤本来就运行在候选模型上，再次选择同一候选只延续同一 episode，不重复消耗配额。`escalateOnFailure`（默认 true，仅在 `oneStep` 下生效）会在候选步骤的工具批次出现失败调用或失败测试时，由宿主直接回到该基线且不发起原生调用，记为 `abstained`/`auto_escalated`。
 - 配置 `routeFitThreshold` 时会附加 companion Noul 问题，并把低于阈值的概率视为弃权。省略该字段就省略该问题；阈值仍是一个显式策略决定，而不是接口事实。

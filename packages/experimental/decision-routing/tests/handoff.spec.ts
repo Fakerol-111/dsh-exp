@@ -11,7 +11,14 @@ import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { boundHandoffText, buildHandoff } from '../src/handoff.ts'
 import type { PriorSegmentDelivery } from '../src/handoff.ts'
 
-const LIMITS = { maxChars: 4_000, perToolChars: 400, maxTools: 6, perAnswerChars: 300 }
+const LIMITS = {
+  maxChars: 4_000,
+  perToolChars: 400,
+  maxTools: 6,
+  perAnswerChars: 300,
+  maxConversation: 4,
+  perConversationChars: 600,
+}
 
 /** Build one tool call event the handoff can pair. */
 function callEvent(seq: number, callId: string, name: string, args: object): SessionEvent {

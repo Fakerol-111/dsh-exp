@@ -15,6 +15,7 @@ import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
 import type { HandoffLimits } from './handoff.ts'
 import type {
   DecisionCandidateConfig,
+  DecisionContinuationMode,
   DecisionDelegationConfig,
   DecisionExecutionConfig,
   DecisionHandoffConfig,
@@ -178,6 +179,7 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   requireToolBatch: z.boolean().volatile(),
   delegation: z.object({
     mode: modeSchema,
+    continuation: z.union(['legacy', 'shared_workspace']),
     provider: z.string(),
     maxPerTask: z.number().step(1).min(0),
     offerAfterToolBatches: z.number().step(1).min(0),
@@ -197,6 +199,8 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       perToolChars: z.number().step(1).min(1),
       maxTools: z.number().step(1).min(1),
       perAnswerChars: z.number().step(1).min(1),
+      maxConversation: z.number().step(1).min(1),
+      perConversationChars: z.number().step(1).min(1),
     }),
     artifactDir: z.string(),
     candidates: z.array(z.object({
@@ -248,6 +252,8 @@ export interface ResolvedDecisionConfig {
 /** Validated delegation policy. */
 export interface ResolvedDelegationConfig {
   readonly mode: DecisionMode
+  /** How an executed segment is settled; `legacy` reserves a final report. */
+  readonly continuation: DecisionContinuationMode
   readonly provider: string
   /** Segments one task run may delegate; `Infinity` when the configuration sets no cap. */
   readonly maxPerTask: number
@@ -256,8 +262,8 @@ export interface ResolvedDelegationConfig {
   readonly acceptanceTimeoutMs: number
   /** Executor budget for one segment; every limit is checked after each response. */
   readonly budget: ResolvedSegmentBudget
-  /** Final-report reserve carved out of those limits. */
-  readonly wrapUp: ResolvedWrapUpConfig
+  /** Final-report reserve carved out of those limits; absent for `shared_workspace`. */
+  readonly wrapUp: ResolvedWrapUpConfig | undefined
   /** Explicit handoff text limits. */
   readonly handoff: HandoffLimits
   readonly artifactDir: string | undefined
@@ -405,6 +411,7 @@ function resolveDelegation(
   }
   const mode = config.mode ?? 'shadow'
   if (mode === 'off') return undefined
+  const continuation = config.continuation ?? 'legacy'
   const provider = requiredString('delegation.provider', config.provider)
   // Delegation has no default cap: omitting the field lets a task run delegate
   // as many verified segments as the Decision asks for.
@@ -439,10 +446,20 @@ function resolveDelegation(
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
   }
-  const wrapUp = resolveWrapUp(config.wrapUp, budget, timeoutMs)
+  if (continuation === 'shared_workspace') {
+    const reserve: DecisionWrapUpConfig | undefined = config.wrapUp
+    if (reserve !== undefined
+      && (reserve.reserveRequests !== undefined || reserve.reserveTokens !== undefined
+        || reserve.reserveMs !== undefined)) {
+      throw new Error('decision-routing: delegation.wrapUp reserves a final report; '
+        + 'shared_workspace reserves no report request and must not configure one')
+    }
+  }
+  const wrapUp = continuation === 'shared_workspace' ? undefined : resolveWrapUp(config.wrapUp, budget, timeoutMs)
   const handoff = resolveHandoff(config.handoff)
   return {
     mode,
+    continuation,
     provider,
     maxPerTask,
     offerAfterToolBatches,
@@ -510,13 +527,22 @@ function resolveHandoff(config: DecisionHandoffConfig | undefined): HandoffLimit
   const perToolChars = positiveInteger('delegation.handoff.perToolChars', config?.perToolChars ?? 1_500)
   const maxTools = positiveInteger('delegation.handoff.maxTools', config?.maxTools ?? 12)
   const perAnswerChars = positiveInteger('delegation.handoff.perAnswerChars', config?.perAnswerChars ?? 2_000)
+  const maxConversation = positiveInteger('delegation.handoff.maxConversation', config?.maxConversation ?? 8)
+  const perConversationChars = positiveInteger(
+    'delegation.handoff.perConversationChars',
+    config?.perConversationChars ?? 4_000,
+  )
   if (perToolChars >= maxChars) {
     throw new Error('decision-routing: delegation.handoff.perToolChars must be less than delegation.handoff.maxChars')
   }
   if (perAnswerChars >= maxChars) {
     throw new Error('decision-routing: delegation.handoff.perAnswerChars must be less than delegation.handoff.maxChars')
   }
-  return { maxChars, perToolChars, maxTools, perAnswerChars }
+  if (perConversationChars >= maxChars) {
+    throw new Error('decision-routing: delegation.handoff.perConversationChars must be less than '
+      + 'delegation.handoff.maxChars')
+  }
+  return { maxChars, perToolChars, maxTools, perAnswerChars, maxConversation, perConversationChars }
 }
 
 /**
@@ -653,6 +679,10 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     modelSwitch,
     delegation,
   })
+  if (delegation?.continuation === 'shared_workspace' && execution?.trigger === 'tool_batch') {
+    throw new Error('decision-routing: shared_workspace continuation runs before generation; '
+      + 'set execution.trigger: pre_generation')
+  }
   const decision = config.decision
   const routeConfigured = decision !== undefined
     && ((decision.provider?.trim() ?? '') !== ''

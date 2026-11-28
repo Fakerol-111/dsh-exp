@@ -27,6 +27,18 @@ export interface HandoffLimits {
   readonly maxTools: number
   /** Character budget for one earlier cheap answer. */
   readonly perAnswerChars: number
+  /** Most parent conversation entries the handoff may carry. */
+  readonly maxConversation: number
+  /** Character budget for one parent conversation entry. */
+  readonly perConversationChars: number
+}
+
+/** One parent message the handoff may carry, reduced to its visible text. */
+export interface ConversationEntry {
+  /** Who produced the message. */
+  readonly role: 'user' | 'assistant'
+  /** Complete visible text of the message. */
+  readonly text: string
 }
 
 /** One earlier cheap segment's formally delivered result. */
@@ -51,6 +63,8 @@ export interface HandoffInput {
   readonly prior: readonly PriorSegmentDelivery[]
   /** Parent Session events, oldest first. */
   readonly events: readonly SessionEvent[]
+  /** Parent conversation entries, oldest first; empty when the caller carries none. */
+  readonly conversation?: readonly ConversationEntry[]
   /** Session workspace root used to make paths repository-relative. */
   readonly cwd: string | undefined
   /** Configured limits. */
@@ -73,6 +87,10 @@ export interface HandoffStats {
   readonly priorAvailable: number
   /** Earlier deliveries the text carries. */
   readonly priorIncluded: number
+  /** Parent conversation entries the caller supplied. */
+  readonly conversationAvailable: number
+  /** Parent conversation entries the text carries. */
+  readonly conversationIncluded: number
   /** Whether any included value was shortened; every shortening is marked in place. */
   readonly truncated: boolean
   /** SHA256 of the text, for correlating audit records. */
@@ -251,12 +269,18 @@ function renderPrior(delivery: PriorSegmentDelivery, limit: number): string {
 export function buildHandoff(input: HandoffInput): Handoff {
   const limits = input.limits
   const sections: string[] = []
-  const header = (toolsIncluded: number, toolsOmitted: number, priorIncluded: number): string[] => [
+  const header = (
+    toolsIncluded: number,
+    toolsOmitted: number,
+    priorIncluded: number,
+    conversationIncluded: number,
+  ): string[] => [
     '## Execution context handed off by the host',
     `Workspace paths already changed: ${input.changedFiles.length === 0 ? 'none' : input.changedFiles.join(', ')}`,
     `Earlier cheap deliveries included: ${String(priorIncluded)} of ${String(input.prior.length)}; `
       + `parent tool results included: ${String(toolsIncluded)} of ${String(toolsAvailable)}`
-      + (toolsOmitted === 0 ? ' (nothing omitted)' : ` (${String(toolsOmitted)} omitted for the budget)`),
+      + (toolsOmitted === 0 ? ' (nothing omitted)' : ` (${String(toolsOmitted)} omitted for the budget)`)
+      + `; parent conversation entries included: ${String(conversationIncluded)} of ${String(conversationAvailable)}`,
     'This context is selected, deduplicated, and truncated deterministically by the host; each shortened value states the original size. It is not a summary and may be incomplete.',
     '',
   ]
@@ -266,12 +290,32 @@ export function buildHandoff(input: HandoffInput): Handoff {
     .map(delivery => renderPrior(delivery, limits.perAnswerChars))
   const evidence = toolEvidence(input)
   const toolsAvailable = evidence.available
+  // The task and the parent's own words come first: half of what remains after
+  // the header and earlier answers is offered to them, newest entry first.
+  const conversationAvailable = (input.conversation ?? []).length
+  const conversationBudget = Math.max(
+    0,
+    Math.floor((limits.maxChars - header(0, 0, 0, 0).join('\n').length - priorText.join('\n\n').length - 256) / 2),
+  )
+  let conversationUsed = 0
+  const conversationBlocks: string[] = []
+  for (const entry of [...(input.conversation ?? [])].reverse()) {
+    const text = entry.text.trim()
+    if (text === '') continue
+    const block = `### ${entry.role}\n${boundHandoffText(text, limits.perConversationChars).text}`
+    if (conversationUsed + block.length + 2 > conversationBudget) break
+    conversationUsed += block.length + 2
+    conversationBlocks.unshift(block)
+  }
   const candidates = evidence.entries.slice(0, limits.maxTools)
   let used = 0
   const picked: ToolEvidence[] = []
   // The header is rendered twice to account for its own length; the second
   // render uses the final counts, so the budget check stays honest.
-  const reserve = header(0, 0, 0).join('\n').length + priorText.join('\n\n').length + 256
+  const reserve = header(0, 0, 0, 0).join('\n').length
+    + priorText.join('\n\n').length
+    + conversationBlocks.join('\n\n').length
+    + 256
   for (const entry of candidates) {
     const block = `- ${entry.tool} ${entry.target} → ${String(entry.chars)} chars\n${entry.text}`
     if (used + block.length + 2 > limits.maxChars - reserve) break
@@ -281,7 +325,10 @@ export function buildHandoff(input: HandoffInput): Handoff {
   picked.sort((left, right) => left.order - right.order)
   const included = picked.length
   const omitted = Math.max(0, toolsAvailable - included)
-  sections.push(...header(included, omitted, priorText.length))
+  sections.push(...header(included, omitted, priorText.length, conversationBlocks.length))
+  if (conversationBlocks.length > 0) {
+    sections.push('## Parent conversation (oldest first)', ...conversationBlocks)
+  }
   if (priorText.length > 0) sections.push('## Earlier cheap deliveries', ...priorText)
   sections.push('## Parent tool results (oldest first)')
   if (picked.length === 0) {
@@ -305,6 +352,8 @@ export function buildHandoff(input: HandoffInput): Handoff {
       toolsOmitted: omitted,
       priorAvailable: input.prior.length,
       priorIncluded: priorText.length,
+      conversationAvailable,
+      conversationIncluded: conversationBlocks.length,
       truncated: picked.some(entry => entry.truncated) || text.includes('[truncated:'),
       digest: createHash('sha256').update(text).digest('hex'),
     },

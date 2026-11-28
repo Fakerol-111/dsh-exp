@@ -14,10 +14,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import type { ResolvedDelegationConfig, ResolvedSegmentBudget, ResolvedWrapUpConfig } from './config.ts'
-import { buildHandoff, type Handoff, type HandoffStats, type PriorSegmentDelivery } from './handoff.ts'
+import { boundHandoffText, buildHandoff, type ConversationEntry, type Handoff, type HandoffStats, type HandoffLimits, type PriorSegmentDelivery } from './handoff.ts'
 import { toolPaths } from './tool-meta.ts'
 import type {
   DecisionCandidateConfig,
+  DecisionContinuationToolFact,
   DecisionDelegationOutcome,
   DecisionIntentClarity,
   DecisionSegmentDelivery,
@@ -47,6 +48,12 @@ const DELIVERY_TOOL_LIMIT = 12
 
 /** Earlier cheap deliveries retained per Session for the next handoff. */
 const PRIOR_DELIVERY_LIMIT = 4
+
+/** Most child tool calls the shared-workspace settlement hands back. */
+const CONTINUATION_TOOL_LIMIT = 8
+
+/** Longest single child tool result the shared-workspace settlement hands back. */
+const CONTINUATION_RESULT_CHARS = 600
 
 /** One task run's accumulated executor usage, shared by every segment. */
 interface SegmentLedger {
@@ -167,6 +174,32 @@ export function planSegmentBudget(
 }
 
 /**
+ * Plan one shared-workspace segment from what the task run can still afford.
+ *
+ * The whole remaining budget belongs to work: there is no reserved report
+ * request, no work/report split, and no plan rejection beyond an exhausted
+ * resource. The hard stop at each total is still enforced per response.
+ * @param budget - configured per-segment and per-task-run limits.
+ * @param ledger - usage this task run already accumulated.
+ * @param timeoutMs - child deadline.
+ * @returns the plan, or undefined when no request, token, or wall time remains.
+ */
+export function planContinuationBudget(
+  budget: ResolvedSegmentBudget,
+  ledger: SegmentLedger,
+  timeoutMs: number,
+): SegmentPlan | undefined {
+  const requests = Math.min(budget.maxRequests, Math.max(0, budget.maxRequestsPerTask - ledger.requests))
+  const tokens = Math.min(budget.maxTokens, Math.max(0, budget.maxTokensPerTask - ledger.tokens))
+  if (requests <= 0 || tokens <= 0 || timeoutMs <= 0) return undefined
+  return {
+    requests: { work: requests, wrapUp: 0, total: requests },
+    tokens: { work: tokens, wrapUp: 0, total: tokens },
+    ms: { work: timeoutMs, wrapUp: 0, total: timeoutMs },
+  }
+}
+
+/**
  * Per-response executor budget. The host feeds it every child response and tool
  * call and stops the child when a segment or task-run limit is reached; usage
  * the runtime does not report stays unknown instead of being counted as zero.
@@ -190,8 +223,13 @@ export class SegmentRunMonitor {
   /**
    * @param plan - split work and report budgets for this segment.
    * @param ledger - usage this task run already accumulated across segments.
+   * @param detectRepeatedCalls - whether an identical call repeated to the limit stops the run.
    */
-  constructor(private readonly plan: SegmentPlan, private readonly ledger: SegmentLedger) {}
+  constructor(
+    private readonly plan: SegmentPlan,
+    private readonly ledger: SegmentLedger,
+    private readonly detectRepeatedCalls = true,
+  ) {}
 
   /** Fold one child observation and report a hard stop the host must act on. */
   observe(observation: SegmentObservation): SegmentStop | undefined {
@@ -235,6 +273,7 @@ export class SegmentRunMonitor {
         return undefined
       }
       case 'tool-call': {
+        if (!this.detectRepeatedCalls) return undefined
         const key = `${observation.name}\u0000${observation.argumentDigest}`
         const seen = (this.calls.get(key) ?? 0) + 1
         this.calls.set(key, seen)
@@ -562,11 +601,18 @@ export class DelegationController {
     // The plan is read from the shared ledger before the child starts: a segment
     // that cannot fund one work request beside its report is never started, so
     // the host can never run the task ledger to zero and only then discover
-    // that no wrap-up is affordable.
+    // that no wrap-up is affordable. A shared-workspace continuation reserves no
+    // report, so its whole remaining allowance is the work budget.
     const ledger = this.ledgerOf(session)
+    const shared = this.config.continuation === 'shared_workspace'
+    const legacyWrapUp = this.config.wrapUp
     const plan = explicit === undefined
       ? undefined
-      : planSegmentBudget(explicit.budget, this.config.wrapUp, ledger, this.config.timeoutMs)
+      : shared
+        ? planContinuationBudget(explicit.budget, ledger, this.config.timeoutMs)
+        : legacyWrapUp === undefined
+          ? undefined
+          : planSegmentBudget(explicit.budget, legacyWrapUp, ledger, this.config.timeoutMs)
     if (explicit !== undefined && plan === undefined) {
       this.audit({
         kind: 'delegation/blocked', decisionId, turn, step,
@@ -575,7 +621,7 @@ export class DelegationController {
       })
       return this.blocked(option, 'cheap_budget_exhausted')
     }
-    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles)
+    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles, shared)
     const cwd = resolve(session.header.cwd ?? process.cwd())
     const before = snapshot(cwd)
     const childController = new AbortController()
@@ -583,7 +629,9 @@ export class DelegationController {
     const runId = randomUUID()
     const brief = explicit === undefined || plan === undefined || handoff === undefined
       ? buildBrief(intent, cwd, changedFiles)
-      : buildPackageBrief(explicit, cwd, changedFiles, handoff, plan)
+      : shared
+        ? buildContinuationBrief(explicit, cwd, changedFiles, handoff, plan)
+        : buildPackageBrief(explicit, cwd, changedFiles, handoff, plan)
     this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
     try {
@@ -617,6 +665,7 @@ export class DelegationController {
     let childSessionId: string | undefined
     let childEvents: readonly SessionEvent[] = []
     let disposed = false
+    let disposeFailure: string | undefined
     const disposeOnce = async (): Promise<string | undefined> => {
       if (disposed) return undefined
       disposed = true
@@ -644,7 +693,7 @@ export class DelegationController {
         childSessionId = String(child.session.id)
         const events: SessionEvent[] = []
         childEvents = events
-        const monitor = new SegmentRunMonitor(plan, ledger)
+        const monitor = new SegmentRunMonitor(plan, ledger, !shared)
         activeMonitor = monitor
         const stopChild = (reason: SegmentStop): void => {
           // A wrap-up already set the work-phase stop; that must not suppress the
@@ -652,7 +701,9 @@ export class DelegationController {
           if (hardStop !== undefined) return
           hardStop = reason
           if (stop === undefined) stop = reason
-          void disposeOnce()
+          void disposeOnce().then((error) => {
+            if (error !== undefined) disposeFailure = error
+          })
         }
         const enterWrapUp = (reason: SegmentStop): void => {
           if (wrapUpEntered) return
@@ -703,6 +754,9 @@ export class DelegationController {
             stopChild(reason)
             return
           }
+          // A shared-workspace continuation has no report phase: the run ends
+          // only at its resource limit, its own completion, or cancellation.
+          if (shared) return
           if (wrapUpEntered) return
           // A step closes only after its tool batch settled, so this is the
           // point where the report can be requested without cancelling work the
@@ -723,11 +777,13 @@ export class DelegationController {
             return message
           },
         })
-        workTimer = setTimeout(() => {
-          workDeadlinePassed = true
-          wrapUpRequested = true
-          wrapUpReason = 'host_timeout'
-        }, plan.ms.work)
+        if (!shared) {
+          workTimer = setTimeout(() => {
+            workDeadlinePassed = true
+            wrapUpRequested = true
+            wrapUpReason = 'host_timeout'
+          }, plan.ms.work)
+        }
         hardTimer = setTimeout(() => { stopChild('host_timeout') }, plan.ms.total)
         this.audit({
           kind: 'delegation/observed', decisionId, runId, childSessionId,
@@ -766,7 +822,16 @@ export class DelegationController {
       }
     }
 
-    if (failure !== undefined || result?.stopReason !== 'completed' || hardStop !== undefined) {
+    // A shared-workspace continuation always quiesces the child before the
+    // workspace snapshot and the parent's resume: a late writer must not overlap
+    // the parent's next step. The legacy path disposes only when the run did not
+    // complete normally.
+    let quiesced = true
+    if (shared) {
+      const lateFailure = await disposeOnce()
+      if (lateFailure !== undefined) disposeFailure = lateFailure
+      quiesced = disposeFailure === undefined
+    } else if (failure !== undefined || result?.stopReason !== 'completed' || hardStop !== undefined) {
       const disposeError = await disposeOnce()
       if (disposeError !== undefined) failure = `${failure ?? result?.stopReason ?? 'host_stop'}: ${disposeError}`
     }
@@ -790,27 +855,43 @@ export class DelegationController {
       // A hard stop is the run's actual terminal cause even when the work phase
       // had already ended in a wrap-up; the wrap-up record keeps the trigger.
       const finalStop = hardStop ?? stop
-      const settlement = await this.settleExplicit({
-        explicit,
-        cwd,
-        before,
-        changes,
-        ...result === undefined ? {} : { result },
-        ...failure === undefined ? {} : { failure },
-        ...finalStop === undefined ? {} : { stop: finalStop },
-        events: childEvents,
-        ...childSessionId === undefined ? {} : { childSessionId },
-        elapsedMs,
-        runId,
-        ...phases === undefined ? {} : { phases },
-        wrapUp: {
-          entered: wrapUpEntered,
-          completed: wrapUpEntered && result?.stopReason === 'completed'
-            && extractTextContent(result.output).trim() !== '',
-          ...wrapUpReason === undefined ? {} : { reason: wrapUpReason },
-        },
-        ...handoff === undefined ? {} : { handoff },
-      })
+      const settlement = shared
+        ? this.settleContinuation({
+          explicit,
+          cwd,
+          before,
+          changes,
+          ...result === undefined ? {} : { result },
+          ...failure === undefined ? {} : { failure },
+          ...finalStop === undefined ? {} : { stop: finalStop },
+          events: childEvents,
+          ...childSessionId === undefined ? {} : { childSessionId },
+          elapsedMs,
+          runId,
+          quiesced,
+          ...handoff === undefined ? {} : { handoff },
+        })
+        : await this.settleExplicit({
+          explicit,
+          cwd,
+          before,
+          changes,
+          ...result === undefined ? {} : { result },
+          ...failure === undefined ? {} : { failure },
+          ...finalStop === undefined ? {} : { stop: finalStop },
+          events: childEvents,
+          ...childSessionId === undefined ? {} : { childSessionId },
+          elapsedMs,
+          runId,
+          ...phases === undefined ? {} : { phases },
+          wrapUp: {
+            entered: wrapUpEntered,
+            completed: wrapUpEntered && result?.stopReason === 'completed'
+              && extractTextContent(result.output).trim() !== '',
+            ...wrapUpReason === undefined ? {} : { reason: wrapUpReason },
+          },
+          ...handoff === undefined ? {} : { handoff },
+        })
       const message = settlementMessage(settlement)
       this.recordDelivery(session, step, settlement)
       this.audit({
@@ -884,11 +965,12 @@ export class DelegationController {
    * @param changedFiles - paths already changed in this task run.
    * @returns the bounded handoff and what it carries.
    */
-  private handoffFor(session: Session, changedFiles: readonly string[]): Handoff {
+  private handoffFor(session: Session, changedFiles: readonly string[], shared: boolean): Handoff {
     return buildHandoff({
       changedFiles,
       prior: this.deliveries.get(session) ?? [],
       events: currentTurnEvents(session.snapshotEvents()),
+      ...shared ? { conversation: conversationOf(session, this.config.handoff) } : {},
       cwd: session.header.cwd,
       limits: this.config.handoff,
     })
@@ -1055,6 +1137,97 @@ export class DelegationController {
       ...args.phases === undefined ? {} : { phases: args.phases },
       wrapUp: args.wrapUp,
       ...args.handoff === undefined ? {} : { context: args.handoff.stats },
+    }
+  }
+
+  /**
+   * Record what one shared-workspace continuation left behind.
+   *
+   * There is no quality gate: a failing check, a partial edit, a missing final
+   * answer, a budget stop, and a model error all keep the workspace exactly as
+   * the executor left it. The host records the stop, the changed paths, the
+   * measured diff, the child's tool calls with bounded results, the delivered
+   * text, and whether the child was quiesced. Correctness stays with the parent.
+   * @param args - the run's observed facts.
+   * @returns the settlement the parent receives once.
+   */
+  private settleContinuation(args: {
+    readonly explicit: ExplicitSegment
+    readonly cwd: string
+    readonly before: FileSnapshot
+    readonly changes: readonly FileChange[]
+    readonly result?: { readonly output: readonly ContentBlock[]; readonly stopReason: string; readonly diagnostic?: string } | undefined
+    readonly failure?: string | undefined
+    readonly stop?: SegmentStop | undefined
+    readonly events: readonly SessionEvent[]
+    readonly childSessionId?: string | undefined
+    readonly elapsedMs: number
+    readonly runId: string
+    readonly quiesced: boolean
+    readonly handoff?: Handoff | undefined
+  }): DecisionSegmentSettlement {
+    const { explicit, cwd, before, changes, result, failure, stop, events, childSessionId, elapsedMs, runId } = args
+    const files = changes.map(change => change.path)
+    const delivery = deliveryOf(events, result?.output ?? [], cwd, false)
+    const stopFacts = segmentStopOf({ failure, stop, result })
+    const unsettledCalls = unsettledCallCount(events)
+    const artifact = explicit.artifactDir === undefined
+      ? undefined
+      : writeSegmentArtifact({
+        artifactDir: explicit.artifactDir,
+        runId,
+        request: explicit.request,
+        before,
+        changes,
+        events,
+        delivery,
+        ...args.handoff === undefined ? {} : {
+          context: { text: args.handoff.text, stats: args.handoff.stats },
+        },
+        record: {
+          kind: 'continued_workspace',
+          stop: stopFacts,
+          files,
+          unsettledCalls,
+          quiesced: args.quiesced,
+          delivery,
+          hostFailure: failure ?? null,
+          childSessionId: childSessionId ?? null,
+          requests: this.requestsOf(events),
+          tokens: this.tokensOf(events),
+          elapsedMs,
+          ...args.handoff === undefined ? {} : { context: args.handoff.stats },
+        },
+      })
+    return {
+      kind: 'continued_workspace',
+      stop: stopFacts,
+      files,
+      delivery,
+      acceptance: {
+        command: '',
+        ran: false,
+        passed: false,
+        output: '宿主不运行验收命令；执行者运行过的检查见工具调用证据',
+      },
+      ...childSessionId === undefined ? {} : { childSessionId },
+      ...artifact === undefined ? {} : {
+        artifactDir: artifact.dir,
+        ...artifact.patchSha256 === undefined ? {} : { patchSha256: artifact.patchSha256 },
+      },
+      requests: this.requestsOf(events),
+      tokens: this.tokensOf(events),
+      unknownUsageRequests: this.unknownUsageOf(events),
+      durationMs: elapsedMs,
+      rolledBack: false,
+      ...args.handoff === undefined ? {} : { context: args.handoff.stats },
+      continuation: {
+        ...artifact?.diffStat === undefined ? {} : { diffStat: artifact.diffStat },
+        tools: continuationToolFacts(events, cwd),
+        unsettledCalls,
+        quiesced: args.quiesced,
+        ...artifact?.patchPath === undefined ? {} : { patchPath: artifact.patchPath },
+      },
     }
   }
 
@@ -1394,6 +1567,124 @@ function buildPackageBrief(
 }
 
 /**
+ * Read the parent's own visible messages for the executor's context.
+ *
+ * Only source-authored user messages and the visible text of assistant messages
+ * are taken: reasoning, tool calls, signatures, and host settlement messages are
+ * not copied. The entry cap is the configured handoff limit.
+ * @param session - parent Session whose derived messages are read.
+ * @param limits - configured handoff limits.
+ * @returns the newest conversation entries, oldest first.
+ */
+function conversationOf(session: Session, limits: HandoffLimits): readonly ConversationEntry[] {
+  const entries: ConversationEntry[] = []
+  for (const message of session.deriveMessages()) {
+    if (message.role === 'user') {
+      if (message.source.kind !== 'user') continue
+      const text = extractTextContent(message.content).trim()
+      if (text !== '') entries.push({ role: 'user', text })
+      continue
+    }
+    if (message.role !== 'assistant') continue
+    const text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').trim()
+    if (text !== '') entries.push({ role: 'assistant', text })
+  }
+  return entries.slice(-limits.maxConversation)
+}
+
+/**
+ * The brief one shared-workspace executor receives.
+ *
+ * It names the original task through the handed-off conversation, says that
+ * investigation, editing, testing, and repair are all allowed, states that
+ * partial work is kept, and says the parent continues afterwards. It neither
+ * requires a formal report nor forbids re-reading a file.
+ */
+function buildContinuationBrief(
+  explicit: ExplicitSegment,
+  cwd: string,
+  changedFiles: readonly string[],
+  handoff: Handoff,
+  plan: SegmentPlan,
+): string {
+  const request = explicit.request
+  return [
+    'Continue the original task from the existing workspace state. The parent model is suspended and resumes '
+      + 'after you stop; its own history, the settled tool results, and the current files are handed off below.',
+    '',
+    `Goal: ${request.goal.trim()}`,
+    `Repository path: ${cwd}`,
+    `Already changed files: ${changedFiles.length === 0 ? 'none reported by the host' : changedFiles.join(', ')}`,
+    '',
+    handoff.text,
+    '',
+    'You may investigate, modify, run tests, and fix what you find. Work directly in this repository path with the '
+      + 'tools you already have. Existing partial work is kept as it is; do not discard or revert it because it is '
+      + 'incomplete or because a check fails.',
+    'You do not need to finish the whole task and you do not need to produce a formal report. Stop when you reach a '
+      + 'natural point or a resource limit; the host keeps the workspace, your tool results, and any answer you '
+      + 'leave, and hands them to the parent, which decides what is correct and what to keep, change, or undo.',
+    `Budget: ${String(plan.requests.total)} model requests, about ${String(plan.tokens.total)} tokens, `
+      + `${String(Math.round(plan.ms.total / 1000))} seconds. The host stops the run at these limits; no report `
+      + 'request is reserved.',
+  ].join('\n')
+}
+
+/**
+ * Pair the child's settled tool calls with their bounded results, newest last.
+ * Only what the child Session recorded is used; nothing is inferred about
+ * whether a result is correct.
+ * @param events - child Session events recorded while the segment ran.
+ * @param cwd - workspace root the call targets are made relative to.
+ * @returns at most the configured number of bounded calls with their results.
+ */
+function continuationToolFacts(
+  events: readonly SessionEvent[],
+  cwd: string,
+): readonly DecisionContinuationToolFact[] {
+  const calls = new Map<string, { readonly name: string; readonly target: string | undefined }>()
+  const facts: DecisionContinuationToolFact[] = []
+  for (const event of events) {
+    if (event.type === 'tool/call') {
+      const paths = safeToolPaths(cwd, event.data.name, event.data.arguments)
+      calls.set(String(event.data.callId), { name: event.data.name, target: paths[0] })
+      continue
+    }
+    if (event.type !== 'tool/result') continue
+    const call = calls.get(String(event.data.message.toolCallId))
+    const text = event.data.message.content
+      .flatMap(block => block.type === 'text' ? [block.text] : []).join('').trim()
+    const bounded = boundHandoffText(text, CONTINUATION_RESULT_CHARS)
+    facts.push({
+      name: call?.name ?? 'unknown',
+      ...call?.target === undefined ? {} : { target: call.target },
+      status: event.data.message.isError === true ? 'failed' : 'completed',
+      result: bounded.text,
+      truncated: bounded.truncated,
+    })
+  }
+  return facts.slice(-CONTINUATION_TOOL_LIMIT)
+}
+
+/**
+ * Count the child's tool calls that never received a result. An unsettled call
+ * is a scheduling fault the parent must see; it never justifies restoring files.
+ * @param events - child Session events recorded while the segment ran.
+ * @returns the number of calls without a recorded result.
+ */
+function unsettledCallCount(events: readonly SessionEvent[]): number {
+  const calls = new Set<string>()
+  const results = new Set<string>()
+  for (const event of events) {
+    if (event.type === 'tool/call') calls.add(String(event.data.callId))
+    else if (event.type === 'tool/result') results.add(String(event.data.message.toolCallId))
+  }
+  let unsettled = 0
+  for (const call of calls) if (!results.has(call)) unsettled += 1
+  return unsettled
+}
+
+/**
  * Build the step message that asks for the reserved final report. It carries
  * the real remaining numbers, the required report fields, and the fact that the
  * tools are gone; it is injected at the next step boundary, so the child's own
@@ -1559,9 +1850,84 @@ function wrapUpLine(wrapUp: DecisionSegmentWrapUp | undefined): string {
 /** Render what the handoff actually carried. */
 function contextLine(context: DecisionSegmentSettlement['context']): string | undefined {
   if (context === undefined) return undefined
+  const conversation = context.conversationIncluded === undefined
+    ? ''
+    : `；父对话 ${String(context.conversationIncluded)} 条`
   return `交接上下文：${String(context.chars)}/${String(context.limitChars)} 字符；父模型工具结果 `
     + `${String(context.toolsIncluded)}/${String(context.toolsAvailable)} 条；前段 cheap 交付 `
-    + `${String(context.priorIncluded)} 条${context.truncated ? '；已标记截断' : '；未截断'}`
+    + `${String(context.priorIncluded)} 条${conversation}${context.truncated ? '；已标记截断' : '；未截断'}`
+}
+
+/** Name where the executor's text came from, without upgrading it to a fact. */
+function answerSourceLabel(source: DecisionSegmentDelivery['answerSource']): string {
+  switch (source) {
+    case 'final':
+      return '执行者最终答复'
+    case 'wrap-up':
+      return '执行者收尾答复'
+    case 'last-message':
+      return '最后可见文本，并非最终结论'
+    case 'none':
+      return '无'
+  }
+}
+
+/**
+ * Model-facing hand-back of one shared-workspace continuation.
+ *
+ * Only recorded facts are stated: the stop the host applied, the changed paths,
+ * the measured diff, the child's tool calls with bounded results, the delivered
+ * text labeled as the executor's own statement, and whether the child was
+ * quiesced. No outcome is classified and no quality is claimed.
+ */
+function continuationMessage(settlement: DecisionSegmentSettlement): string {
+  const continuation = settlement.continuation
+  const files = settlement.files.length === 0 ? '<无>' : settlement.files.join(', ')
+  const stat = continuation?.diffStat === undefined
+    ? ''
+    : `（+${String(continuation.diffStat.insertions)} / −${String(continuation.diffStat.deletions)} 行）`
+  const patch = continuation?.patchPath === undefined
+    ? []
+    : [`差异补丁（审计与恢复用）：${continuation.patchPath}`]
+  const facts = continuation?.tools ?? []
+  const tools = facts.length === 0
+    ? ['工具调用与实际结果：无']
+    : [
+      `工具调用与实际结果（来自 cheap 子会话，最近 ${String(facts.length)} 条；结果为有界原文）：`,
+      ...facts.flatMap((fact) => {
+        const target = fact.target === undefined ? '' : ` ${fact.target}`
+        const head = `- ${fact.name}${target} → ${fact.status}${fact.truncated ? '（结果已截断）' : ''}`
+        const body = fact.result === ''
+          ? []
+          : fact.result.split('\n').slice(0, 12).map(line => `  ${line}`)
+        return [head, ...body]
+      }),
+    ]
+  const unsettled = continuation === undefined || continuation.unsettledCalls === 0
+    ? []
+    : [`未结算工具调用：${String(continuation.unsettledCalls)} 个（按调度故障记录，宿主未回滚现场）`]
+  const quiesced = continuation?.quiesced === false
+    ? ['在途写入：未能确认子会话已经停止；继续前请先核对上述文件']
+    : ['在途写入：子会话已停止，父模型在它之后恢复']
+  const answer = settlement.delivery.answer === ''
+    ? ['执行者没有留下最终答复。']
+    : [
+      `执行者陈述（原文，未经验证；来源：${answerSourceLabel(settlement.delivery.answerSource)}）：`,
+      settlement.delivery.answer,
+      ...settlement.delivery.answerTruncated ? ['（已确定性截断并标记）'] : [],
+    ]
+  return [
+    '执行者交回（cheap 段；宿主只记录事实，不判定正确性）',
+    stopLine(settlement.stop),
+    `改动文件：${files}${stat}`,
+    ...patch,
+    ...tools,
+    '检查：由执行者在子会话中自行运行，真实结果见上方工具调用；宿主没有另行运行验收命令。',
+    ...unsettled,
+    ...quiesced,
+    ...answer,
+    '现场已保留，包括未完成、未通过或未经核对的修改。需要时读取上述文件的实际 diff，再决定保留、修改、撤销或继续。',
+  ].join('\n')
 }
 
 /**
@@ -1628,6 +1994,8 @@ function settlementMessage(settlement: DecisionSegmentSettlement): string {
         ...facts,
         '不要信任这段现场；现在由你自己完成这段工作。',
       ].join('\n') + artifact
+    case 'continued_workspace':
+      return continuationMessage(settlement)
   }
 }
 
@@ -1643,7 +2011,12 @@ function writeSegmentArtifact(args: {
   readonly record: Readonly<Record<string, unknown>>
   /** Exact execution context delivered to the child, when one was built. */
   readonly context?: { readonly text: string; readonly stats: HandoffStats } | undefined
-}): { readonly dir: string; readonly patchSha256?: string } {
+}): {
+  readonly dir: string
+  readonly patchSha256?: string
+  readonly patchPath?: string
+  readonly diffStat?: { readonly files: number; readonly insertions: number; readonly deletions: number }
+} {
   const dir = join(args.artifactDir, args.runId)
   try {
     mkdirSync(dir, { recursive: true })
@@ -1661,11 +2034,14 @@ function writeSegmentArtifact(args: {
       if (change.after !== undefined) writeTreeFile(dir, 'after', change.path, change.after.content)
     }
     const sha256: string[] = []
+    let patchPath: string | undefined
+    let diffStat: { files: number; insertions: number; deletions: number } | undefined
     if (args.changes.length > 0) {
       const patch = buildNoIndexPatch(dir)
-      const patchPath = join(dir, 'patch.diff')
+      patchPath = join(dir, 'patch.diff')
       writeFileSync(patchPath, patch)
       sha256.push(`${createHash('sha256').update(patch).digest('hex')}  patch.diff`)
+      diffStat = measureDiff(dir, args.changes.length)
     }
     writeFileSync(join(dir, 'child-events.jsonl'), args.events.map(event => JSON.stringify(event)).join('\n'), 'utf8')
     writeFileSync(join(dir, 'settlement.json'), `${JSON.stringify(args.record, null, 2)}\n`, 'utf8')
@@ -1679,6 +2055,8 @@ function writeSegmentArtifact(args: {
     return {
       dir,
       ...patchSha256 === undefined ? {} : { patchSha256 },
+      ...patchPath === undefined ? {} : { patchPath },
+      ...diffStat === undefined ? {} : { diffStat },
     }
   } catch {
     // An artifact failure must not change the settlement the parent sees.
@@ -1713,6 +2091,32 @@ function buildNoIndexPatch(dir: string): string {
     .replace(/b\/after\//gu, 'b/')
     .replace(/a\/after\//gu, 'a/')
     .replace(/b\/before\//gu, 'b/')
+}
+
+/**
+ * Measure the retained change with the same before/after trees that produced
+ * the patch, without touching the workspace index. A binary file contributes its
+ * path but no line counts; an unmeasurable run returns undefined instead of an
+ * invented number.
+ */
+function measureDiff(
+  dir: string,
+  files: number,
+): { readonly files: number; readonly insertions: number; readonly deletions: number } | undefined {
+  const proc = spawnSync('git', [
+    '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+    'diff', '--no-index', '--numstat', 'before', 'after',
+  ], { cwd: dir, maxBuffer: 16 * 1024 * 1024 })
+  if (proc.status !== 0 && proc.status !== 1) return undefined
+  let insertions = 0
+  let deletions = 0
+  for (const line of proc.stdout.toString('utf8').split('\n')) {
+    const match = /^(\d+)\t(\d+)\t/u.exec(line)
+    if (match === null) continue
+    insertions += Number(match[1])
+    deletions += Number(match[2])
+  }
+  return { files, insertions, deletions }
 }
 
 function selectionOf(candidate: DecisionCandidateConfig): ModelSelection {

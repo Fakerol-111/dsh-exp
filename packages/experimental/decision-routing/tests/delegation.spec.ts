@@ -16,11 +16,14 @@ const intent = 'Work intent: goal update the parser; scope src/parser.ts; expect
 
 function config(overrides: Partial<ResolvedDelegationConfig> = {}): ResolvedDelegationConfig {
   return {
-    mode: 'apply', provider: 'spawn', maxPerTask: 1, offerAfterToolBatches: 1,
+    mode: 'apply', continuation: 'legacy', provider: 'spawn', maxPerTask: 1, offerAfterToolBatches: 1,
     timeoutMs: 60_000, acceptanceTimeoutMs: 10_000,
     budget: { maxRequests: 24, maxTokens: 600_000, maxRequestsPerTask: 60, maxTokensPerTask: 1_200_000 },
     wrapUp: { reserveRequests: 1, reserveTokens: 60_000, reserveMs: 60_000 },
-    handoff: { maxChars: 16_000, perToolChars: 1_500, maxTools: 12, perAnswerChars: 2_000 },
+    handoff: {
+      maxChars: 16_000, perToolChars: 1_500, maxTools: 12, perAnswerChars: 2_000,
+      maxConversation: 8, perConversationChars: 4_000,
+    },
     candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     artifactDir: undefined, auditPath: undefined, ...overrides,
   }

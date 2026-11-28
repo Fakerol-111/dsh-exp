@@ -15,6 +15,16 @@ import type { DecisionTelemetryRecord } from '@deepseek-ai/dsh-token-meter'
 /** Global switch for whether Decision results change the request. */
 export type DecisionMode = 'off' | 'shadow' | 'apply'
 
+/**
+ * How one cheap execution is settled.
+ *
+ * `legacy` reserves a final-report request, hides the tools, classifies the
+ * result, and restores the segment start on an unsafe outcome. `shared_workspace`
+ * keeps whatever the executor left, runs no acceptance gate, reserves no report
+ * request, and hands the workspace back as recorded facts.
+ */
+export type DecisionContinuationMode = 'legacy' | 'shared_workspace'
+
 /** One allowed execution model. `effort` is the configured target effort, never inherited from another route. */
 export interface DecisionCandidateConfig {
   /** Opaque option key submitted in the native route question; must be unique and must not be `current`. */
@@ -65,6 +75,12 @@ export type DecisionSuggestion =
 export interface DecisionDelegationConfig {
   /** Whether delegation suggestions are reported or executed. */
   readonly mode: DecisionMode
+  /**
+   * How an executed segment is settled and what the parent receives; defaults
+   * to `legacy`. `shared_workspace` keeps the workspace the executor left and
+   * performs no quality gate.
+   */
+  readonly continuation?: DecisionContinuationMode
   /** Registered subagent provider name. */
   readonly provider: string
   /** Delegations allowed per task run; defaults to unlimited. */
@@ -348,6 +364,10 @@ export interface DecisionHandoffConfig {
   readonly maxTools?: number
   /** Character budget for one earlier cheap answer; defaults to 2000. */
   readonly perAnswerChars?: number
+  /** Most parent conversation entries the handoff carries; defaults to 8. */
+  readonly maxConversation?: number
+  /** Character budget for one parent conversation entry; defaults to 4000. */
+  readonly perConversationChars?: number
 }
 
 /** One work segment the parent explicitly asks the host to route. */
@@ -379,6 +399,7 @@ export type DecisionSegmentSettlementKind =
   | 'read_only_completed'
   | 'no_change'
   | 'unsafe_or_unknown'
+  | 'continued_workspace'
 
 /** Why the executor stopped, as one of the four objective outcome classes. */
 export type DecisionSegmentStopClass = 'completed' | 'budget' | 'timeout' | 'cancelled' | 'error'
@@ -452,10 +473,44 @@ export interface DecisionSegmentContext {
   readonly toolsOmitted: number
   /** Earlier cheap deliveries delivered. */
   readonly priorIncluded: number
+  /** Parent conversation entries delivered; absent when none were carried. */
+  readonly conversationIncluded?: number
   /** Whether a delivered value was shortened and marked. */
   readonly truncated: boolean
   /** SHA256 of the delivered text. */
   readonly digest: string
+}
+
+/** One child tool call and its recorded result, as host-observed evidence. */
+export interface DecisionContinuationToolFact {
+  /** Registered tool name. */
+  readonly name: string
+  /** Repository-relative path or bounded command the call targeted, when it named one. */
+  readonly target?: string
+  /** Whether the call's result carried an error. */
+  readonly status: 'completed' | 'failed'
+  /** Bounded text the child's result carried; the empty string means it carried none. */
+  readonly result: string
+  /** Whether `result` omits part of the source text. */
+  readonly truncated: boolean
+}
+
+/**
+ * Facts one shared-workspace continuation settles. Every field is something the
+ * host observed; none of them decides whether the work is correct, complete, or
+ * worth keeping.
+ */
+export interface DecisionContinuation {
+  /** Lines added and removed by the retained workspace change, when the host could measure them. */
+  readonly diffStat?: { readonly files: number; readonly insertions: number; readonly deletions: number }
+  /** Most recent child tool calls with their bounded results, oldest first. */
+  readonly tools: readonly DecisionContinuationToolFact[]
+  /** Tool calls the child recorded without a result. */
+  readonly unsettledCalls: number
+  /** Whether the child was disposed and quiescent before the parent resumed. */
+  readonly quiesced: boolean
+  /** Exported patch carrying the retained change, when one was written. */
+  readonly patchPath?: string
 }
 
 /** What the host observed after one delegated executor stopped. */
@@ -488,6 +543,8 @@ export interface DecisionSegmentSettlement {
   readonly durationMs: number
   /** Whether the host restored the segment-start file contents. */
   readonly rolledBack: boolean
+  /** Facts a shared-workspace continuation settles; absent for the legacy settlement. */
+  readonly continuation?: DecisionContinuation
   /** Usage of the work phase and of the reserved wrap-up phase, reported separately. */
   readonly phases?: { readonly work: DecisionSegmentPhaseUsage; readonly wrapUp: DecisionSegmentPhaseUsage }
   /** Whether the reserved final report ran and completed. */
