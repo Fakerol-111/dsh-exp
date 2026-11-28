@@ -89,16 +89,23 @@ afterEach(async () => {
   activeDir = undefined
 })
 
-/** Stream one assistant message: leading text plus optional tool calls. */
+/** Stream one assistant message: a leading text or reasoning block plus optional tool calls. */
 function messageChunks(
   text: string,
   calls: readonly { id: string; name: string; args: object }[] = [],
+  lead: 'text' | 'reasoning' = 'text',
 ): StreamChunk[] {
-  const chunks: StreamChunk[] = [
-    { type: 'block-start', index: 0, blockType: 'text' },
-    ...Array.from(text, (char): StreamChunk => ({ type: 'text-delta', index: 0, text: char })),
-    { type: 'block-end', index: 0, block: { type: 'text', text } },
-  ]
+  const chunks: StreamChunk[] = lead === 'text'
+    ? [
+      { type: 'block-start', index: 0, blockType: 'text' },
+      ...Array.from(text, (char): StreamChunk => ({ type: 'text-delta', index: 0, text: char })),
+      { type: 'block-end', index: 0, block: { type: 'text', text } },
+    ]
+    : [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+      ...Array.from(text, (char): StreamChunk => ({ type: 'reasoning-delta', index: 0, text: char })),
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text } },
+    ]
   calls.forEach((call, position) => {
     const index = position + 1
     const callId = brandString<ToolCallId>(call.id)
@@ -653,6 +660,30 @@ describe('host-triggered execution routing', () => {
     expect(harness.ran).toEqual(['write'])
     expect(harness.executionAudit.find(line => line['kind'] === 'execution/suppressed'))
       .toMatchObject({ reason: 'insufficient_evidence:no_objective' })
+  })
+
+  it('takes the goal from a reasoning-only parent turn and asks the Decision before dispatch', async () => {
+    const harness = await setup({
+      script: [
+        // A reasoning-only turn: the model never writes visible prose, so the goal
+        // can only come from its own reasoning statement.
+        () => messageChunks('Update notes.txt so the child result is recorded.', [
+          { id: 'call-1', name: 'write', args: { file_path: 'notes.txt', content: 'parent' } },
+        ], 'reasoning'),
+        () => messageChunks('continued'),
+      ],
+      respond: () => labelReply('strong'),
+    })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    expect(harness.server.requests).toHaveLength(1)
+    const state = harness.nativeAudit[0]?.['state'] as Record<string, unknown>
+    expect(state['objective']).toBe('Update notes.txt so the child result is recorded.')
+    expect(state['objectiveSource']).toBe('assistant_reasoning')
+    expect(harness.ran).toEqual(['write'])
+    expect(harness.executionAudit.find(line => line['kind'] === 'execution/strong'))
+      .toMatchObject({ trigger: 'host', label: 'strong', action: 'parent' })
   })
 
   it('asks once for two writes declared in the same batch', async () => {

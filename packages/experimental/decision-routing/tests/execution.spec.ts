@@ -104,6 +104,7 @@ function signalsFor(overrides: Partial<SessionSignals> = {}): SessionSignals {
     plan: [],
     planStep: 0,
     lastAssistant: '',
+    lastReasoning: '',
     claimStep: 0,
     lastTestOutcome: undefined,
     lastError: undefined,
@@ -466,6 +467,61 @@ describe('evidence collection', () => {
       identities: [],
     })
     expect(collected).toEqual({ kind: 'insufficient', reason: 'no_objective' })
+  })
+
+  it('takes the goal from the parent reasoning when it writes no visible text', async () => {
+    const session = await newSession()
+    const collected = collectExecutionEvidence({
+      session,
+      signals: signalsFor({ lastReasoning: 'Make pending body reads reject with an AbortError on shutdown.' }),
+      pending: evidenceFor().pending,
+      observationBytes: 512,
+      remainingSegments: 1,
+      remainingDecisions: 1,
+      identities: [],
+    })
+    if (collected.kind !== 'ready') throw new Error('expected evidence')
+    expect(collected.evidence.objective).toBe('Make pending body reads reject with an AbortError on shutdown.')
+    expect(collected.evidence.objectiveSource).toBe('assistant_reasoning')
+  })
+
+  it('prefers visible text over reasoning for the goal', async () => {
+    const session = await newSession()
+    const collected = collectExecutionEvidence({
+      session,
+      signals: signalsFor({
+        lastAssistant: 'Fix the shutdown race in Response.',
+        lastReasoning: 'An earlier plan that the visible answer replaced.',
+      }),
+      pending: evidenceFor().pending,
+      observationBytes: 512,
+      remainingSegments: 1,
+      remainingDecisions: 1,
+      identities: [],
+    })
+    if (collected.kind !== 'ready') throw new Error('expected evidence')
+    expect(collected.evidence.objective).toBe('Fix the shutdown race in Response.')
+    expect(collected.evidence.objectiveSource).toBe('assistant_statement')
+  })
+
+  it('prefers an in-progress plan item over visible text and reasoning', async () => {
+    const session = await newSession()
+    const collected = collectExecutionEvidence({
+      session,
+      signals: signalsFor({
+        lastAssistant: 'Fix the shutdown race in Response.',
+        lastReasoning: 'An earlier plan that the visible answer replaced.',
+        plan: [{ content: 'Make formData() abort', status: 'in_progress' }],
+      }),
+      pending: evidenceFor().pending,
+      observationBytes: 512,
+      remainingSegments: 1,
+      remainingDecisions: 1,
+      identities: [],
+    })
+    if (collected.kind !== 'ready') throw new Error('expected evidence')
+    expect(collected.evidence.objective).toBe('Make formData() abort')
+    expect(collected.evidence.objectiveSource).toBe('todo_plan')
   })
 
   it('keeps the newest user text as the task and the other user text as requirements', async () => {

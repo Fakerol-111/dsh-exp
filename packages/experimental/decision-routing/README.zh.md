@@ -94,7 +94,7 @@ execution:
 
 外层策略必须同时设置 `enabled: true`、非 `off` 的全局 `mode`、`stages.taskStart: false`、`stages.agentLoop: false`、`effortSelection: off`、`modelSwitch: off`、恰好一个 `delegation` 候选，以及 `maxStateBytes` 和 `maxToolSummaryBytes`。冲突在加载时直接失败，而不是静默跳过某个已配置的阶段；同时不再挂载父 Agent 的 `request_delegation` 工具，因此同一段工作不会被路由两次。
 
-宿主在 `tools/pre-execute` 监听器中提问：此时父 Agent 的 `tool/call` 已落盘，任何工具体都尚未执行。只有同时满足以下条件的写调用才会触发：能给出仓库路径、完整参数不超过 `maxToolSummaryBytes`、目标在父 Agent 可见的计划或助手文本中有陈述、且同一批次中没有更早的写调用。判断因此发生在工作执行之前，父 Agent 无法开启、跳过或重复它。
+宿主在 `tools/pre-execute` 监听器中提问：此时父 Agent 的 `tool/call` 已落盘，任何工具体都尚未执行。只有同时满足以下条件的写调用才会触发：能给出仓库路径、完整参数不超过 `maxToolSummaryBytes`、目标在父 Agent 的进行中计划项、可见助手文本或（不写可见正文时的）最近一段推理块中有陈述、且同一批次中没有更早的写调用。判断因此发生在工作执行之前，父 Agent 无法开启、跳过或重复它。
 
 - `strong` 保留原待执行调用，父 Agent 的操作按原语义执行。
 - `cheap` 以宿主结算拒绝该调用：父操作不会被派发，也不会伪造成功。配置的执行者在共享工作区完成这段工作，父请求挂起；父 Agent 随后在同一个 Agent、同一个 Session 中恢复，只收到一条结算结果和文件已过期的提醒。

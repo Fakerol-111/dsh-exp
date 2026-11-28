@@ -53,6 +53,12 @@ export interface SessionSignals {
   /** Step whose tool batch last wrote the plan; 0 when no plan was written. */
   planStep: number
   lastAssistant: string
+  /**
+   * Newest assistant reasoning text, bounded. The execution trigger reads it only
+   * when the parent states no visible goal and keeps no in-progress plan, because
+   * a reasoning-only turn is the parent's own statement of what it is doing.
+   */
+  lastReasoning: string
   /** Step whose assistant text last replaced the claim; 0 when none exists. */
   claimStep: number
   lastTestOutcome: ToolOutcome | undefined
@@ -95,6 +101,7 @@ function emptySignals(): SessionSignals {
     plan: [],
     planStep: 0,
     lastAssistant: '',
+    lastReasoning: '',
     claimStep: 0,
     lastTestOutcome: undefined,
     lastError: undefined,
@@ -273,6 +280,7 @@ export class SessionSignalTracker {
         signals.plan = []
         signals.planStep = 0
         signals.lastAssistant = ''
+        signals.lastReasoning = ''
         signals.claimStep = 0
         this.calls.set(session, new Map())
         return
@@ -285,6 +293,11 @@ export class SessionSignalTracker {
           signals.lastAssistant = text.slice(0, 480)
           signals.claimStep = signals.step
         }
+        const reasoning = event.data.message.content
+          .flatMap(block => block.type === 'reasoning' ? [block.text] : [])
+          .join('\n')
+          .trim()
+        if (reasoning !== '') signals.lastReasoning = reasoning.slice(0, 480)
         return
       }
       case 'tool/call':

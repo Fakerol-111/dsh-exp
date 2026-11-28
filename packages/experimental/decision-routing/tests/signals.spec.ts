@@ -104,6 +104,24 @@ describe('SessionSignalTracker', () => {
     expect(tracker.of(s).lastAssistant).toBe('Root cause is in parseDuration.')
   })
 
+  it('keeps the newest reasoning of a parent that writes no visible text', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    tracker.observe(s, event('assistant/message', {
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: 'Pending body reads must reject with AbortError.' },
+          { type: 'tool-call', id: 'c1', name: 'edit', arguments: '{}' },
+        ],
+      },
+    } as never))
+    expect(tracker.of(s).lastReasoning).toBe('Pending body reads must reject with AbortError.')
+    expect(tracker.of(s).lastAssistant).toBe('')
+    tracker.observe(s, event('turn/start', { turn: 2 }))
+    expect(tracker.of(s).lastReasoning).toBe('')
+  })
+
   it('tracks the step that last wrote the plan and the assistant claim', () => {
     const tracker = new SessionSignalTracker()
     const s = session()

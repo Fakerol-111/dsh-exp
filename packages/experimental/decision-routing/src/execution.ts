@@ -83,7 +83,7 @@ export interface ExecutionEvidence {
   /** Current behavior goal, taken from the parent's own visible text or plan. */
   readonly objective: string
   /** Which parent-visible source stated the objective. */
-  readonly objectiveSource: 'todo_plan' | 'assistant_statement'
+  readonly objectiveSource: 'todo_plan' | 'assistant_statement' | 'assistant_reasoning'
   /** Relevant user requirements beyond the task text itself. */
   readonly requirements: readonly string[]
   /** Observed code facts with their sources, newest last. */
@@ -336,7 +336,8 @@ function boundedObservations(
 
 /**
  * Collect one work segment from facts the host already observed: the parent's
- * own visible goal statement or plan, user requirements beyond the task, recent
+ * own goal statement, its in-progress plan item, or — when it writes no visible
+ * prose — its latest reasoning, plus user requirements beyond the task, recent
  * tool outcomes with their sources, the paths already read or changed, the
  * pending call's scope, and the acceptance entry when the parent declared one.
  * @param input - Session, tracked facts, pending call, and remaining budgets.
@@ -345,8 +346,17 @@ function boundedObservations(
 export function collectExecutionEvidence(input: ExecutionEvidenceInput): ExecutionEvidenceResult {
   const { session, signals, pending } = input
   const planItem = signals.plan.find(item => item.status === 'in_progress')
-  const objective = planItem === undefined ? signals.lastAssistant.trim() : planItem.content.trim()
+  const stated = signals.lastAssistant.trim()
+  // A reasoning-only turn states the goal in the parent's own words; a parent that
+  // writes no visible prose still says what it is doing, and without this the
+  // trigger would never fire for such a model.
+  const objective = planItem !== undefined
+    ? planItem.content.trim()
+    : stated !== '' ? stated : signals.lastReasoning.trim()
   if (objective === '') return { kind: 'insufficient', reason: 'no_objective' }
+  const objectiveSource: ExecutionEvidence['objectiveSource'] = planItem !== undefined
+    ? 'todo_plan'
+    : stated !== '' ? 'assistant_statement' : 'assistant_reasoning'
   const task = currentTask(session, [])
   const requirement = latestUserRequirement(session, task)
   const outcomes = signals.batches.flatMap(batch => batch.outcomes).slice(-RECENT_OBSERVATIONS)
@@ -384,7 +394,7 @@ export function collectExecutionEvidence(input: ExecutionEvidenceInput): Executi
     evidence: {
       task,
       objective,
-      objectiveSource: planItem === undefined ? 'assistant_statement' : 'todo_plan',
+      objectiveSource,
       requirements: requirement === undefined ? [] : [requirement],
       observations,
       dependencies,
