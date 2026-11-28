@@ -65,6 +65,19 @@ kind: "package-bundle"
       offerAfterToolBatches: 1
       timeoutMs: 300000
       acceptanceTimeoutMs: 120000
+      maxRequests: 24
+      maxTokens: 600000
+      maxRequestsPerTask: 60
+      maxTokensPerTask: 1200000
+      wrapUp:
+        reserveRequests: 1
+        reserveTokens: 60000
+        reserveMs: 60000
+      handoff:
+        maxChars: 16000
+        perToolChars: 1500
+        maxTools: 12
+        perAnswerChars: 2000
       candidates:
         - id: small
           provider: deepseek-official
@@ -91,8 +104,6 @@ execution:
   auditPath: .artifacts/decision-routing/execution.jsonl
 ```
 
-`labels` 的两个字段默认为上面这段英文说明，可按部署改成任意自然语言，但不得写出配置的执行者身份。默认 `strong` 说明为“较适合复杂推理、跨模块设计和不确定工作，执行成本较高”，默认 `cheap` 说明为“执行成本较低，较适合目标明确、上下文充分、范围受控的工作”。
-
 外层策略必须同时设置 `enabled: true`、非 `off` 的全局 `mode`、`stages.taskStart: false`、`stages.agentLoop: false`、`effortSelection: off`、`modelSwitch: off`、恰好一个 `delegation` 候选，以及 `maxStateBytes` 和 `maxToolSummaryBytes`。冲突在加载时直接失败，而不是静默跳过某个已配置的阶段；同时不再挂载父 Agent 的 `request_delegation` 工具，因此同一段工作不会被路由两次。
 
 宿主只挂载一个触发监听器。使用 `pre_generation` 时，宿主在 `agent/pre-step` 监听器中提问：上一批工具已经结算，而该步骤的工具、提示词与请求都还没有确定，此时父 Agent 为该步骤将要生成的内容尚不存在，因此 `cheap` 回答会在当前任务状态上运行执行者，然后把一条结算作为该步骤自己的消息交回。使用 `tool_batch` 时，宿主在 `tools/pre-execute` 监听器中提问：此时父 Agent 的 `tool/call` 已落盘，被判断批次中的任何工具体都尚未派发。两个边界绝不会对同一步骤同时提问。
@@ -101,10 +112,35 @@ execution:
 
 - `strong` 保留该步骤：父 Agent 按原样生成并执行自己的工作。
 - `cheap` 挂起父 Agent，在共享工作区中于当前任务状态上运行配置的执行者。在生成边界上，该步骤不发送任何父请求，执行者的结算就是该步骤唯一的新增输入，父 Agent 在同一个 Agent、同一个 Session 中恢复。在工具边界上，该批次不派发任何调用，结算回答每个调用，因此不会伪造任何成功。
-- 只有客观执行约束会抑制判断：路由未启用或缺失、当前是委派子 Session、配置的每任务判断预算、配置的冷却、在已经判断过的边界上重复投递，以及已耗尽的工作段预算和已耗尽的任务 run 执行者账本。预算耗尽属于资源限制，不是 `strong` 回答：宿主单独记录它，不再提出一个它无法落实答案的问题。后续步骤中的相同证据属于新的边界，会重新判断。
+- 执行者不会重新开始调查。它的任务包携带一份从父 Session 构造的确定性交接：原始任务与宿主约束、父 Agent 自己最近的推理与助手文本、本次任务 run 已执行的上下文，以及更早工作段交付的回答。见[执行上下文交接](#execution-context-handoff)。
+- 执行者的限额已经包含它的最终报告。达到工作额度时，会在当前工具批次结算之后结束工作阶段，隐藏所有工具，并依据子 Agent 自己的历史只向它索取一次有界报告。见[预算收尾](#budget-wrap-up)。
+- 只有客观执行约束会抑制判断：路由未启用或缺失、当前是委派子 Session、配置的每任务判断预算、配置的冷却、在已经判断过的边界上重复投递、已耗尽的工作段预算，以及在报告预留之外已无法再承担一次工作请求的任务 run 账本。预算耗尽属于资源限制，不是 `strong` 回答：宿主单独记录它，不再提出一个它无法落实答案的问题。后续步骤中的相同证据属于新的边界，会重新判断。
 - 任何失败、超时、格式错误的回答、未知标签或无法启动的 cheap 执行，都让父 Agent 继续自己的工作；审计记录会把这类故障与有效的 `strong` 回答区分开。无法落实的 `cheap` 回答会在记录中保留其标签，不会被改写成 `strong`。
 
-Decision 永远看不到 provider、model、effort 或凭据。它的 state 恰好包含 `current_executor`（`strong` 或 `cheap`）、`recent_reasoning`（最近一次已完成父响应自身的推理文本；该响应没有则用 `null`；超限时保留首尾、用一条标明展示了多少字符的标记做确定性截断），以及 `tools.recent` / `tools.pending`。每个工具条目只包含工具名、声明的目标路径（单路径用 `path`，多路径用 `paths`，没有则省略）、工具自己声明的结构化子命令，以及状态（`completed`、`failed` 或 `pending`）。参数、补丁、文件正文、shell 脚本、命令文本、callId、摘要、工具结果、任务包、目标、范围、验收入口、预算和宿主判断都不会序列化。固定问题与动态 state 分开，询问应由哪个执行者在保持质量的前提下以更低总成本完成下一段工作；它不偏向任一标签，也声明没有任何测量。推理或路径中出现的已知 provider、model、候选标识替换为 `[executor]`；标签到真实执行者的映射只存在于宿主审计中。两类独立记录通过同一个 `decisionId` 关联：原生审计保存匿名请求、原生回答与映射后的标签；执行审计保存边界、state 摘要、动作、故障、真实父与执行者身份、子 Session、结算类型与停止原因、交付回答的大小、已结算的工具事实以及验收结果。
+Decision 永远看不到 provider、model、effort 或凭据。它的 state 恰好包含 `current_executor`（`strong` 或 `cheap`）、`recent_reasoning`（最近一次已完成父响应自身的推理文本；该响应没有则用 `null`；超限时保留首尾、用一条标明展示了多少字符的标记做确定性截断），以及 `tools.recent` / `tools.pending`。每个工具条目只包含工具名、声明的目标路径（单路径用 `path`，多路径用 `paths`，没有则省略）、工具自己声明的结构化子命令，以及状态（`completed`、`failed` 或 `pending`）。参数、补丁、文件正文、shell 脚本、命令文本、callId、摘要、工具结果、任务包、目标、范围、验收入口、预算和宿主判断都不会序列化。固定问题与动态 state 分开，询问应由哪个执行者在保持质量的前提下以更低总成本完成下一段工作；它不偏向任一标签，也声明没有任何测量。推理或路径中出现的已知 provider、model、候选标识替换为 `[executor]`；标签到真实执行者的映射只存在于宿主审计中。两类独立记录通过同一个 `decisionId` 关联：原生审计保存匿名请求、原生回答与映射后的标签；执行审计保存边界、state 摘要、动作、故障、真实父与执行者身份、子 Session、结算类型与停止原因、交付回答的大小与来源、已结算的工具事实、验收结果、交接统计，以及工作与报告用量的拆分。
+
+<a id="execution-context-handoff"></a>
+### 执行上下文交接
+
+Decision 的 state 保持最小，执行者的输入则不然。在 cheap 工作段启动之前，宿主从已经记录的内容中构造一份有界交接，不为生成摘要调用任何模型：
+
+- 原始任务与宿主约束、父 Agent 最近一次已完成的推理，以及它最新的助手文本；
+- 父 Agent 在本次任务 run 中已结算的工具结果，从新到旧排列，并带上该调用的工具名、仓库相对路径，以及声明的行范围或有界命令；
+- 更早的 cheap 工作段交付的回答，包含每个工作段的结算类型、停止类别与改动文件；
+- 工作区中已经改动的路径。
+
+选取是确定性的，并受 `handoff.maxChars` 约束：完全相同的 (tool, target, text) 结果只保留最新一次出现，同一个目标最多贡献两次读取，最多携带 `maxTools` 条结果，任何超过 `perToolChars` 的正文都会在首尾截短，并用一条标明原始大小与展示大小的标记说明，头部还会说明省略了多少条结果。更早的回答受 `perAnswerChars` 约束，只携带最新两条。每个条目都保留工具名与目标，因此某个值绝不会被呈现为父 Agent 自己的消息，也不会被呈现为宿主推断出的结论。完整文本及其统计写入工作段产物中的 `context.md` 与 `context.json`，结算则报告交付的大小、条目数量，以及是否有内容被截断。
+
+因此，一个只读的早期工作段会把交付的回答贡献给下一个工作段，父 Agent 自己的读取、搜索与命令输出以内容形式携带，而不是作为一串文件名。交接不会从其它 provider 的 replay state、签名或原生响应结构中复制任何内容：它是用 Session 自身记录构造的纯文本。
+
+<a id="budget-wrap-up"></a>
+### 预算收尾
+
+配置的限制是被拆分的，绝不会被延长。`wrapUp.reserveRequests`（默认 1）属于 `maxRequests` 与 `maxRequestsPerTask`；`reserveTokens` 与 `reserveMs` 属于 token 与墙钟限制。因此一个工作段最多有 `maxRequests - reserveRequests` 次工作请求；如果任务 run 的剩余预算无法在预留之外承担一次工作请求，宿主会拒绝启动该工作段。
+
+达到工作额度时——在当前步骤的工具批次结算之后，绝不会在调用进行中——宿主结束工作阶段，隐藏子 Agent 当前可见的所有工具，并向子 Agent 的下一步注入一次报告请求。该请求说明真正剩余的请求数、token 与秒数，只要求已核实的事实（路径、符号、行位置）、所做的改动、运行过的检查及其结果、仍未完成的事项，以及建议的下一步，并说明工具已经移除。报告就是本次 activation 的最终回答；已完成的报告以 `answerSource: 'wrap-up'` 交付。
+
+用户取消、轮次中止或宿主硬截止时间绝不会为了取得报告而延长：宿主会停止子 Agent，并结算它已有的事实。若没有收到最终回答，结算会把最后一段助手文本标记为没有最终结论的最后可见文本，空回答也不再声称调查已经交付。工作、报告与总用量分别记录；进行中的响应仍可能超出 token 限制，记录会说明超出量，而不会把限制呈现为硬性保证。
 
 <a id="work-intent-declaration"></a>
 ### 工作意图声明
@@ -122,9 +158,9 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 ### 委派规则
 
 - 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。
-- `mode` 控制是否执行：`shadow` 只记录建议；`apply` 运行选定的候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`maxRequests` / `maxTokens` 限制一个工作段，`maxRequestsPerTask` / `maxTokensPerTask` 限制一个任务 run 的所有工作段，`acceptanceTimeoutMs` 限制宿主验收时长。
+- `mode` 控制是否执行：`shadow` 只记录建议；`apply` 运行选定的候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`maxRequests` / `maxTokens` 限制一个工作段，`maxRequestsPerTask` / `maxTokensPerTask` 限制一个任务 run 的所有工作段，`wrapUp` 在这些限制内为最终报告预留额度，`handoff` 限制传给子 Agent 的执行上下文，`acceptanceTimeoutMs` 限制宿主验收时长。
 - 父 Agent 的请求会挂起，直到候选执行完成、宿主计算改动文件集并运行验收命令。小模型直接在父工作区工作，只收到意图、仓库路径、此前已改动路径和验收命令；它看不到父历史。
-- Agent Loop 委派只在验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次工作段修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。显式 `request_delegation` 工具与宿主执行触发把工作区实际留下了什么分项结算：执行者的停止原因（`completed`、`budget`、`timeout`、`cancelled` 或 `error`，加上具体原因）、文件变化、实际交付的最终答复与已结算工具调用，以及验收结果。`verified` 保留通过验收的范围内改动；`partial_unverified` 保留提前停止或检查未通过的范围内改动，让父 Agent 读取实际 diff 后决定保留、修复或撤销；`read_only_completed` 报告已完成的只读执行并交付其回答；`no_change` 报告没有留下文件改动且未完成的执行；`unsafe_or_unknown`（越界文件或未结算的工具调用）先归档再回滚。仅仅没有文件改动绝不意味着“没有进展”。请求与 token 预算在响应后停止子执行者，一条结算记录带上停止原因、交付的回答、工具证据、文件、检查结果、失败类型和产物路径。父 Agent 随后从这次交付恢复，关于改动文件的消息会提醒它此前读取的内容已陈旧。
+- Agent Loop 委派只在验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次工作段修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。显式 `request_delegation` 工具与宿主执行触发把工作区实际留下了什么分项结算：执行者的停止原因（`completed`、`budget`、`timeout`、`cancelled` 或 `error`，加上具体原因）、文件变化、交付的回答及其来源、已结算的工具调用及其目标、工作与报告用量的拆分，以及验收结果。`verified` 保留通过验收的范围内改动；`partial_unverified` 保留提前停止或检查未通过的范围内改动，让父 Agent 读取实际 diff 后决定保留、修复或撤销；`read_only_completed` 报告产生了真实结论的执行——包括预算削减后预留的收尾报告——并交付该结论；`no_change` 报告没有留下文件改动也没有产生最终结论的执行；`unsafe_or_unknown`（越界文件或未结算的工具调用）先归档再回滚。仅仅没有文件改动绝不意味着“没有进展”，自我报告也绝不算作验证。请求与 token 预算在响应后停止子执行者，一条结算记录带上停止原因、交付的回答及其来源、工具证据、文件、检查结果、交接统计、失败类型和产物路径。父 Agent 随后从这次交付恢复；产物树是审计附件，不是必读内容，关于改动文件的消息会提醒它此前读取的内容已陈旧。
 - 子 Agent 是由宿主持有的私有一次性执行。`list_agents` 不会显示它；`send_message` 和祖先中断操作会拒绝其 Session id。父 Agent 不会收到启动通知、句柄或子 Agent 身份，只会在请求恢复时看到唯一的完成消息。
 - 子 Session 标记为 `origin: 'subagent'`，插件不会在其中继续路由，因此委派深度为一层且不会递归。委派对当前步骤优先于原地换模，父 Agent 保持自己的模型。
 - `auditPath` 可写入 Decision id、执行 run id、候选、耗时、改动路径和验收结果，不暴露子 Agent 句柄。原生 `decision.auditPath` 记录会在原始 `intent` 回答旁写入 `mapped.intent`。
@@ -181,6 +217,8 @@ loop Decision 在上一批工具结果结算之后、父 Agent 的下一次模�
 
 已记录的手动选择（`agent.model.selectionSource() === 'manual'`）会关闭该步骤的 loop 查询：步骤保留用户锁定的 route 与档位，插件不发起原生调用也不记录。用户选择其他值或显式把锁定交还 automatic 都是用户操作，插件绝不写入。
 
+委派子 Session 不会被路由：`session.header.origin === 'subagent'` 使其保持基线，也不发起原生调用，因此该策略不会递归。父 Agent 的委派判断、候选模型、耗时、改动路径与验收结果写入可选的 JSONL 审计，以及父 Agent Decision 诊断中 `check: 'handoff'` 之下。宿主执行与验收结束后，父 Agent 只会看到一条 developer message。
+
 已应用的换模会把目标 selection 交回 loop，因此该步骤的工具解析、提示词组装、压缩目标检查、`prepareCall` 与 `request/header` 都来自目标。应用前，插件针对目标以及本步骤即将发送的请求逐项检查：建议命中已提交的同 Provider 候选、该任务 run 的配额与冷却尚未用尽、目标 `prepareCall` 成功且其绑定的代际声明了 `text`，并且当本步已领取输入或将要发送的历史携带未被卸载的图片时还须声明 `image`（已卸载图片在各 route 上都以占位文本发送，因此不构成约束）；目标声明了上下文窗口，且按目标 route 估算的实测历史、目标工具声明、已领取输入与 `reserveTokens` 之和仍在窗口内；目标工具集合覆盖当前 route 为本步骤激活的每个工具。能解析目标工具集合本身不等于能力证明；无法验证的条件会保留当前 route 并记录原因。整个预检共享该步骤 Decision 的总 deadline 与取消：超出 deadline 的等待记录 `timeout` 并按当前有效配置继续；调用方取消保留原始原因且该步骤不发送请求；两者之后才到达的结果会被释放，不会改写路由。所有预检结束后，插件会重新确认 Session 身份与手动选择修订：等待期间发生的改选优先，过期建议既不应用也不计入配额，而已上报的用量仍保留在记录中。换模使用目标配置的档位或适配器默认值，绝不继承原 route 的档位回答。插件预检中的 `prepareCall` 只是能力检查，并不证明实际请求可以准备：插件会让同一个 Decision deadline 在 hook 返回后继续存活，loop 通过 `agent/step-model-admission` 用它解析最终的 `agent/request` 配置并绑定已采纳的目标，仍在工具、提示词、`agent/pre-step`、`step/start`、输入提交或任何请求之前。admission 结束（准备完成、改选、取消、超时、失败或失效）时 loop 释放该 deadline；插件也会在 `step/start`、`turn/end` 与 Agent dispose 时清理它。admission 准备结束后，插件会重新读取 Session 身份与手动选择修订：手动改选会丢弃已准备的调用，按新 selection 重新生成 `agent/request`，并在同一预算下准备。若预算在 admission 期间到期，则回到当前有效的基线 route，并在 turn signal 下重新生成其配置，已过期的路由预算不会阻塞该步骤。若 admission 准备失败，loop 会向插件请求安全回退；插件只撤销自己应用的换模，回到基线 route，并把独立的档位回答保留在该 route 上，将 route 记为 `abstained` 且原因为 `target_prepare_failed`，不消耗换模配额；该步骤随后使用基线的工具、提示词与 `request/header` 继续。回退只能消费一次，目标准备期间发生的改选优先，dispatch 之后的失败绝不会在另一 route 上重试。跨 Provider 建议仍只做诊断。Decision 阻塞时长在 admission 结束时结算（准备完成、超时、失败回退基线或取消），而不是 hook 返回时，因此包含全部目标预检与同一时钟起点上的实际 admission 准备等待；此后的回退准备、生成与工具工作属于任务耗时，该值只结算一次并计入该任务 run 的 `agent_loop` 阻塞汇总。切换只有在其步骤开启后才消耗该任务 run 的配额并启动冷却；被拒绝、清空或取消的步骤都不会消耗任何一项。
 
 任务起点的 state 只包含阶段、任务文本和基线 provider/model/effort；候选只在 route criteria 中定义一次。Loop state 增加有界的 `recentToolResults` 数组。启用 `evidence` 时增加 `progress.lastAssistantClaim`；委派可用时增加仓库路径与此前已改动路径。单步换模还会带上适用的上一模型与恢复范围。缺少助手文本时传 `unknown`，没有观测到工具结果时传空数组，摘要预算不足两个字节时省略数组。工具正文、参数、附件、计划、错误计数、策略预算和宿主约束不会进入请求。
@@ -213,6 +251,7 @@ Agent Loop hook 只改变一个步骤。它从不追加 `model/selection`，因�
 | [`src/catalog.ts`](src/catalog.ts) | 精确 route 能力查询与候选过滤 |
 | [`src/service.ts`](src/service.ts) | 模式策略、回答映射、遥测、一次性任务起点绑定、loop 步骤决策、两种触发边界上的宿主执行路由 |
 | [`src/execution.ts`](src/execution.ts) | 执行标签、三段式 Decision state、身份匿名化与就地脱敏、固定双标签问题、回答映射、cheap 任务包与 state 摘要 |
+| [`src/handoff.ts`](src/handoff.ts) | 从父 Session 与更早的 cheap 回答构造的确定性、有界执行上下文交接 |
 | [`src/pre-step.ts`](src/pre-step.ts) | `agent/pre-step` 监听器：在父 Agent 的下一次请求之前提问，并把一条结算交给恢复后的步骤 |
 | [`src/auto.ts`](src/auto.ts) | 可选的旧版 `tools/pre-execute` 监听器：把一个父模型响应变成一个被判断的批次，以及接管拒绝 |
 | [`src/prompt.ts`](src/prompt.ts) | 仅面向父 Agent 的工作意图系统提示词 section 及其分配顺序 |
@@ -287,34 +326,38 @@ Decision 读取三个事实和一个固定问题。三个事实是：正在运�
 
 #### 模型看到什么
 
-小模型只收到工作意图、仓库路径、此前已改动路径和验收命令。它看不到父任务文本、历史、工具结果、计划或父 Agent 专用的工作意图规则。父 Agent 不会收到子 Agent 身份或过程通知。
+子 Agent 收到上文所述的有界执行上下文：任务与宿主约束、父 Agent 最近的推理与助手文本、被选中的已结算工具结果及其目标、更早的 cheap 回答，以及已改动的路径。它看不到父 Agent 隐藏的系统提示词、其它 provider 的 replay state，以及仅面向父 Agent 的工作意图规则。loop 提供的 handoff 仍使用更窄的任务包（意图、仓库路径、已改动路径、验收命令）。父 Agent 不会收到子 Agent 身份或过程通知。
 
 #### Token 影响
 
-子 Agent 为自己的 Session 付费。其 token 按候选模型计价，不进入父上下文；完成通知会把子 Agent 的最终回答追加到父 Session。
+子 Agent 为自己的 Session 付费，其中包括受 `delegation.handoff.maxChars` 约束的交接文本和预留的报告请求。其 token 按候选模型计价，不进入父上下文；完成通知会把子 Agent 交付的回答追加到父 Session。
 
 #### KV Cache 影响
 
-子 Agent 没有父前缀，无法复用父缓存。父前缀只增加一条完成结果消息。
+子 Agent 没有父前缀，无法复用父缓存。父前缀只增加一条结算消息。
 
 ## 已知限制与延期工作
 
 <a id="known-limitations-and-deferred-work"></a>
 
+- **跨 Provider 的 loop 换模保持 shadow。** `modelSwitch: apply` 只会切换到通过全部检查的同 Provider 候选；跨 Provider 建议仍只做诊断。无法准备实际请求的同 Provider 目标会在 dispatch 前回退基线一次；dispatch 之后失败的目标不会在原 route 上重放。
 - **工作意图是软约束。** 宿主不验证声明的意图是否准确，不阻止偏离意图的工具调用，也不证明父 Agent 遵循了该意图。Decision 在下一步才读取声明，此时被声明的工具批次已经执行；本试验不拦截或改变已执行的调用。
 - **工作意图仍是软约束。** 宿主不会证明小模型只修改了声明范围内的文件。它会跳过易变目录，比较执行前后的文件快照，运行意图中的验收命令，失败时恢复本次改动文件。
 - **委派结果需要支持 developer message 的 route。** 结果通过一条 `developer/message` 传递。未声明 `toolUpdate` 的 route 会从请求中移除 developer message，因此父 Agent 看不到结果，即使它已写入 Session 日志。
 - **委派证据好坏参半。** 2026-11-23 工程试跑中，一个校准任务节省 27% 计价成本且零工具错误；一个保留的 CSV 任务成本上升 28%、耗时增至 4 倍，因为小模型子 Agent 需要 18 步才完成。除非部署已有证据表明小模型能完成该具体子任务，否则保持 `delegation.mode: shadow`。
 - **同会话换模证据积极但样本小。** 在两项保留任务上，带工具批次门控的证据策略均通过验收；一项成本降低 58%，校准任务降低 27.6%；一项耗时改善，校准任务耗时翻倍。样本量不足以支持默认开启。
-- **跨 Provider 的 loop 换模保持 shadow。** `modelSwitch: apply` 只会切换到通过全部检查的同 Provider 候选；跨 Provider 建议仍只做诊断。无法准备实际请求的同 Provider 目标会在 dispatch 前回退基线一次；dispatch 之后失败的目标不会在原 route 上重放。
+- **没有重试策略。** 429、5xx 与服务端超时都回退到基线；阶段 0 只取得客户端截止与外部取消 fixture。部署不得把当前回退当作限流策略。
 - **Web 首次 prompt 未接入。** 本版本只有 headless 新任务入口调用 `resolveTaskStart()`；其它宿主依赖 Agent Loop 监听器。
 - **route-fit 阈值未决定。** 不随包提供默认阈值；只有部署显式配置时才会出现 Noul 问题。
-- **没有重试策略。** 429、5xx 与服务端超时都回退到基线；阶段 0 只取得客户端截止与外部取消 fixture。部署不得把当前回退当作限流策略。
 - **只覆盖 `usage.input_tokens`。** 阿里云没有返回 `output_tokens`、cache、total 或 reasoning 桶；记录保持缺失而不是 0。
 - **任务起点不会完整检查候选的上下文与工具兼容性。** catalog 检查对外目录中的 provider/model 成员关系、声明的文本模态与配置的目标档位。工具与提示词在选型之后解析，因此之后才失败的目标 route 仍是任务起点风险；跨 provider 切换因此留待后续评测。
 - **不持久化完整原生回答。** 只有结果、拒绝码、用量状态、计时、Agent Loop 步骤与结构化逐项诊断（选项 id、状态或原因）进入 Session。原生回答原文、工具参数与工具输出正文被有意排除。
 - **端点由运维负责。** 插件要求完整的工作空间专属 URL，不会从密钥推断地域或工作空间。
-- **工具证据仅为元数据。** 执行 state 携带运行标签、产生该批次的响应推理，以及每个工具的名称、路径、操作与状态；观测到的工具结果、其文本和任务本身只留在宿主审计与 cheap 任务包中。记录的状态只描述宿主观察到什么，不代表工作取得了什么成果。
+- **工具证据仅为元数据。** 执行 state 携带运行标签、产生该批次的响应推理，以及每个工具的名称、路径、操作与状态；观测到的工具结果、其文本和任务本身只留在宿主审计与执行者的任务包中。记录的状态只描述宿主观察到什么，不代表工作取得了什么成果。
+- **交接是选取的，不是摘要生成的。** 宿主只复制并约束 Session 中已有的事实，绝不要求模型产出任务包、结论或子任务。由此带来的后果是：选取可能包含该工作段并不需要的结果，也可能漏掉它需要的结果——只有符合 `handoff.maxChars` 的最新条目会被携带，省略条数会被说明，执行者也会被告知文本可能不完整。当某项检查依赖精确的当前内容时，它不能替代执行者自己的读取。
+- **报告请求是一次真实的模型请求。** `wrapUp.reserveRequests` 从工作段自身的 `maxRequests` 中扣除，因此正常工作段的工作请求比配置总数少一次。报告同样消耗 token 与墙钟时间。预留不是免费容量；忽略停止指令的模型会消耗预留，却不产出结论。
+- **工具是通过作用域限制隐藏的，而不只是靠请求 schema。** 宿主在报告步骤对子 Agent 拒绝所有全局注册的工具，因此后续的 `read`、`edit` 或后台任务都无法启动。注册在子 Agent 自身作用域中的工具仍会对其可见；随附组合没有这样做。
+- **绝不会为了报告延长工作。** 取消、轮次中止或硬截止时间到来时立即结算。只有在运行仍然健康时才能使用报告预留。
 - **自动触发在每个边界上只判断一次。** 默认的 `pre_generation` 触发在 `agent/pre-step` 中每个 Agent Loop 步骤提问一次，此时该步骤的工具、提示词与请求都还没有确定，因此判断的是父 Agent 尚未生成的工作。旧版的 `tool_batch` 触发则在父模型响应声明的批次首次派发时提问，一次判断覆盖该响应声明的整批调用。PTC 子派发与委派子 Session 各自保持 call/result 配对，不会被路由。
 - **自动工作段通常没有验收命令。** 只有当父 Agent 自己可见的文本声明了验收命令时，宿主才会复用；否则结算最多只能是 `partial_unverified`，因为宿主只能核对改动是否留在允许路径内、以及每个工具调用是否结算。
 - **超长待执行参数绝不进入 Decision state。** 参数留在宿主：cheap 任务包携带确定性的首尾摘录，标明省略了多少字节、完整字节数，以及完整参数的摘要。state 本身只携带名称、路径、操作与状态，因此大段正文无法挤占元信息。cheap 任务包把被截断的操作标为摘录，并要求执行者在写入前先读取目标，因此摘录绝不会被当作完整补丁或命令。

@@ -453,6 +453,7 @@ describe('pre-generation execution routing', () => {
     const text = requestText(harness.adapter.requests[0]!)
     expect(text).toContain('委派结算：no_change')
     expect(text).toContain('停止：max-tokens（预算上限）')
-    expect(text).toContain('不要重做已完成的调查')
+    expect(text).toContain('没有可用的答复')
+    expect(text).toContain('没有形成任何结论')
   })
 })

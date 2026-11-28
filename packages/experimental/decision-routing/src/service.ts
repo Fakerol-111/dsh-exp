@@ -910,14 +910,18 @@ export class DecisionRoutingService extends Service {
       return { status: 'blocked', reason: 'cheap_budget_exhausted' }
     }
     // The task-run ledger bounds every segment, not only the current one. Once it
-    // is spent the host has no executor to offer, so it records the resource and
+    // can no longer fund one work request beside the reserved final report the
+    // host has no executable segment to offer, so it records the resource and
     // keeps the parent without spending another native call.
     const taskUsage = this.delegation?.taskUsage(session)
-    if (taskUsage !== undefined
-      && (taskUsage.requests >= taskUsage.maxRequests || taskUsage.tokens >= taskUsage.maxTokens)) {
+    const reserve = delegation?.wrapUp
+    if (taskUsage !== undefined && reserve !== undefined
+      && (taskUsage.maxRequests - taskUsage.requests < reserve.reserveRequests + 1
+        || taskUsage.maxTokens - taskUsage.tokens < reserve.reserveTokens + 1)) {
       this.executionAudit({
         kind: 'execution/suppressed', ...position, reason: 'cheap_task_budget_exhausted',
         ...this.executionBudget(run), cheapRequests: taskUsage.requests, cheapTokens: taskUsage.tokens,
+        cheapReserve: reserve,
       })
       return { status: 'blocked', reason: 'cheap_task_budget_exhausted' }
     }
@@ -1076,6 +1080,9 @@ export class DecisionRoutingService extends Service {
         tools: settlement.delivery.tools,
       },
       acceptance: settlement.acceptance,
+      ...settlement.phases === undefined ? {} : { phases: settlement.phases },
+      ...settlement.wrapUp === undefined ? {} : { wrapUp: settlement.wrapUp },
+      ...settlement.context === undefined ? {} : { context: settlement.context },
       ...settlement.failureType === undefined ? {} : { failureType: settlement.failureType },
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
     })

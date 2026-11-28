@@ -83,6 +83,10 @@ export interface DecisionDelegationConfig {
   readonly maxRequestsPerTask?: number
   /** Reported executor tokens allowed across every segment of one task run; defaults to 1200000. */
   readonly maxTokensPerTask?: number
+  /** Reserved final-report request, tokens, and wall clock inside those limits. */
+  readonly wrapUp?: DecisionWrapUpConfig
+  /** Bounded execution-context handoff built from the parent Session and earlier cheap answers. */
+  readonly handoff?: DecisionHandoffConfig
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -317,6 +321,35 @@ export interface DecisionAgentLoopOutcome {
   readonly blockingMs: number
 }
 
+/**
+ * Reserved end of one cheap segment.
+ *
+ * The reserve is part of the segment's own limits, not an extension of them:
+ * `maxRequests` includes the wrap-up request, so a segment has at most
+ * `maxRequests - reserveRequests` work requests. Tokens and wall clock reserve
+ * the same way, and the executor is told the real numbers it has left.
+ */
+export interface DecisionWrapUpConfig {
+  /** Model requests reserved for the final report; defaults to 1. */
+  readonly reserveRequests?: number
+  /** Tokens reserved for the final report; defaults to 60000. */
+  readonly reserveTokens?: number
+  /** Milliseconds reserved for the final report; defaults to 60000. */
+  readonly reserveMs?: number
+}
+
+/** Bounded execution-context handoff handed to one cheap segment. */
+export interface DecisionHandoffConfig {
+  /** Complete character budget for the handoff text; defaults to 16000. */
+  readonly maxChars?: number
+  /** Character budget for one tool result body; defaults to 1500. */
+  readonly perToolChars?: number
+  /** Most parent tool results the handoff carries; defaults to 12. */
+  readonly maxTools?: number
+  /** Character budget for one earlier cheap answer; defaults to 2000. */
+  readonly perAnswerChars?: number
+}
+
 /** One work segment the parent explicitly asks the host to route. */
 export interface DecisionSegmentRequest {
   /** Specific problem the segment solves. */
@@ -364,6 +397,8 @@ export interface DecisionSegmentToolFact {
   readonly name: string
   /** Whether the call's result carried an error. */
   readonly status: 'completed' | 'failed'
+  /** Repository-relative path or bounded command the call targeted, when it named one. */
+  readonly target?: string
 }
 
 /** What the executor actually delivered, independent of the files it changed. */
@@ -372,12 +407,55 @@ export interface DecisionSegmentDelivery {
   readonly answer: string
   /** Whether `answer` omits part of the source text. */
   readonly answerTruncated: boolean
-  /** Which source `answer` came from: the activation result, the last assistant message, or nothing. */
-  readonly answerSource: 'final' | 'last-message' | 'none'
+  /**
+   * Which source `answer` came from: the activation result, the reserved wrap-up
+   * request, the last assistant message of an unfinished run, or nothing.
+   */
+  readonly answerSource: 'final' | 'wrap-up' | 'last-message' | 'none'
   /** Settled tool calls, bounded to the most recent entries. */
   readonly tools: readonly DecisionSegmentToolFact[]
   /** Number of settled tool calls the child Session recorded. */
   readonly toolCalls: number
+}
+
+/** Usage of one cheap-segment phase; the work and wrap-up phases are reported apart. */
+export interface DecisionSegmentPhaseUsage {
+  /** Assistant responses the phase produced. */
+  readonly requests: number
+  /** Tokens those responses reported. */
+  readonly tokens: number
+  /** Wall time the phase took, in milliseconds. */
+  readonly durationMs: number
+}
+
+/** Whether the reserved final report ran, and why it was entered. */
+export interface DecisionSegmentWrapUp {
+  /** Whether the host ended the work phase and asked for the report. */
+  readonly entered: boolean
+  /** Whether a final answer actually arrived from the wrap-up request. */
+  readonly completed: boolean
+  /** Work limit that triggered the wrap-up, when one did. */
+  readonly reason?: string
+}
+
+/** What the handoff actually carried into this segment. */
+export interface DecisionSegmentContext {
+  /** Characters delivered. */
+  readonly chars: number
+  /** Configured complete budget. */
+  readonly limitChars: number
+  /** Parent tool results available in the Session. */
+  readonly toolsAvailable: number
+  /** Parent tool results delivered. */
+  readonly toolsIncluded: number
+  /** Parent tool results omitted for the budget or the entry cap. */
+  readonly toolsOmitted: number
+  /** Earlier cheap deliveries delivered. */
+  readonly priorIncluded: number
+  /** Whether a delivered value was shortened and marked. */
+  readonly truncated: boolean
+  /** SHA256 of the delivered text. */
+  readonly digest: string
 }
 
 /** What the host observed after one delegated executor stopped. */
@@ -410,6 +488,12 @@ export interface DecisionSegmentSettlement {
   readonly durationMs: number
   /** Whether the host restored the segment-start file contents. */
   readonly rolledBack: boolean
+  /** Usage of the work phase and of the reserved wrap-up phase, reported separately. */
+  readonly phases?: { readonly work: DecisionSegmentPhaseUsage; readonly wrapUp: DecisionSegmentPhaseUsage }
+  /** Whether the reserved final report ran and completed. */
+  readonly wrapUp?: DecisionSegmentWrapUp
+  /** What the handoff carried into this segment. */
+  readonly context?: DecisionSegmentContext
 }
 
 /**

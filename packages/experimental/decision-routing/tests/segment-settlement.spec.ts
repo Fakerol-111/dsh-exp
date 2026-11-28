@@ -13,10 +13,11 @@ import {
   classifySegment,
   deliveryOf,
   parseScopePaths,
+  planSegmentBudget,
   SegmentRunMonitor,
   segmentStopOf,
 } from '../src/delegation.ts'
-import type { ResolvedSegmentBudget } from '../src/config.ts'
+import type { ResolvedSegmentBudget, ResolvedWrapUpConfig } from '../src/config.ts'
 
 const BUDGET: ResolvedSegmentBudget = {
   maxRequests: 5,
@@ -24,6 +25,9 @@ const BUDGET: ResolvedSegmentBudget = {
   maxRequestsPerTask: 60,
   maxTokensPerTask: 100_000,
 }
+
+/** Small explicit report reserve used by the monitor tests. */
+const WRAP_UP: ResolvedWrapUpConfig = { reserveRequests: 1, reserveTokens: 100, reserveMs: 1_000 }
 
 /** One task-run ledger, as the controller shares it between segments. */
 function ledger(): { requests: number; tokens: number } {
@@ -63,9 +67,13 @@ describe('classifySegment', () => {
     expect(classifySegment({ ...base, changedFiles: 0, delivered: false })).toBe('no_change')
   })
 
-  it('does not call an interrupted read-only run completed', () => {
-    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'budget' })).toBe('no_change')
-    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'timeout' })).toBe('no_change')
+  it('delivers a report from an interrupted run but never calls an empty stop delivered', () => {
+    // The work phase was cut by the budget; the reserved report still formed a
+    // conclusion, so the segment is delivered work rather than "no progress".
+    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'budget' })).toBe('read_only_completed')
+    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'timeout' })).toBe('read_only_completed')
+    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'budget', delivered: false })).toBe('no_change')
+    expect(classifySegment({ ...base, changedFiles: 0, stopClass: 'timeout', delivered: false })).toBe('no_change')
   })
 
   it('treats an out-of-scope or unsettled change as unsafe', () => {
@@ -112,14 +120,51 @@ describe('boundAnswer', () => {
 
 describe('SegmentRunMonitor', () => {
   it('stops on the request budget after the configured number of responses', () => {
-    const monitor = new SegmentRunMonitor({ ...BUDGET, maxRequests: 2 }, ledger())
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 2 }, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBe('request_budget')
     expect(monitor.requests).toBe(2)
   })
 
+  it('reports the work limit before the hard stop so the report request is reachable', () => {
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 3 }, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
+    expect(monitor.reachedWorkLimit()).toBeUndefined()
+    monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
+    monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
+    // Two work requests reached the split limit; the third request is the report
+    // and is not a hard stop.
+    expect(monitor.reachedWorkLimit()).toBe('request_budget')
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } }))
+      .toBe('request_budget')
+  })
+
+  it('accounts the wrap-up request in the same totals', () => {
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 3, maxTokens: 50 }, { ...WRAP_UP, reserveTokens: 10 }, ledger(), 60_000)!,
+      ledger(),
+    )
+    monitor.observe({ kind: 'response', usage: { inputTokens: 5, outputTokens: 5 } })
+    monitor.enterWrapUp()
+    monitor.observe({ kind: 'response', usage: { inputTokens: 5, outputTokens: 5 } })
+    expect(monitor.usage()).toEqual({
+      work: { requests: 1, tokens: 10 },
+      wrapUp: { requests: 1, tokens: 10 },
+    })
+    expect(monitor.requests).toBe(2)
+    expect(monitor.tokens).toBe(20)
+  })
+
   it('accumulates reported tokens and stops at the token budget', () => {
-    const monitor = new SegmentRunMonitor({ ...BUDGET, maxTokens: 100 }, ledger())
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxTokens: 100 }, { ...WRAP_UP, reserveTokens: 10 }, ledger(), 60_000)!,
+      ledger(),
+    )
     monitor.observe({ kind: 'response', usage: { inputTokens: 40, outputTokens: 20 } })
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 40, outputTokens: 20 } })).toBe('token_budget')
     expect(monitor.tokens).toBe(120)
@@ -127,7 +172,10 @@ describe('SegmentRunMonitor', () => {
   })
 
   it('counts a response without usage as unknown instead of zero', () => {
-    const monitor = new SegmentRunMonitor(BUDGET, ledger())
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget(BUDGET, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
     monitor.observe({ kind: 'response' })
     expect(monitor.requests).toBe(1)
     expect(monitor.tokens).toBe(0)
@@ -135,19 +183,27 @@ describe('SegmentRunMonitor', () => {
   })
 
   it('keeps an exploration segment running while it produces tool calls', () => {
-    const monitor = new SegmentRunMonitor(BUDGET, ledger())
-    for (let index = 0; index < 5; index += 1) {
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 5 }, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
+    for (let index = 0; index < 4; index += 1) {
       expect(monitor.observe({ kind: 'tool-call', name: 'read', argumentDigest: `file-${String(index)}` }))
         .toBeUndefined()
-      const stop = monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
-      expect(stop).toBe(index === 4 ? 'request_budget' : undefined)
+      expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
     }
-    // No write attempt was ever made; the segment is bounded by requests, not writes.
+    // The fifth request is the reserved report; the hard stop comes after it.
+    expect(monitor.reachedWorkLimit()).toBe('request_budget')
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } }))
+      .toBe('request_budget')
     expect(monitor.requests).toBe(5)
   })
 
   it('does not stop on responses without any tool call before the request budget', () => {
-    const monitor = new SegmentRunMonitor(BUDGET, ledger())
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 5 }, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
@@ -156,7 +212,10 @@ describe('SegmentRunMonitor', () => {
   })
 
   it('stops a repeated identical tool call', () => {
-    const monitor = new SegmentRunMonitor(BUDGET, ledger())
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget(BUDGET, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
     for (let index = 0; index < 3; index += 1) {
       expect(monitor.observe({ kind: 'tool-call', name: 'read', argumentDigest: 'same' })).toBeUndefined()
     }
@@ -166,31 +225,68 @@ describe('SegmentRunMonitor', () => {
 
   it('shares one task-run ledger across segments and stops at its request limit', () => {
     const shared = ledger()
-    const first = new SegmentRunMonitor({ ...BUDGET, maxRequests: 10, maxRequestsPerTask: 3 }, shared)
+    const budget = { ...BUDGET, maxRequests: 10, maxRequestsPerTask: 3 }
+    const first = new SegmentRunMonitor(planSegmentBudget(budget, WRAP_UP, shared, 60_000)!, shared)
+    expect(first.requests).toBe(0)
     first.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
     first.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
-    const second = new SegmentRunMonitor({ ...BUDGET, maxRequests: 10, maxRequestsPerTask: 3 }, shared)
-    expect(second.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBe('request_budget')
+    expect(first.reachedWorkLimit()).toBe('request_budget')
+    // The last task-run request is the report: it is planned and counted, and a
+    // following segment has no work request left, so it cannot start.
+    expect(first.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBe('request_budget')
     expect(shared.requests).toBe(3)
+    expect(planSegmentBudget(budget, WRAP_UP, shared, 60_000)).toBeUndefined()
   })
 
   it('shares one task-run ledger across segments and stops at its token limit', () => {
     const shared = ledger()
-    const first = new SegmentRunMonitor({ ...BUDGET, maxTokens: 10_000, maxTokensPerTask: 100 }, shared)
+    const budget = { ...BUDGET, maxTokens: 10_000, maxTokensPerTask: 100 }
+    const small = { ...WRAP_UP, reserveTokens: 10 }
+    const first = new SegmentRunMonitor(planSegmentBudget(budget, small, shared, 60_000)!, shared)
     first.observe({ kind: 'response', usage: { inputTokens: 60, outputTokens: 20 } })
-    const second = new SegmentRunMonitor({ ...BUDGET, maxTokens: 10_000, maxTokensPerTask: 100 }, shared)
+    const second = new SegmentRunMonitor(planSegmentBudget(budget, small, shared, 60_000)!, shared)
     expect(second.observe({ kind: 'response', usage: { inputTokens: 10, outputTokens: 10 } }))
       .toBe('token_budget')
     expect(shared.tokens).toBe(100)
   })
 })
 
+describe('planSegmentBudget', () => {
+  it('splits every limit into a work phase and one reserved report request', () => {
+    const reserve = { reserveRequests: 1, reserveTokens: 60_000, reserveMs: 60_000 }
+    const plan = planSegmentBudget({
+      ...BUDGET, maxRequests: 24, maxTokens: 600_000, maxTokensPerTask: 1_200_000,
+    }, reserve, ledger(), 600_000)!
+    expect(plan.requests).toEqual({ work: 23, wrapUp: 1, total: 24 })
+    expect(plan.tokens).toEqual({ work: 540_000, wrapUp: 60_000, total: 600_000 })
+    expect(plan.ms).toEqual({ work: 540_000, wrapUp: 60_000, total: 600_000 })
+  })
+
+  it('plans only the requests the task ledger can still fund', () => {
+    const shared = { requests: 50, tokens: 0 }
+    const plan = planSegmentBudget({ ...BUDGET, maxRequests: 24, maxRequestsPerTask: 60 }, WRAP_UP, shared, 600_000)!
+    expect(plan.requests).toEqual({ work: 9, wrapUp: 1, total: 10 })
+  })
+
+  it('refuses a plan that cannot fund one work request beside the report', () => {
+    expect(planSegmentBudget({ ...BUDGET, maxRequests: 1 }, WRAP_UP, ledger(), 600_000)).toBeUndefined()
+    expect(planSegmentBudget({ ...BUDGET, maxTokens: 100 }, WRAP_UP, ledger(), 600_000)).toBeUndefined()
+    expect(planSegmentBudget(BUDGET, WRAP_UP, { requests: 59, tokens: 0 }, 600_000)).toBeUndefined()
+  })
+})
+
 describe('deliveryOf', () => {
   it('delivers the activation result as the final answer', () => {
-    const delivery = deliveryOf([], [{ type: 'text', text: '  final answer  ' }])
+    const delivery = deliveryOf([], [{ type: 'text', text: '  final answer  ' }], '.', false)
     expect(delivery.answer).toBe('final answer')
     expect(delivery.answerSource).toBe('final')
     expect(delivery.toolCalls).toBe(0)
+  })
+
+  it('labels the answer of a reserved wrap-up request as such', () => {
+    const delivery = deliveryOf([], [{ type: 'text', text: 'report' }], '.', true)
+    expect(delivery.answer).toBe('report')
+    expect(delivery.answerSource).toBe('wrap-up')
   })
 
   it('falls back to the last assistant text when the host stopped the child early', () => {
@@ -206,13 +302,13 @@ describe('deliveryOf', () => {
       { type: 'assistant/message', seq: brandNumber<SessionSeq>(1), time: 1, surfaceOp: 'append', data: { turn: 1, step: 1, message: first, stream: [] } },
       { type: 'assistant/message', seq: brandNumber<SessionSeq>(2), time: 2, surfaceOp: 'append', data: { turn: 1, step: 1, message: last, stream: [] } },
     ]
-    const delivery = deliveryOf(events, [])
+    const delivery = deliveryOf(events, [], '.', false)
     expect(delivery.answer).toContain('the abort path never drains the stream')
     expect(delivery.answerSource).toBe('last-message')
   })
 
   it('reports no answer when neither the result nor the child Session carries text', () => {
-    const delivery = deliveryOf([], [])
+    const delivery = deliveryOf([], [], '.', true)
     expect(delivery.answer).toBe('')
     expect(delivery.answerSource).toBe('none')
   })

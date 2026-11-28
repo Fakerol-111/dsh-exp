@@ -678,9 +678,11 @@ export function generationPackage(input: GenerationPackageInput): ExecutionPacka
       goal: `Continue the original task from the current repository state (before parent step ${String(input.step)}).`,
       scope: 'unknown; the parent declared no path, so the whole repository is in scope',
       facts,
-      direction: 'Continue from the state above instead of restarting the investigation. You may inspect, edit, run '
-        + 'checks, or make a local fix. Keep the repository conventions and do not revert existing work unless it is '
-        + 'wrong. Finish as much of the task as your budget allows, then hand back a precise report.',
+      direction: 'Start from the execution context handed off below, and from earlier cheap deliveries, instead of '
+        + 'restarting the investigation or repeating the same git, directory, and file checks. Inspect only what the '
+        + 'segment still needs. You may edit, run checks, or make a local fix. Keep the repository conventions and do '
+        + 'not revert existing work unless it is wrong. Finish as much of the task as your budget allows, then hand '
+        + 'back a precise report.',
       acceptance: '',
       stopIf: 'Stop and hand back when the task is complete, when the next step genuinely needs the parent conversation, '
         + 'or before exceeding your request, token, or time budget.',
