@@ -22,7 +22,7 @@ import LlmRuntime, {
   type StreamChunk,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
@@ -258,9 +258,12 @@ async function setup(options: HarnessOptions = {}): Promise<Harness> {
 /** Text of the model-facing result of the first call to one tool. */
 function toolResultText(agent: Agent, name: string): string {
   const events = agent.session.snapshotEvents()
-  const call = events.find(event => event.type === 'tool/call' && event.data.name === name)
+  const call = events.find((event): event is Extract<SessionEvent, { type: 'tool/call' }> =>
+    event.type === 'tool/call' && event.data.name === name)
   if (call === undefined) return ''
-  const result = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === call.data.callId)
+  const callId = call.data.callId
+  const result = events.find((event): event is Extract<SessionEvent, { type: 'tool/result' }> =>
+    event.type === 'tool/result' && event.data.message.toolCallId === callId)
   if (result === undefined) return ''
   return result.data.message.content
     .flatMap(block => block.type === 'text' ? [block.text] : [])

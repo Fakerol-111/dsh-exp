@@ -108,10 +108,10 @@ export interface ExecutionLabels {
 /**
  * Host-triggered execution-label routing.
  *
- * The host asks before it dispatches a pending write call; the parent model has
- * no routing tool and cannot enable, skip, or repeat a judgment. `apply` starts
- * the cheap executor on `cheap`; `shadow` records the answer and leaves the work
- * with the parent.
+ * The host asks once per pending tool batch, before any call of that batch can
+ * dispatch; the parent model has no routing tool and cannot enable, skip, or
+ * repeat a judgment. `apply` starts the cheap executor on `cheap`; `shadow`
+ * records the answer and leaves the work with the parent.
  */
 export interface DecisionExecutionConfig {
   /** Whether the host asks the Decision and applies the chosen label. */
@@ -147,13 +147,13 @@ export type DecisionExecutionOutcome =
     readonly label?: ExecutionLabel
   }
   | {
-    /** The configured cheap executor ran the pending segment; the parent did not. */
+    /** The configured cheap executor ran the pending batch; the parent did not. */
     readonly status: 'cheap'
     /** Native Decision id that selected the label. */
     readonly decisionId: string
     /** The label a valid native answer selected. */
     readonly label: 'cheap'
-    /** Model-facing handoff text the caller returns as the pending call's result. */
+    /** Model-facing handoff text the caller returns as the result of every call in the batch. */
     readonly message: string
     /** Observable settlement of the cheap execution. */
     readonly settlement: DecisionSegmentSettlement

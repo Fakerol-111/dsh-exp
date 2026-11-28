@@ -806,11 +806,19 @@ function buildPackageBrief(explicit: ExplicitSegment, cwd: string, changedFiles:
   ].join('\n')
 }
 
+/**
+ * Scope prefix that declares the whole repository as the allowed scope. The host
+ * uses it when the pending batch names no path: the work is still executable and
+ * every repository path is in scope, so no narrower scope is invented.
+ */
+export const REPOSITORY_SCOPE = '.'
+
 /** Whether one repository-relative path stays inside a declared scope prefix. */
 function withinScope(path: string, prefixes: readonly string[]): boolean {
   const normalized = path.replace(/\\/gu, '/')
   return prefixes.some((prefix) => {
     const clean = prefix.replace(/\\/gu, '/').replace(/\/+$/u, '')
+    if (clean === REPOSITORY_SCOPE) return !normalized.startsWith('../') && !normalized.startsWith('/')
     return clean !== '' && (normalized === clean || normalized.startsWith(`${clean}/`))
   })
 }

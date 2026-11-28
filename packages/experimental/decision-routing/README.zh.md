@@ -77,7 +77,7 @@ kind: "package-bundle"
 <a id="execution-labels"></a>
 ### 执行标签
 
-宿主执行路由在父 Agent 即将派发一次写调用之前，询问 Decision 该由哪个执行者完成。它取代上面那些带身份的判断，因此两者不能同时启用：
+宿主执行路由在父 Agent 即将派发一个待执行工具批次之前，询问 Decision 该由哪个执行者完成。它取代上面那些带身份的判断，因此两者不能同时启用：
 
 ```yaml
 execution:
@@ -94,14 +94,16 @@ execution:
 
 外层策略必须同时设置 `enabled: true`、非 `off` 的全局 `mode`、`stages.taskStart: false`、`stages.agentLoop: false`、`effortSelection: off`、`modelSwitch: off`、恰好一个 `delegation` 候选，以及 `maxStateBytes` 和 `maxToolSummaryBytes`。冲突在加载时直接失败，而不是静默跳过某个已配置的阶段；同时不再挂载父 Agent 的 `request_delegation` 工具，因此同一段工作不会被路由两次。
 
-宿主在 `tools/pre-execute` 监听器中提问：此时父 Agent 的 `tool/call` 已落盘，任何工具体都尚未执行。只有同时满足以下条件的写调用才会触发：能给出仓库路径、完整参数不超过 `maxToolSummaryBytes`、目标在父 Agent 的进行中计划项、可见助手文本或（不写可见正文时的）最近一段推理块中有陈述、且同一批次中没有更早的写调用。判断因此发生在工作执行之前，父 Agent 无法开启、跳过或重复它。
+宿主在 `tools/pre-execute` 监听器中提问：此时父 Agent 的 `tool/call` 已落盘，被判断批次中的任何工具体都尚未执行。调用边界由执行流程决定，而不是由任务内容决定：父 Agent 的每一次直接调用——读取、搜索、shell 或写操作——都到达这个边界，同一父模型响应中的第一次调用会为整批调用开启一次判断。该响应中其余的调用等待同一个判断，因此批次中没有任何工具体会在 Decision 回答前开始，父 Agent 也无法开启、跳过或重复它。
 
-- `strong` 保留原待执行调用，父 Agent 的操作按原语义执行。
-- `cheap` 以宿主结算拒绝该调用：父操作不会被派发，也不会伪造成功。配置的执行者在共享工作区完成这段工作，父请求挂起；父 Agent 随后在同一个 Agent、同一个 Session 中恢复，只收到一条结算结果和文件已过期的提醒。
-- 触发规则属于宿主：每个步骤最多一次判断、相同证据摘要最多一次（目标、用户要求、待执行操作、范围、已读依赖、已改动路径、已声明验收）、两次判断之间有冷却、每个任务 run 有判断预算。选择过一次 `strong` 的相同证据不会被再次询问。
-- 任何失败、超时、格式错误的回答、未知标签或无法启动的 cheap 执行，都让父 Agent 继续自己的工作；审计记录会把这类回退与有效的 `strong` 回答区分开。
+宿主从不判断“这项工作是否值得委派”。没有陈述目标、目标文件范围未知、没有声明验收入口、同批次已有更早的写调用、当前是只读调用、参数过长被摘录——这些都是输入事实而非触发规则：state 会以 `null`、显式未知项或有界摘录表示它们，交由 Decision 权衡。
 
-Decision 永远看不到 provider、model 或 effort。它的 state 只包含：当前目标及其可见来源、相关用户要求、带来源的已观察事实、已读依赖、未知项、当前修改、允许范围、验收入口及其覆盖限制、待执行操作、剩余预算，以及两个标签的说明。这些字符串中出现的已知 provider、model 或候选标识统一替换为 `[executor]`；标签到真实执行者的映射只存在于宿主审计中。两类独立记录通过同一个 `decisionId` 关联：原生审计保存匿名请求、原生回答与映射后的标签；执行审计保存触发、证据摘要、动作、故障、真实父/子执行身份、子 Session 与结算。
+- `strong` 保留该批次：每个待执行调用按原语义执行。
+- `cheap` 以宿主结算拒绝该批次的每个调用：它们都不会被派发，也不会伪造成功。配置的执行者在共享工作区完成这批工作，父请求挂起；父 Agent 随后在同一个 Agent、同一个 Session 中恢复，每个调用收到一条结算结果，并收到文件已过期的提醒。
+- 只有客观执行约束会抑制判断：路由未启用或缺失、当前是委派子 Session、配置的每任务判断预算、配置的冷却，以及在已经判断过的边界上重复投递同一个调用。后续步骤中的相同证据属于新的边界，会重新判断。
+- 任何失败、超时、格式错误的回答、未知标签或无法启动的 cheap 执行，都让父 Agent 继续自己的工作；审计记录会把这类故障与有效的 `strong` 回答区分开。无法落实的 `cheap` 回答会在记录中保留其标签，不会被改写成 `strong`。
+
+Decision 永远看不到 provider、model 或 effort。它的 state 包含：已接受的任务文本、当前目标及其可见来源（没有则为 `null` 与 `none`）、相关用户要求、带来源的已观察事实、已读依赖、未知项、当前修改、允许范围及其是否已知、验收入口及其覆盖限制（没有则为 `null`）、有界的待执行批次（每个调用的摘录、完整字节数、摘要与截断标记）、剩余预算，以及两个标签的说明。适配 `maxStateBytes` 时可选的 section 会按固定顺序被丢弃并在 `truncation` 中列出；任务文本与参数摘录各自标明截断情况，因此总是能构造出一个最小的合法请求。这些字符串中出现的已知 provider、model 或候选标识统一替换为 `[executor]`；标签到真实执行者的映射只存在于宿主审计中。两类独立记录通过同一个 `decisionId` 关联：原生审计保存匿名请求、原生回答与映射后的标签；执行审计保存边界、待执行批次、证据摘要、被丢弃的 section、动作、故障、真实父/子执行身份、子 Session 与结算。
 
 <a id="work-intent-declaration"></a>
 ### 工作意图声明
@@ -157,16 +159,16 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 | `handoff` 选中 `continue` | 弃权；父 Agent 继续自己声明的工作段 |
 | `handoff` 选中已提交的 `delegate:<candidate>` 选项 | 当两个模式都是 `apply` 且子 Agent 运行时可用时，挂起父 Agent 并在共享工作区执行该工作段 |
 | `handoff` 指向宿主已不再提供的选项 | 不可用；记录原因，父 Agent 继续自己的工作 |
-| `execution` 选中 `strong` | 保留原待执行写调用，由父 Agent 按正常语义执行 |
-| `execution` 选中 `cheap` | 不派发原调用；配置的执行者执行该工作段，宿主结算成为该调用的工具结果 |
-| `execution` 选中宿主未提交的标签，或回答缺失、格式错误 | 故障回退；父 Agent 继续执行原调用。记录会与有效的 `strong` 回答区分开 |
+| `execution` 选中 `strong` | 保留待执行批次，由父 Agent 按正常语义执行每个调用 |
+| `execution` 选中 `cheap` | 不派发该批次的任何调用；配置的执行者执行这批工作，宿主结算成为每个调用的工具结果 |
+| `execution` 选中宿主未提交的标签，或回答缺失、格式错误 | 故障回退；父 Agent 继续执行待执行批次。记录会与有效的 `strong` 回答区分开 |
 | 缺少回答、类型错误、未提交的选项、未知候选 | 该判断不可用且不会被应用 |
 | HTTP 错误、超时、缺少凭据、固定 state 过大 | 不可用；保持基线 |
 | 外部取消 | 拒绝任务起点流程；不创建 Agent，也不发首个主模型请求 |
 
 换模会丢弃针对旧 route 的 effort 回答。目标使用自己配置的档位或适配器默认值；基线档位绝不跨 route 携带。
 
-`execution` 判断只问一个问题，criteria 恰好是 `strong` 与 `cheap`。原生 choice 是唯一被接受的回答：宿主不读取概率、不设阈值，也不用概率覆盖回答。问题要求在给定证据下选择预计能以更低总成本保持质量的执行者，列出需要权衡的复杂度、上下文、交接、验证与重做成本，并明确两个执行者都没有被测量。
+`execution` 判断只问一个问题，criteria 恰好是 `strong` 与 `cheap`。原生 choice 是唯一被接受的回答：宿主不读取概率、不设阈值，也不用概率覆盖回答。问题要求在给定证据下选择预计能以更低总成本保持质量的执行者，列出需要权衡的复杂度、上下文、交接、验证与重做成本，说明 `null` 或标记为未知的字段是宿主无法观察到的事实，并明确两个执行者都没有被测量。
 
 在 Agent Loop 中，回答映射规则相同，但有两处差别：档位只应用到该步骤当前的 provider 与 model，并且只有全局 `mode` 与 `effortSelection` 都是 `apply`、且所选档位由该模型声明时才应用。`route` 回答只有在全局 `mode` 与 `modelSwitch` 都是 `apply`、建议命中已提交的同 Provider 候选、且通过下述全部切换检查时才应用。被阻止或跨 Provider 的建议仍作为诊断建议或不可用原因留在遥测记录中。loop 记录还会带上 `step` 与结构化的 `diagnostics`：每个已启用的判断各贡献一个建议选项 id、一次弃权或一个拒绝原因（例如 `unknown_candidate`）。被阻止的 route 会在 route 诊断上记录原因（`cross_provider_shadow`、`modality_unknown`、`modality_incompatible`、`input_modality_incompatible`、`context_unknown`、`context_insufficient`、`tools_incompatible`、`tools_incomplete`、`switch_quota_exhausted`、`switch_cooldown`、`timeout` 或 `target_prepare_failed`）。这样已应用的档位与同时出现的换模建议可以分别查询，而无需持久化原生回答原文。
 
@@ -209,8 +211,8 @@ Agent Loop hook 只改变一个步骤。它从不追加 `model/selection`，因�
 | [`src/alibaba.ts`](src/alibaba.ts) | 原生请求类型、响应 schema、HTTP 截止处理、state 预算 |
 | [`src/catalog.ts`](src/catalog.ts) | 精确 route 能力查询与候选过滤 |
 | [`src/service.ts`](src/service.ts) | 模式策略、回答映射、遥测、一次性任务起点绑定、loop 步骤决策、宿主执行路由 |
-| [`src/execution.ts`](src/execution.ts) | 执行标签、证据收集、身份匿名化与泄漏校验、state 与问题构造、回答映射、子任务包、证据摘要 |
-| [`src/auto.ts`](src/auto.ts) | `tools/pre-execute` 监听器：宿主何时可以提问，以及接管拒绝 |
+| [`src/execution.ts`](src/execution.ts) | 执行标签、有界待执行批次、带显式未知项的证据收集、身份匿名化与就地脱敏、可退化 state 构造、回答映射、子任务包、证据摘要 |
+| [`src/auto.ts`](src/auto.ts) | `tools/pre-execute` 监听器：把一个父模型响应变成一个被判断的批次，以及接管拒绝 |
 | [`src/prompt.ts`](src/prompt.ts) | 仅面向父 Agent 的工作意图系统提示词 section 及其分配顺序 |
 | [`tests/`](tests/) | 原生解码、路由策略、headless 单元接入、真实 Loader 组合、真实 Agent Loop 执行路由 |
 
@@ -218,7 +220,7 @@ Agent Loop hook 只改变一个步骤。它从不追加 `model/selection`，因�
 
 服务按判断分别映射。`route_fit` 是 companion 门控而非独立判断：不可用的 Noul 回答会让 route 判断不可用，而不可用的 effort 回答不会丢弃 route 回答。`intent` 是独立观察：可用回答会成为 outcome 与原生审计 `mapped` 记录中的 `clear` 或 `unclear`；缺失、格式错误或未提交的回答会成为 `unavailable`，当其它判断没有提供拒绝码时记录使用 `intent_unavailable`，绝不会变成建议或已应用动作。模式策略在映射之后应用：全局模式与功能模式都必须是 `apply`，且换模会抑制基线档位回答。
 
-`boundedState` 只截断任务文本直到序列化 state 适配 `maxStateBytes`；固定事实本身超预算时返回无 state，结果成为不发起原生调用的回退。`DecisionTelemetryRecord` 由服务构造，但只在所属 Session 存在后追加；headless runner 通过 `recordTaskStart()` 与 `recordDecisionTelemetry()` 负责追加。服务用私有 `WeakMap` 以 Agent 为键保留结果，`claimTaskStart()` 读取后删除，使首个 loop 步骤消费一次。
+`boundedState` 只截断任务文本直到序列化 state 适配 `maxStateBytes`；对任务起点与 loop 的 state，固定事实本身超预算时返回无 state，结果成为不发起原生调用的回退。执行标签的 state 使用自己的构造器：按顺序丢弃可选 section 并在 `truncation` 中记录，因此执行判断不会因为体积被取消。`DecisionTelemetryRecord` 由服务构造，但只在所属 Session 存在后追加；headless runner 通过 `recordTaskStart()` 与 `recordDecisionTelemetry()` 负责追加。服务用私有 `WeakMap` 以 Agent 为键保留结果，`claimTaskStart()` 读取后删除，使首个 loop 步骤消费一次。
 
 loop 记录会暂存到步骤结果确定为止。服务观察 `step/start` 与 `turn/end`，并在下一个 microtask 追加暂存的 `decision/telemetry` 记录，因为 Session 事件是同步发布的。被拒绝或清空的步骤记录不可用结果；已提交的步骤保留计算出的 applied、shadow、abstained 或 unavailable 结果。服务绝不在触发它的 Session 发布过程中追加。
 
@@ -269,7 +271,7 @@ Decision 读取任务、基线模型、有界工具结果，以及可选的助�
 
 #### 模型看到什么
 
-Decision 读取一段匿名工作说明：当前目标及其可见来源、相关用户要求、带来源的已观察代码事实、已读依赖、未知项、当前修改、允许范围、验收入口及其覆盖限制、待执行操作、剩余预算，以及两个标签的自然语言说明。那些字符串中的已知 provider、model 与候选标识都会替换为 `[executor]`，并且不会序列化任何选择、凭据、端点、宿主配置对象或原始路由日志。若某个身份本身就是普通词语，那是这套替换的边界，不能据此宣称文风无法暴露能力线索。父模型在该模式下看不到任何路由规则：自动触发不添加系统提示词 section，也不添加工具，唯一新增的模型可见输入是那条结算，作为宿主未派发调用的工具结果返回。
+Decision 读取一段匿名工作说明：已接受的任务文本、当前目标及其可见来源（没有则为 `null` 与 `none`）、相关用户要求、带来源的已观察代码事实、已读依赖、未知项、当前修改、允许范围及其是否已知、验收入口及其覆盖限制（没有则为 `null`）、有界的待执行批次（每个调用的摘录、完整字节数、摘要与截断标记）、剩余预算，以及两个标签的自然语言说明。适配 `maxStateBytes` 时可选的 section 会按固定顺序被丢弃并在 `truncation` 中列出，任务文本与每条摘录各自标明截断情况。那些字符串中的已知 provider、model 与候选标识都会替换为 `[executor]`，并且不会序列化任何选择、凭据、端点、宿主配置对象或原始路由日志。若某个身份本身就是普通词语，那是这套替换的边界，不能据此宣称文风无法暴露能力线索。父模型在该模式下看不到任何路由规则：自动触发不添加系统提示词 section，也不添加工具，唯一新增的模型可见输入是那些结算，作为宿主未派发调用的工具结果返回。
 
 #### Token 影响
 
@@ -311,9 +313,10 @@ Decision 读取一段匿名工作说明：当前目标及其可见来源、相�
 - **不持久化完整原生回答。** 只有结果、拒绝码、用量状态、计时、Agent Loop 步骤与结构化逐项诊断（选项 id、状态或原因）进入 Session。原生回答原文、工具参数与工具输出正文被有意排除。
 - **端点由运维负责。** 插件要求完整的工作空间专属 URL，不会从密钥推断地域或工作空间。
 - **工具证据为有界元数据。** 原生 state 在 `maxToolSummaryBytes` 内最多保留六条近期观测到的工具结果，不包含输出文本。命令类别或测试计数缺失表示未识别，不能据此断言没有执行命令或测试。
-- **自动触发只覆盖模型直接发起的写调用。** 它作用于助手消息声明的 `write`、`edit`、`multi_edit`、`apply_patch`、`str_replace_editor` 调用，并跳过同一批次中更早有写调用的那次。PTC 子派发由自己的 transport 负责 call/result 配对，不会被路由；shell 工具被视为可能的写入者，因此已经启动过 shell 的批次不会被拆分。
-- **自动工作段通常没有验收命令。** 只有当父 Agent 自己可见的意图行声明了验收命令时，宿主才会复用；否则结算最多只能是 `partial_unverified`，因为宿主只能核对改动是否留在允许路径内、以及每个工具调用是否结算。
-- **待执行操作必须能放进 `maxToolSummaryBytes`。** 执行者收到的是完整参数渲染，因此参数超出预算的调用不会被交出，由父 Agent 自己执行。截断的描述会诱导编造改动。
+- **自动触发覆盖每个模型直接发起的父调用，每个响应只判断一次。** 读取、搜索、shell 与写调用都到达同一个边界，同一父模型响应中的第一次调用会为整批声明的调用开启一次判断。PTC 子派发与委派子 Session 各自保持 call/result 配对，不会被路由。
+- **自动工作段通常没有验收命令。** 只有当父 Agent 自己可见的文本声明了验收命令时，宿主才会复用；否则结算最多只能是 `partial_unverified`，因为宿主只能核对改动是否留在允许路径内、以及每个工具调用是否结算。
+- **超长待执行参数用摘录表示，而不是跳过。** 每个调用携带确定性的首尾摘录，标明省略了多少字节、完整字节数，以及完整参数的摘要；`maxStateBytes` 不足时按顺序丢弃可选 section 并在 `truncation` 中列出。cheap 任务包把被截断的操作标为摘录，并要求执行者在写入前先读取目标，因此摘录绝不会被当作完整补丁或命令。
+- **没有声明路径的批次保留整个仓库为范围。** 宿主不会为执行者臆造更窄的范围，结算仍然拒绝仓库根之外的路径。
 - **匿名化是结构与文本层面的，不是文风层面的。** 每个 state 字符串中的 provider、model 与候选标识都会被替换，任何选择字段都不会序列化。`high` 这类裸档位词本身是普通单词，会保留在自由文本中；证据中的措辞、文风或能力线索仍是宿主未消除的信号。
 - **自动触发尚未实测。** 这些测试只使用脚本化模型和真实 Agent Loop；该模式尚未建立 token、成本、延迟或质量上的收益。
 

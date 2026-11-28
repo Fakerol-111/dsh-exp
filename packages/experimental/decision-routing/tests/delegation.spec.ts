@@ -18,15 +18,16 @@ function config(overrides: Partial<ResolvedDelegationConfig> = {}): ResolvedDele
   return {
     mode: 'apply', provider: 'spawn', maxPerTask: 1, offerAfterToolBatches: 1,
     timeoutMs: 60_000, acceptanceTimeoutMs: 10_000,
+    budget: { maxRequests: 24, maxTokens: 600_000, stallResponses: 8 },
     candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
-    auditPath: undefined, ...overrides,
+    artifactDir: undefined, auditPath: undefined, ...overrides,
   }
 }
 
 function signals(lastAssistant = intent): SessionSignals {
   return {
     turn: 1, step: 2, batches: [{ step: 1, outcomes: [{ tool: 'read', ok: true }] }],
-    changedFiles: ['src/existing.ts'], plan: [], planStep: 0, lastAssistant, claimStep: 1,
+    changedFiles: ['src/existing.ts'], plan: [], planStep: 0, lastAssistant, lastReasoning: '', claimStep: 1,
     lastTestOutcome: undefined, lastError: undefined, repeatedErrors: 0,
   }
 }

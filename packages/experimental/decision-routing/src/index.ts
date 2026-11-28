@@ -3,10 +3,11 @@
  * effort, allowed model, or execution label should run a piece of work.
  *
  * Task-start and Agent Loop routing change the parent's own selection. Host
- * execution routing is separate: the host asks before a write call dispatches
- * and hands the work to a separate executor on a `cheap` answer. Both are
- * disabled by default and perform no call until an explicit native route,
- * resource budget, and (for either execution path) an allowlist are configured.
+ * execution routing is separate: the host asks before one pending tool batch
+ * dispatches and hands that batch's work to a separate executor on a `cheap`
+ * answer. Both are disabled by default and perform no call until an explicit
+ * native route, resource budget, and (for either execution path) an allowlist
+ * are configured.
  *
  * @module @deepseek-ai/dsh-decision-routing
  */
