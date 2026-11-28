@@ -200,22 +200,25 @@ function decisionState(harness: Harness, index = 0): Record<string, unknown> {
   return isRecord(state) ? state : {}
 }
 
-/** Pending calls the judged state carried, in model order. */
-function pendingCalls(state: Record<string, unknown>): readonly Record<string, unknown>[] {
-  const pending = state['pendingWork']
-  if (!isRecord(pending)) return []
-  const calls = pending['calls']
-  return Array.isArray(calls) ? calls.filter(isRecord) : []
+/** Pending tool metadata the judged state carried, in model order. */
+function pendingEntries(state: Record<string, unknown>): readonly Record<string, unknown>[] {
+  const tools = state['tools']
+  if (!isRecord(tools)) return []
+  const pending = tools['pending']
+  return Array.isArray(pending) ? pending.filter(isRecord) : []
 }
 
 /** Tool names the judged state carried, in model order. */
 function pendingTools(state: Record<string, unknown>): readonly string[] {
-  return pendingCalls(state).map(call => String(call['tool']))
+  return pendingEntries(state).map(entry => String(entry['name']))
 }
 
-/** Repository paths the judged state carried, in model order. */
+/** Repository paths the judged pending entries carried, in model order. */
 function pendingPathsOf(state: Record<string, unknown>): readonly string[] {
-  return pendingCalls(state).flatMap(call => Array.isArray(call['paths']) ? call['paths'].map(String) : [])
+  return pendingEntries(state).flatMap((entry) => {
+    if (typeof entry['path'] === 'string') return [entry['path']]
+    return Array.isArray(entry['paths']) ? entry['paths'].map(String) : []
+  })
 }
 
 /** One native Decision reply carrying an execution-label answer. */
@@ -256,6 +259,8 @@ async function setup(options: {
   readonly maxStateBytes?: number
   readonly maxToolSummaryBytes?: number
   readonly delegationTimeoutMs?: number
+  /** Cheap executions allowed per task run; omitted means unlimited. */
+  readonly delegationMaxPerTask?: number
   /** `false` makes the fixture child runtime refuse every activation. */
   readonly childStarts?: boolean
 }): Promise<Harness> {
@@ -401,6 +406,7 @@ async function setup(options: {
       provider: 'spawn',
       timeoutMs: options.delegationTimeoutMs ?? 60_000,
       acceptanceTimeoutMs: 10_000,
+      ...options.delegationMaxPerTask === undefined ? {} : { maxPerTask: options.delegationMaxPerTask },
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],
     },
     ...executionSection,
@@ -477,13 +483,21 @@ describe('host-triggered execution routing', () => {
     expect(harness.server.requests).toHaveLength(1)
     const body = harness.server.requests[0]?.body
     const state = body?.['state'] as Record<string, unknown>
-    expect(state['stage']).toBe('execution')
+    expect(Object.keys(state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
+    expect(state['current_executor']).toBe('strong')
+    // Visible assistant prose is not reasoning, so it does not enter the state.
+    expect(state['recent_reasoning']).toBeNull()
+    expect(pendingTools(state)).toEqual(['write'])
+    expect(pendingPathsOf(state)).toEqual(['notes.txt'])
     expect(Object.keys(body?.['questions'] as Record<string, unknown>)).toEqual(['execution'])
     const question = (body?.['questions'] as Record<string, Record<string, unknown>>)['execution']
     expect(Object.keys(question?.['criteria'] as Record<string, unknown>).sort()).toEqual(['cheap', 'strong'])
     const serialized = JSON.stringify(body)
     expect(serialized).not.toMatch(/parent-model|parent-provider|mock|cheap-model|cheap-provider|delegate:/u)
     expect(serialized).not.toContain('baseline')
+    for (const forbidden of ['old_string', 'new_string', 'arguments', 'callId', 'digest', 'objective', 'acceptance', 'allowedScope']) {
+      expect(serialized).not.toContain(`"${forbidden}"`)
+    }
     expect(requestTools(harness.adapter.requests[0]).every(name => name !== 'request_delegation')).toBe(true)
     expect(requestText(harness.adapter.requests[0]!)).not.toContain('Work intent:')
 
@@ -606,6 +620,38 @@ describe('host-triggered execution routing', () => {
     expect(harness.ran).toEqual(['edit', 'edit'])
   })
 
+  it('stops asking once the cheap executor budget is spent and audits the resource limit', async () => {
+    const harness = await setup({
+      script: [
+        () => messageChunks('Write the first note.', [
+          { id: 'call-1', name: 'write', args: { file_path: 'one.txt', content: 'parent' } },
+        ]),
+        () => messageChunks('Write the second note.', [
+          { id: 'call-2', name: 'write', args: { file_path: 'two.txt', content: 'parent' } },
+        ]),
+        () => messageChunks('done'),
+      ],
+      respond: () => labelReply('cheap'),
+      delegationMaxPerTask: 1,
+    })
+    send(harness.agent)
+    await waitForChild(harness.child)
+    writeFileSync(join(harness.workspace, 'one.txt'), 'child')
+    harness.child.pending[0]?.resolve({ output: [{ type: 'text', text: 'wrote one.txt' }], stopReason: 'completed' })
+    await harness.agent.whenIdle()
+
+    // The only cheap execution is spent: the second boundary has no real choice,
+    // so no second native request is made and the parent runs its own call.
+    expect(harness.server.requests).toHaveLength(1)
+    expect(harness.child.pending).toHaveLength(1)
+    expect(harness.ran).toEqual(['write'])
+    expect(readFileSync(join(harness.workspace, 'two.txt'), 'utf8')).toBe('parent')
+    expect(harness.executionAudit.filter(line => line['kind'] === 'execution/suppressed')
+      .map(line => line['reason'])).toContain('cheap_budget_exhausted')
+    // A spent budget is not a `strong` answer.
+    expect(harness.executionAudit.some(line => line['kind'] === 'execution/strong')).toBe(false)
+  })
+
   it('waits for the cooldown before another judgment in the same run', async () => {
     const harness = await setup({
       script: [
@@ -690,10 +736,10 @@ describe('host-triggered execution routing', () => {
       .toMatchObject({ label: 'cheap', action: 'parent' })
   })
 
-  it('asks for a tool-call-only response and marks the missing goal, scope, and acceptance as unknown', async () => {
+  it('asks with null reasoning when the producing response carried none', async () => {
     const harness = await setup({
       script: [
-        // No text and no reasoning block: the host has no goal statement at all.
+        // No text and no reasoning block: the host has no reasoning text at all.
         () => [{
           type: 'block-start', index: 0, blockType: 'tool-call',
         }, {
@@ -719,28 +765,41 @@ describe('host-triggered execution routing', () => {
     send(harness.agent)
     await harness.agent.whenIdle()
 
-    // No task fact suppresses the judgment; each gap becomes an input field.
+    // Absent reasoning is an input fact, not a reason to skip the judgment.
     expect(harness.server.requests).toHaveLength(1)
     const state = decisionState(harness)
-    expect(state['objective']).toBeNull()
-    expect(state['objectiveSource']).toBe('none')
-    expect(state['acceptance']).toMatchObject({ command: null, source: 'none' })
-    expect(state['unknowns']).toContain('the current turn states no visible goal text')
-    expect(state['unknowns']).toContain('no local objective could be read from the plan, the visible text, or the reasoning')
-    expect(state['unknowns']).toContain('no public check command was declared for this work')
-    expect(state['allowedScope']).toEqual(['notes.txt'])
-    expect(state['scopeKnown']).toBe(true)
+    expect(state['recent_reasoning']).toBeNull()
+    expect(state['current_executor']).toBe('strong')
+    expect(pendingTools(state)).toEqual(['write'])
     expect(harness.ran).toEqual(['write'])
   })
 
-  it('takes the goal from a reasoning-only parent turn and asks the Decision before dispatch', async () => {
+  it('takes the reasoning of the response that produced the pending batch', async () => {
     const harness = await setup({
       script: [
-        // A reasoning-only turn: the model never writes visible prose, so the goal
-        // can only come from its own reasoning statement.
+        // A reasoning-only turn: the model never writes visible prose.
         () => messageChunks('Update notes.txt so the child result is recorded.', [
           { id: 'call-1', name: 'write', args: { file_path: 'notes.txt', content: 'parent' } },
         ], 'reasoning'),
+        // The next response carries no reasoning; the earlier plan must not be reused.
+        () => [{
+          type: 'block-start', index: 0, blockType: 'tool-call',
+        }, {
+          type: 'tool-call-delta',
+          index: 0,
+          id: brandString<ToolCallId>('call-2'),
+          name: 'write',
+          argumentsDelta: JSON.stringify({ file_path: 'second.txt', content: 'parent' }),
+        }, {
+          type: 'block-end',
+          index: 0,
+          block: {
+            type: 'tool-call',
+            id: brandString<ToolCallId>('call-2'),
+            name: 'write',
+            arguments: JSON.stringify({ file_path: 'second.txt', content: 'parent' }),
+          },
+        }, { type: 'finish', reason: { kind: 'tool-calls' } }],
         () => messageChunks('continued'),
       ],
       respond: () => labelReply('strong'),
@@ -748,11 +807,16 @@ describe('host-triggered execution routing', () => {
     send(harness.agent)
     await harness.agent.whenIdle()
 
-    expect(harness.server.requests).toHaveLength(1)
-    const state = decisionState(harness)
-    expect(state['objective']).toBe('Update notes.txt so the child result is recorded.')
-    expect(state['objectiveSource']).toBe('assistant_reasoning')
-    expect(harness.ran).toEqual(['write'])
+    expect(harness.server.requests).toHaveLength(2)
+    expect(decisionState(harness, 0)['recent_reasoning'])
+      .toBe('Update notes.txt so the child result is recorded.')
+    // The second response stated no reasoning, so the field is null, not the
+    // first response's plan.
+    expect(decisionState(harness, 1)['recent_reasoning']).toBeNull()
+    // The settled batch of the first response is the second boundary's history.
+    const tools = decisionState(harness, 1)['tools'] as { recent: Record<string, unknown>[] }
+    expect(tools.recent).toEqual([{ name: 'write', path: 'notes.txt', status: 'completed' }])
+    expect(harness.ran).toEqual(['write', 'write'])
     expect(harness.executionAudit.find(line => line['kind'] === 'execution/strong'))
       .toMatchObject({ trigger: 'host', boundary: 'tool_batch', label: 'strong', action: 'parent' })
   })
@@ -1016,7 +1080,7 @@ describe('host-triggered execution routing', () => {
     expect(harness.executionAudit.some(line => line['kind'] === 'execution/fallback')).toBe(false)
   })
 
-  it('asks with an unknown scope when the pending call names no repository path', async () => {
+  it('asks with a pathless pending entry when the call names no repository path', async () => {
     const harness = await setup({
       script: [
         () => messageChunks('Inspect the repository state.', [
@@ -1031,9 +1095,10 @@ describe('host-triggered execution routing', () => {
 
     expect(harness.server.requests).toHaveLength(1)
     const state = decisionState(harness)
-    expect(state['allowedScope']).toEqual([])
-    expect(state['scopeKnown']).toBe(false)
-    expect(state['unknowns']).toContain('the pending pwsh call names no repository path')
+    const tools = state['tools'] as { pending: Record<string, unknown>[] }
+    expect(tools.pending).toEqual([{ name: 'pwsh', status: 'pending' }])
+    const serialized = JSON.stringify(state)
+    expect(serialized).not.toContain('git status')
     expect(harness.ran).toEqual(['pwsh'])
   })
 
@@ -1060,7 +1125,7 @@ describe('host-triggered execution routing', () => {
       .toMatchObject({ label: 'cheap', action: 'delegated', settlementKind: 'partial_unverified' })
   })
 
-  it('asks with an incomplete batch when the call is not visible in the assistant message', async () => {
+  it('asks for the single visible call when the batch cannot be placed', async () => {
     const harness = await setup({
       script: [() => messageChunks('idle')],
       respond: () => labelReply('strong'),
@@ -1075,7 +1140,8 @@ describe('host-triggered execution routing', () => {
     })
     expect(harness.server.requests).toHaveLength(0)
     // An Agent, but the call is not visible in the assistant message that would
-    // have produced it: the host judges the single call it can see.
+    // have produced it: the host judges the single call it can see, and the audit
+    // keeps the fact that the batch was incomplete.
     await executeModelToolFixture(harness.ctx, {
       callId: brandString<ToolCallId>('probe-2'),
       name: 'write',
@@ -1085,16 +1151,20 @@ describe('host-triggered execution routing', () => {
     })
     expect(harness.server.requests).toHaveLength(1)
     const state = decisionState(harness)
-    expect(state['pendingWork']).toMatchObject({ complete: false })
-    expect(state['unknowns']).toContain('the pending calls are not all visible in the assistant message that produced them')
+    expect(pendingTools(state)).toEqual(['write'])
+    expect(pendingPathsOf(state)).toEqual(['probe.txt'])
+    const suppressed = harness.executionAudit.filter(line => line['kind'] === 'execution/suppressed')
+    expect(suppressed).toEqual([])
+    const completed = harness.executionAudit.find(line => line['kind'] === 'execution/strong')
+    expect((completed?.['pendingOperation'] as { complete?: boolean } | undefined)?.complete).toBe(false)
     expect(readFileSync(join(harness.workspace, 'probe.txt'), 'utf8')).toBe('not-visible')
   })
 
-  it('bounds oversized pending arguments and still asks with a truncation marker', async () => {
+  it('never puts oversized pending arguments into the state', async () => {
     const harness = await setup({
       script: [
         () => messageChunks('Write a long note.', [
-          { id: 'call-1', name: 'write', args: { file_path: 'notes.txt', content: 'x'.repeat(2_000) } },
+          { id: 'call-1', name: 'write', args: { file_path: 'notes.txt', content: 'UNIQUE_BODY'.repeat(200) } },
         ]),
         () => messageChunks('done'),
       ],
@@ -1106,11 +1176,15 @@ describe('host-triggered execution routing', () => {
 
     expect(harness.server.requests).toHaveLength(1)
     const state = decisionState(harness)
-    const pending = state['pendingWork'] as { calls: readonly { arguments: Record<string, unknown> }[] }
-    expect(pending.calls[0]?.arguments['truncated']).toBe(true)
-    expect(String(pending.calls[0]?.arguments['excerpt'])).toContain('bytes omitted')
-    expect(state['unknowns']).toEqual(expect.arrayContaining([expect.stringContaining('excerpted')]))
+    expect(Object.keys(state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
+    expect(JSON.stringify(state)).not.toContain('UNIQUE_BODY')
+    expect(pendingTools(state)).toEqual(['write'])
     expect(harness.ran).toEqual(['write'])
+    // The host audit still records the complete argument size and digest.
+    const strong = harness.executionAudit.find(line => line['kind'] === 'execution/strong')
+    const calls = (strong?.['pendingOperation'] as { calls?: { argumentsBytes?: number; argumentsDigest?: string }[] } | undefined)?.calls
+    expect(calls?.[0]?.argumentsBytes).toBeGreaterThan(1_000)
+    expect(calls?.[0]?.argumentsDigest).toMatch(/^[0-9a-f]{64}$/u)
   })
 
   it('hands a truncated pending operation to the child as an excerpt, never as the complete arguments', async () => {
@@ -1149,11 +1223,11 @@ describe('host-triggered execution routing', () => {
     send(harness.agent)
     await harness.agent.whenIdle()
 
-    // A tight budget degrades the state; it never cancels the judgment.
+    // A tight budget degrades the reasoning, never cancels the judgment.
     expect(harness.server.requests).toHaveLength(1)
     const state = decisionState(harness)
     expect(new TextEncoder().encode(JSON.stringify(state)).length).toBeLessThanOrEqual(160)
-    expect(state['stage']).toBe('execution')
+    expect(Object.keys(state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
     expect(harness.executionAudit.some(line => line['kind'] === 'execution/suppressed')).toBe(false)
     expect(harness.ran).toEqual(['write'])
   })

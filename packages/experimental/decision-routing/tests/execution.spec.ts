@@ -1,11 +1,9 @@
 /**
- * Anonymized execution-label input: the Decision sees only the `strong` and
- * `cheap` labels, while the host keeps the real executor identity, the bounded
- * pending batch, and the configuration isolation that makes each path exclusive.
- *
- * Missing task facts are input fields here, never trigger rules: an unstated
- * objective, an unknown scope, an undeclared acceptance entry, and a truncated
- * argument excerpt all reach the Decision with an explicit marker.
+ * Minimal execution-label input: the Decision sees exactly the current
+ * executor label, the reasoning of the response that produced the pending
+ * batch, and the metadata of the settled and pending tool batches. Arguments,
+ * patches, file bodies, shell scripts, task packages, and host judgments never
+ * enter the state; the two labels stay anonymous.
  */
 
 import { createHash } from 'node:crypto'
@@ -19,24 +17,28 @@ import {
   DEFAULT_EXECUTION_LABELS,
   EXECUTION_IDENTITY_PLACEHOLDER,
   EXECUTION_QUESTION,
+  RECENT_REASONING_MAX_CHARS,
   anonymizeIdentity,
-  collectExecutionEvidence,
+  boundReasoning,
+  currentExecutorLabel,
   currentTask,
-  executionEvidenceDigest,
   executionPackage,
   executionQuestions,
   executionState,
+  executionStateDigest,
   leaksIdentity,
   mapExecutionChoice,
   pendingBatch,
   pendingCall,
   pendingPaths,
-  type ExecutionEvidence,
+  pendingToolMeta,
+  settledToolMeta,
+  type ExecutionStateInput,
   type PendingBatch,
   type PendingCall,
   type PendingCallRequest,
+  type ToolMeta,
 } from '../src/execution.ts'
-import type { SessionSignals } from '../src/signals.ts'
 import type { DecisionExecutionConfig } from '../src/types.ts'
 
 const KEY_ENV = 'DECISION_ROUTING_EXECUTION_TEST_KEY'
@@ -95,46 +97,19 @@ function batchFor(calls: readonly PendingCall[] = [callFor()], complete = true):
   return { calls, complete }
 }
 
-/** One complete evidence record; overrides exercise individual fields. */
-function evidenceFor(overrides: Partial<ExecutionEvidence> = {}): ExecutionEvidence {
-  return {
-    task: TASK,
-    objective: 'Handle the empty input in the table parser.',
-    objectiveSource: 'assistant_statement',
-    requirements: [],
-    observations: [{ source: 'read src/table.ts', fact: 'ok' }],
-    dependencies: ['src/table.ts'],
-    unknowns: ['no public check command was declared for this work'],
-    currentChanges: [],
-    allowedScope: ['src/table.ts'],
-    scopeKnown: true,
-    acceptance: {
-      command: null,
-      source: 'none',
-      coverage: 'No command was declared, so the host can verify only scope and settlement.',
-    },
-    batch: batchFor(),
-    resources: { remainingSegments: 1, remainingDecisions: 1 },
-    identities: ['base-provider', 'base-model', 'small', 'delegate:small', 'cheap-provider', 'cheap-model'],
-    ...overrides,
-  }
+/** One tool metadata entry. */
+function toolMeta(overrides: Partial<ToolMeta> = {}): ToolMeta {
+  return { name: 'edit', paths: ['src/table.ts'], status: 'pending', ...overrides }
 }
 
-/** Empty tracked facts for one synthetic step. */
-function signalsFor(overrides: Partial<SessionSignals> = {}): SessionSignals {
+/** One minimal state input; overrides exercise individual facts. */
+function stateFor(overrides: Partial<ExecutionStateInput> = {}): ExecutionStateInput {
   return {
-    turn: 1,
-    step: 2,
-    batches: [],
-    changedFiles: [],
-    plan: [],
-    planStep: 0,
-    lastAssistant: '',
-    lastReasoning: '',
-    claimStep: 0,
-    lastTestOutcome: undefined,
-    lastError: undefined,
-    repeatedErrors: 0,
+    currentExecutor: 'strong',
+    recentReasoning: 'Handle the empty input in the table parser.',
+    recent: [],
+    pending: [toolMeta()],
+    identities: [],
     ...overrides,
   }
 }
@@ -157,8 +132,9 @@ async function newSession(messages: readonly string[] = [TASK]): Promise<Session
 
 describe('executor identity anonymization', () => {
   it('replaces provider, model, candidate, and legacy option names with one placeholder', () => {
+    const identities = ['base-provider', 'base-model', 'small', 'delegate:small', 'cheap-provider', 'cheap-model']
     const text = 'Run with base-provider/base-model, then delegate:small through cheap-model; keep BAKE_MODEL untouched.'
-    const anonymized = anonymizeIdentity(text, evidenceFor().identities)
+    const anonymized = anonymizeIdentity(text, identities)
     expect(anonymized).toContain(`${EXECUTION_IDENTITY_PLACEHOLDER}/`)
     expect(anonymized).not.toContain('base-model')
     expect(anonymized).not.toContain('delegate:small')
@@ -183,116 +159,186 @@ describe('executor identity anonymization', () => {
   })
 })
 
-describe('anonymized native state', () => {
-  it('carries the documented fields and no executor identity', () => {
-    const built = executionState(evidenceFor(), 4096)
-    expect(Object.keys(built.state).sort()).toEqual([
-      'acceptance',
-      'allowedScope',
-      'currentChanges',
-      'dependencies',
-      'objective',
-      'objectiveSource',
-      'observations',
-      'pendingWork',
-      'requirements',
-      'resources',
-      'scopeKnown',
-      'stage',
-      'task',
-      'unknowns',
-    ])
+describe('minimal native state', () => {
+  it('carries exactly the three agreed fields and nothing else', () => {
+    const built = executionState(stateFor(), 4096)
+    expect(Object.keys(built.state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
+    const tools = built.state['tools'] as Record<string, unknown>
+    expect(Object.keys(tools).sort()).toEqual(['pending', 'recent'])
+    const pending = tools['pending'] as Record<string, unknown>[]
+    expect(Object.keys(pending[0] ?? {}).sort()).toEqual(['name', 'path', 'status'])
     expect(built.redacted).toBe(false)
+  })
+
+  it('never carries arguments, patches, file bodies, task packages, scope, acceptance, or digests', () => {
+    const pending = pendingBatch(undefined, {
+      calls: [
+        { callId: 'call-1', tool: 'edit', arguments: { path: 'src/table.ts', old_string: 'UNIQUE_OLD', new_string: 'UNIQUE_NEW' } },
+        { callId: 'call-2', tool: 'write', arguments: { path: 'src/new.ts', content: 'UNIQUE_BODY' } },
+        { callId: 'call-3', tool: 'apply_patch', arguments: { patch: '*** Update File: src/a.ts\n+UNIQUE_PATCH' } },
+      ],
+      complete: true,
+    }, 4096)
+    const built = executionState(stateFor({ pending: pendingToolMeta(pending.calls) }), 4096)
     const serialized = JSON.stringify(built.state)
-    expect(serialized).not.toMatch(/base-provider|base-model|cheap-provider|cheap-model|delegate:/u)
-    expect(serialized).not.toContain('"baseline"')
+    expect(serialized).not.toContain('UNIQUE_OLD')
+    expect(serialized).not.toContain('UNIQUE_NEW')
+    expect(serialized).not.toContain('UNIQUE_BODY')
+    expect(serialized).not.toContain('UNIQUE_PATCH')
+    for (const forbidden of [
+      'old_string', 'new_string', 'content', 'patch', 'arguments', 'callId', 'digest', 'excerpt',
+      'task', 'objective', 'requirements', 'observations', 'dependencies', 'unknowns',
+      'currentChanges', 'allowedScope', 'acceptance', 'resources', 'stage', 'truncation',
+    ]) {
+      expect(serialized).not.toContain(`"${forbidden}"`)
+    }
+  })
+
+  it('keeps the current executor label and no provider or model', () => {
+    const strong = executionState(stateFor({ currentExecutor: 'strong' }), 4096)
+    const cheap = executionState(stateFor({ currentExecutor: 'cheap' }), 4096)
+    expect(strong.state['current_executor']).toBe('strong')
+    expect(cheap.state['current_executor']).toBe('cheap')
+    const serialized = JSON.stringify(cheap.state)
     expect(serialized).not.toContain('"provider"')
     expect(serialized).not.toContain('"model"')
     expect(serialized).not.toContain('"effort"')
-    expect(serialized).not.toContain('"criteria"')
-    expect(leaksIdentity(serialized, evidenceFor().identities)).toBe(false)
+    expect(serialized).not.toContain('"candidate"')
   })
 
-  it('anonymizes an identity written inside the task and inside free text facts', () => {
-    const built = executionState(evidenceFor({
-      task: 'Ask base-model to fix it.',
-      objective: 'Continue what cheap-model started.',
-      requirements: ['Do not switch to cheap-provider again.'],
-      observations: [{ source: 'read src/table.ts', fact: 'error from base-model' }],
+  it('maps the running selection to the current executor label without hardcoding one', () => {
+    const cheap = { provider: 'cheap-provider', model: 'cheap-model' }
+    expect(currentExecutorLabel(cheap, cheap)).toBe('cheap')
+    expect(currentExecutorLabel({ provider: 'parent-provider', model: 'parent-model' }, cheap)).toBe('strong')
+    expect(currentExecutorLabel(undefined, cheap)).toBe('strong')
+    expect(currentExecutorLabel({ provider: 'parent-provider', model: 'parent-model' }, undefined)).toBe('strong')
+  })
+
+  it('uses path for one target, paths for several, and omits both when none is declared', () => {
+    const built = executionState(stateFor({
+      pending: [
+        toolMeta({ name: 'edit', paths: ['src/a.ts'] }),
+        toolMeta({ name: 'read', paths: ['src/a.ts', 'src/b.ts'] }),
+        toolMeta({ name: 'pwsh', paths: [] }),
+      ],
+    }), 4096)
+    const pending = (built.state['tools'] as { pending: Record<string, unknown>[] }).pending
+    expect(pending[0]).toEqual({ name: 'edit', path: 'src/a.ts', status: 'pending' })
+    expect(pending[1]).toEqual({ name: 'read', paths: ['src/a.ts', 'src/b.ts'], status: 'pending' })
+    expect(pending[2]).toEqual({ name: 'pwsh', status: 'pending' })
+  })
+
+  it('keeps the recent and pending order and states each status', () => {
+    const built = executionState(stateFor({
+      recent: [
+        { name: 'read', paths: ['src/a.ts'], status: 'completed' },
+        { name: 'edit', paths: ['src/b.ts'], status: 'failed' },
+      ],
+      pending: [
+        { name: 'grep', paths: [], status: 'pending' },
+        { name: 'write', paths: ['src/c.ts'], status: 'pending' },
+      ],
+    }), 4096)
+    const tools = built.state['tools'] as { recent: Record<string, unknown>[]; pending: Record<string, unknown>[] }
+    expect(tools.recent).toEqual([
+      { name: 'read', path: 'src/a.ts', status: 'completed' },
+      { name: 'edit', path: 'src/b.ts', status: 'failed' },
+    ])
+    expect(tools.pending.map(entry => entry['name'])).toEqual(['grep', 'write'])
+    expect(tools.pending.every(entry => entry['status'] === 'pending')).toBe(true)
+  })
+
+  it('builds a minimal entry for a read, a search, a shell, an edit, and an unknown tool', () => {
+    const pending = pendingBatch(undefined, {
+      calls: [
+        { callId: 'c1', tool: 'read', arguments: { path: 'src/a.ts' } },
+        { callId: 'c2', tool: 'grep', arguments: { pattern: 'needle', path: 'src' } },
+        { callId: 'c3', tool: 'pwsh', arguments: { command: 'git status --short' } },
+        { callId: 'c4', tool: 'edit', arguments: { path: 'src/b.ts', old_string: 'a', new_string: 'b' } },
+        { callId: 'c5', tool: 'mystery', arguments: { mode: 'other' } },
+      ],
+      complete: true,
+    }, 4096)
+    const built = executionState(stateFor({ pending: pendingToolMeta(pending.calls) }), 4096)
+    const entries = (built.state['tools'] as { pending: Record<string, unknown>[] }).pending
+    expect(entries).toEqual([
+      { name: 'read', path: 'src/a.ts', status: 'pending' },
+      { name: 'grep', path: 'src', status: 'pending' },
+      { name: 'pwsh', status: 'pending' },
+      { name: 'edit', path: 'src/b.ts', status: 'pending' },
+      { name: 'mystery', status: 'pending' },
+    ])
+    // A shell command body never appears, and an unknown tool keeps name and status.
+    expect(JSON.stringify(built.state)).not.toContain('git status')
+  })
+
+  it('keeps a structured subcommand and never a shell command body', () => {
+    const pending = pendingBatch(undefined, {
+      calls: [
+        { callId: 'c1', tool: 'str_replace_editor', arguments: { command: 'view', path: 'src/a.ts' } },
+        { callId: 'c2', tool: 'pwsh', arguments: { command: 'test' } },
+      ],
+      complete: true,
+    }, 4096)
+    const built = executionState(stateFor({ pending: pendingToolMeta(pending.calls) }), 4096)
+    const entries = (built.state['tools'] as { pending: Record<string, unknown>[] }).pending
+    expect(entries[0]).toEqual({ name: 'str_replace_editor', path: 'src/a.ts', operation: 'view', status: 'pending' })
+    expect(entries[1]).toEqual({ name: 'pwsh', status: 'pending' })
+  })
+
+  it('serializes null when the response carried no reasoning', () => {
+    const built = executionState(stateFor({ recentReasoning: null }), 4096)
+    expect(built.state['recent_reasoning']).toBeNull()
+    expect(built.state['current_executor']).toBe('strong')
+    expect(built.state['tools']).toBeDefined()
+  })
+
+  it('keeps the original reasoning when it is short enough', () => {
+    const reasoning = 'Spacing  and punctuation must stay exactly as written.'
+    const built = executionState(stateFor({ recentReasoning: reasoning }), 4096)
+    expect(built.state['recent_reasoning']).toBe(reasoning)
+  })
+
+  it('anonymizes an identity inside the reasoning, a path, and a tool name', () => {
+    const built = executionState(stateFor({
+      currentExecutor: 'strong',
+      recentReasoning: 'Continue what cheap-model started.',
+      pending: [toolMeta({ name: 'cheap-model', paths: ['src/cheap-model/editor.ts'] })],
+      identities: ['cheap-model', 'cheap-provider'],
     }), 4096)
     const serialized = JSON.stringify(built.state)
-    expect(serialized).not.toMatch(/base-model|cheap-model|cheap-provider/u)
+    expect(serialized).not.toMatch(/cheap-model|cheap-provider/u)
     expect(serialized).toContain(EXECUTION_IDENTITY_PLACEHOLDER)
   })
 
-  it('anonymizes a declared acceptance command', () => {
-    const built = executionState(evidenceFor({
-      acceptance: { command: 'run base-model check', source: 'parent_declaration', coverage: 'one command' },
-    }), 4096)
-    expect(built.state['acceptance']).toMatchObject({ command: `run ${EXECUTION_IDENTITY_PLACEHOLDER} check` })
+  it('truncates long reasoning deterministically with an explicit marker', () => {
+    const reasoning = `${'A'.repeat(4_000)}MIDDLE${'Z'.repeat(4_000)}`
+    const first = executionState(stateFor({ recentReasoning: reasoning }), 65_536)
+    const second = executionState(stateFor({ recentReasoning: reasoning }), 65_536)
+    const value = first.state['recent_reasoning'] as string
+    expect(value.length).toBeLessThanOrEqual(RECENT_REASONING_MAX_CHARS)
+    expect(value).toContain('[truncated:')
+    expect(value).toContain(`of ${String(reasoning.length)} chars`)
+    expect(value.startsWith('A')).toBe(true)
+    expect(value.endsWith('Z')).toBe(true)
+    expect(value).not.toContain('MIDDLE')
+    expect(second.state['recent_reasoning']).toBe(value)
+    // Nothing was summarized or rewritten: the kept head and tail are verbatim.
+    expect(value.slice(0, 100)).toBe(reasoning.slice(0, 100))
   })
 
-  it('replaces an identity that is also a structural value instead of cancelling the judgment', () => {
-    const built = executionState(evidenceFor({
-      identities: ['write'],
-      batch: batchFor([callFor({ tool: 'write', arguments: { path: 'src/table.ts' } })]),
-    }), 4096)
-    expect(JSON.stringify(built.state)).not.toMatch(/write/u)
-    expect(JSON.stringify(built.state)).toContain(EXECUTION_IDENTITY_PLACEHOLDER)
+  it('bounds the reasoning to the documented limit even when the budget is larger', () => {
+    const reasoning = 'x'.repeat(10_000)
+    expect(boundReasoning(reasoning, RECENT_REASONING_MAX_CHARS).length).toBeLessThanOrEqual(RECENT_REASONING_MAX_CHARS)
+    const built = executionState(stateFor({ recentReasoning: reasoning }), 65_536)
+    expect((built.state['recent_reasoning'] as string).length).toBeLessThanOrEqual(RECENT_REASONING_MAX_CHARS)
   })
 
-  it('omits an undeclared acceptance command instead of inventing one', () => {
-    const built = executionState(evidenceFor(), 4096)
-    expect(built.state['acceptance']).toMatchObject({ command: null, source: 'none' })
-  })
-
-  it('serializes an unstated objective and an unknown scope as explicit unknowns', () => {
-    const built = executionState(evidenceFor({
-      objective: null,
-      objectiveSource: 'none',
-      allowedScope: [],
-      scopeKnown: false,
-      unknowns: ['no local objective could be read from the plan, the visible text, or the reasoning'],
-      batch: batchFor([callFor({ tool: 'write', arguments: { content: 'x' } })]),
-    }), 4096)
-    expect(built.state['objective']).toBeNull()
-    expect(built.state['objectiveSource']).toBe('none')
-    expect(built.state['scopeKnown']).toBe(false)
-    expect(built.state['allowedScope']).toEqual([])
-    expect(built.state['unknowns']).toEqual(['no local objective could be read from the plan, the visible text, or the reasoning'])
-  })
-
-  it('drops optional sections to fit the budget and records what it dropped', () => {
-    const built = executionState(evidenceFor({
-      observations: Array.from({ length: 6 }, (_, index) => ({
-        source: `read src/module-${String(index)}.ts`,
-        fact: 'ok',
-      })),
-      unknowns: Array.from({ length: 6 }, (_, index) => `unknown fact number ${String(index)} with some text`),
-      requirements: ['Keep the public API unchanged and document every new option.'],
-    }), 420)
-    expect(bytesOf(built.state)).toBeLessThanOrEqual(420)
-    expect(built.state['stage']).toBe('execution')
-    expect(built.state['pendingWork']).toBeDefined()
-    const truncation = built.state['truncation'] as { omitted?: readonly string[] } | undefined
-    expect(truncation?.omitted?.length).toBeGreaterThan(0)
-  })
-
-  it('keeps a minimal legal request instead of cancelling under a tiny budget', () => {
-    const built = executionState(evidenceFor(), 200)
-    expect(bytesOf(built.state)).toBeLessThanOrEqual(200)
-    expect(built.state['stage']).toBe('execution')
-    expect(built.state['pendingWork']).toMatchObject({ calls: [{ tool: 'edit' }] })
-    const truncation = built.state['truncation'] as { omitted?: readonly string[] } | undefined
-    expect(truncation?.omitted).toContain('objective')
-  })
-
-  it('shortens the task text and states the truncation when only the task can absorb the budget', () => {
-    const built = executionState(evidenceFor({ task: 'x'.repeat(2_000) }), 900)
-    expect(bytesOf(built.state)).toBeLessThanOrEqual(900)
-    const truncation = built.state['truncation'] as { task?: { shownBytes: number; totalBytes: number } } | undefined
-    expect(truncation?.task?.totalBytes).toBe(2_000)
-    expect(truncation?.task?.shownBytes).toBeLessThan(2_000)
+  it('shrinks the reasoning first so a small budget still carries the three fields', () => {
+    const built = executionState(stateFor({ recentReasoning: 'y'.repeat(10_000) }), 220)
+    expect(bytesOf(built.state)).toBeLessThanOrEqual(220)
+    expect(Object.keys(built.state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
+    expect(built.state['recent_reasoning']).toContain('[truncated:')
   })
 })
 
@@ -306,14 +352,24 @@ describe('execution question and answer mapping', () => {
     expect(Object.keys(question?.criteria ?? {})).toEqual(['strong', 'cheap'])
   })
 
-  it('asks a symmetric cost-and-quality question without biasing one label', () => {
+  it('names the three state inputs and weighs quality, handoff, verification, and rework', () => {
     const text = executionQuestions(DEFAULT_EXECUTION_LABELS)[EXECUTION_QUESTION]?.instructions ?? ''
+    expect(text).toContain('recent reasoning')
+    expect(text).toContain('tool history')
+    expect(text).toContain('pending tools')
     expect(text).toContain('lower total cost')
-    expect(text).toContain('handoff and verification overhead')
-    expect(text).toContain('review, repair, or redo')
-    expect(text).toContain('Neither executor has been measured here')
-    expect(text).toContain('marked unknown')
-    expect(text).not.toMatch(/continue only|only when|delegate only|must hand off/iu)
+    expect(text).toContain('quality')
+    expect(text).toContain('handoff')
+    expect(text).toContain('verification')
+    expect(text).toContain('rework')
+    expect(text).toContain('missing or null')
+    expect(text).toContain('Neither label is preferred')
+  })
+
+  it('does not force one label or rewrite the native choice as a threshold', () => {
+    const text = executionQuestions(DEFAULT_EXECUTION_LABELS)[EXECUTION_QUESTION]?.instructions ?? ''
+    expect(text).not.toMatch(/must (?:choose|hand|delegate)|only when|prefer cheap|always cheap/iu)
+    expect(text).not.toMatch(/probability|threshold|confidence/iu)
   })
 
   it('anonymizes label text that names a configured executor', () => {
@@ -350,6 +406,11 @@ describe('pending batch bounding', () => {
     expect(pendingPaths('D:/ws', 'write', { file_path: 'D:\\ws\\src\\b.ts' })).toEqual(['src/b.ts'])
   })
 
+  it('reads every declared path, including a paths list', () => {
+    expect(pendingPaths(undefined, 'read', { paths: ['src/a.ts', 'src/b.ts'] })).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(pendingPaths('C:/ws', 'read', { path: 'src/a.ts', paths: ['C:\\ws\\src\\b.ts'] })).toEqual(['src/a.ts', 'src/b.ts'])
+  })
+
   it('reads the paths an apply_patch names in its own patch text', () => {
     const patch = ['*** Begin Patch', '*** Update File: src/a.ts', '*** Add File: src/b.ts', '*** End Patch'].join('\n')
     expect(pendingPaths(undefined, 'apply_patch', { patch })).toEqual(['src/a.ts', 'src/b.ts'])
@@ -364,6 +425,7 @@ describe('pending batch bounding', () => {
   it('names no path for arguments that are not an object', () => {
     expect(pendingPaths(undefined, 'edit', 'raw text arguments')).toEqual([])
     expect(pendingPaths(undefined, 'edit', undefined)).toEqual([])
+    expect(pendingPaths(undefined, 'pwsh', { command: 'git status' })).toEqual([])
   })
 
   it('keeps a call that names no path as an unscoped input fact', () => {
@@ -410,26 +472,97 @@ describe('pending batch bounding', () => {
   })
 })
 
-describe('evidence collection', () => {
-  /** Collect evidence for one synthetic step. */
-  function collect(
-    session: Session,
-    signals: SessionSignals,
-    batch: PendingBatch = batchFor(),
-    observationBytes = 512,
-    remainingDecisions = 1,
-  ): ExecutionEvidence {
-    return collectExecutionEvidence({
-      session,
-      signals,
-      batch,
-      observationBytes,
-      remainingSegments: 1,
-      remainingDecisions,
-      identities: [],
-    })
-  }
+describe('settled tool metadata', () => {
+  it('states completed and failed calls without their arguments or results', () => {
+    expect(settledToolMeta([
+      { tool: 'read', ok: true, paths: ['src/a.ts'] },
+      { tool: 'edit', ok: false, paths: ['src/b.ts'], operation: 'str_replace' },
+    ])).toEqual([
+      { name: 'read', paths: ['src/a.ts'], status: 'completed' },
+      { name: 'edit', paths: ['src/b.ts'], operation: 'str_replace', status: 'failed' },
+    ])
+  })
+})
 
+describe('state digest', () => {
+  it('keeps one digest for one submitted state and forms another for changed work', () => {
+    const first = executionState(stateFor(), 4096)
+    const second = executionState(stateFor(), 4096)
+    expect(executionStateDigest(first.state)).toBe(executionStateDigest(second.state))
+    const changed = executionState(stateFor({ pending: [toolMeta({ paths: ['src/other.ts'] })] }), 4096)
+    expect(executionStateDigest(changed.state)).not.toBe(executionStateDigest(first.state))
+  })
+})
+
+describe('cheap executor package', () => {
+  it('states the pending operation, the scope, the settled facts, and its stop condition', () => {
+    const built = executionPackage({
+      recentReasoning: 'Fix the empty input in the table parser.',
+      recent: [{ name: 'read', paths: ['src/table.ts'], status: 'completed' }],
+      batch: batchFor(),
+    })
+    expect(built.scopePrefixes).toEqual(['src/table.ts'])
+    expect(built.request.scope).toBe('src/table.ts')
+    expect(built.request.goal).toContain('Fix the empty input in the table parser.')
+    expect(built.request.goal).toContain('pending edit operation')
+    expect(built.request.goal).toContain('not executed yet')
+    expect(built.request.direction).toContain('old_string')
+    expect(built.request.facts).toContain('read src/table.ts: completed')
+    expect(built.request.acceptance).toBe('')
+    expect(built.request.stopIf).not.toBe('')
+  })
+
+  it('states that no prior evidence exists when the settled batch is empty', () => {
+    const built = executionPackage({ recentReasoning: null, recent: [], batch: batchFor() })
+    expect(built.request.facts).toBe('No prior tool evidence is available; inspect the allowed paths first.')
+    expect(built.request.goal).toContain('the parent did not run')
+  })
+
+  it('does not anonymize the executor package the child receives', () => {
+    const built = executionPackage({
+      recentReasoning: 'Reuse what base-model built.',
+      recent: [{ name: 'read', paths: ['src/table.ts'], status: 'completed' }],
+      batch: batchFor(),
+    })
+    expect(built.request.goal).toContain('base-model')
+  })
+
+  it('carries every call of the batch and its own scope', () => {
+    const built = executionPackage({
+      recentReasoning: null,
+      recent: [],
+      batch: batchFor([
+        callFor({ callId: 'call-1', tool: 'read', arguments: { file_path: 'notes.txt' } }),
+        callFor({ callId: 'call-2', tool: 'write', arguments: { file_path: 'notes.txt', content: 'x' } }),
+      ]),
+    })
+    expect(built.scopePrefixes).toEqual(['notes.txt'])
+    expect(built.request.goal).toContain('pending read, write operations on notes.txt')
+    expect(built.request.direction.split('\n').filter(line => line.startsWith('- '))).toHaveLength(2)
+  })
+
+  it('names an unknown scope without inventing one', () => {
+    const built = executionPackage({
+      recentReasoning: null,
+      recent: [],
+      batch: batchFor([callFor({ tool: 'write', arguments: { content: 'x' } })]),
+    })
+    expect(built.scopePrefixes).toEqual([REPOSITORY_SCOPE])
+    expect(built.request.scope).toContain('the whole repository is in scope')
+  })
+
+  it('states that a truncated argument is an excerpt, never the complete operation', () => {
+    const built = executionPackage({
+      recentReasoning: 'Write the note.',
+      recent: [],
+      batch: batchFor([callFor({ tool: 'write', arguments: { path: 'notes.txt', content: 'x'.repeat(500) } }, 64)]),
+    })
+    expect(built.request.direction).toContain('excerpt only')
+    expect(built.request.direction).toContain('not the complete arguments')
+  })
+})
+
+describe('execution context helpers', () => {
   it('reads the claimed step message as the task, falling back past an empty one', async () => {
     const session = await newSession()
     expect(currentTask(session, [createUserMessage({
@@ -440,234 +573,6 @@ describe('evidence collection', () => {
     // A newest derived user message with no text is skipped, not returned.
     session.append('user/message', createUserMessage({ content: [], source: { kind: 'user' } }), { surfaceOp: 'append' })
     expect(currentTask(session, [])).toBe(TASK)
-  })
-
-  it('keeps no observation when the budget cannot hold any bytes', async () => {
-    const session = await newSession()
-    const evidence = collectExecutionEvidence({
-      session,
-      signals: signalsFor({ lastAssistant: 'Fix the parser.' }),
-      batch: batchFor(),
-      observationBytes: 1,
-      remainingSegments: 1,
-      remainingDecisions: 1,
-      identities: [],
-    })
-    expect(evidence.observations).toEqual([])
-  })
-
-  it('keeps only the newest observations that fit the budget', async () => {
-    const session = await newSession()
-    const outcome = (tool: string) => ({ tool, ok: true, path: `src/${tool}.ts` })
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Fix the parser.',
-      batches: [{ step: 1, outcomes: [outcome('read'), outcome('grep'), outcome('find')] }],
-    }), batchFor(), 60)
-    expect(evidence.observations.length).toBeGreaterThan(0)
-    expect(evidence.observations.length).toBeLessThan(3)
-  })
-
-  it('names a shell outcome by command class and reports its test counts', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Run the suite.',
-      batches: [{ step: 1, outcomes: [{ tool: 'bash', ok: true, commandClass: 'test', tests: { passed: 4, failed: 0 } }] }],
-    }))
-    expect(evidence.observations[0]).toEqual({ source: 'bash test', fact: 'ok; 4 passed 0 failed' })
-  })
-
-  it('declares no acceptance for an intent line without a command', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({ lastAssistant: 'Work intent: goal fix it; acceptance' }))
-    expect(evidence.acceptance.command).toBeNull()
-    expect(evidence.acceptance.source).toBe('none')
-  })
-
-  it('trims the sentence terminator from a declared acceptance command', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Work intent: goal fix it; acceptance node --test a.test.js。',
-    }))
-    expect(evidence.acceptance.command).toBe('node --test a.test.js')
-  })
-
-  it('prefers the in-progress plan item as the objective', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Work intent: goal something else; acceptance unknown',
-      plan: [{ content: 'Fix the parser', status: 'in_progress' }],
-    }))
-    expect(evidence.objective).toBe('Fix the parser')
-    expect(evidence.objectiveSource).toBe('todo_plan')
-  })
-
-  it('takes the goal from the parent reasoning when it writes no visible text', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastReasoning: 'Make pending body reads reject with an AbortError on shutdown.',
-    }))
-    expect(evidence.objective).toBe('Make pending body reads reject with an AbortError on shutdown.')
-    expect(evidence.objectiveSource).toBe('assistant_reasoning')
-  })
-
-  it('prefers visible text over reasoning for the goal', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Fix the shutdown race in Response.',
-      lastReasoning: 'An earlier plan that the visible answer replaced.',
-    }))
-    expect(evidence.objective).toBe('Fix the shutdown race in Response.')
-    expect(evidence.objectiveSource).toBe('assistant_statement')
-  })
-
-  it('records a goal-less, scope-less turn as input facts instead of skipping the judgment', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor(), batchFor([callFor({ tool: 'write', arguments: { content: 'x' } })]))
-    expect(evidence.objective).toBeNull()
-    expect(evidence.objectiveSource).toBe('none')
-    expect(evidence.scopeKnown).toBe(false)
-    expect(evidence.allowedScope).toEqual([])
-    expect(evidence.unknowns).toEqual([
-      'no in-progress plan item was declared',
-      'the current turn states no visible goal text',
-      'the current turn states no reasoning text',
-      'no local objective could be read from the plan, the visible text, or the reasoning',
-      'the pending write call names no repository path',
-      'no public check command was declared for this work',
-    ])
-  })
-
-  it('records a truncated pending call as a known unknown', async () => {
-    const session = await newSession()
-    const truncated = callFor({ tool: 'write', arguments: { path: 'notes.txt', content: 'x'.repeat(500) } }, 64)
-    const evidence = collect(session, signalsFor({ lastAssistant: 'Write the note.' }), batchFor([truncated]))
-    expect(truncated.truncated).toBe(true)
-    expect(evidence.unknowns).toContain(
-      'the arguments of the pending write call are excerpted: '
-        + `${String(new TextEncoder().encode(truncated.summary).length)} of ${String(truncated.argumentsBytes)} bytes shown`,
-    )
-  })
-
-  it('records an incomplete batch as a known unknown', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({ lastAssistant: 'Write the note.' }), batchFor([callFor()], false))
-    expect(evidence.unknowns).toContain('the pending calls are not all visible in the assistant message that produced them')
-  })
-
-  it('keeps the newest user text as the task and the other user text as requirements', async () => {
-    const session = await newSession([TASK, 'Keep the public API unchanged.'])
-    const evidence = collect(session, signalsFor({ lastAssistant: 'Update the parser.' }), batchFor(), 512, 2)
-    expect(evidence.task).toBe('Keep the public API unchanged.')
-    expect(evidence.requirements).toEqual([TASK])
-    expect(evidence.requirements).not.toContain(evidence.task)
-    expect(evidence.resources).toEqual({ remainingSegments: 1, remainingDecisions: 2 })
-  })
-
-  it('reports unknowns from repeated errors, failing tests, and a missing check', async () => {
-    const session = await newSession()
-    const evidence = collect(session, signalsFor({
-      lastAssistant: 'Fix the parser.',
-      repeatedErrors: 2,
-      lastError: { tool: 'edit', code: 'ENOENT' },
-      lastTestOutcome: {
-        tool: 'bash',
-        ok: false,
-        commandClass: 'test',
-        tests: { passed: 1, failed: 3 },
-      },
-    }))
-    expect(evidence.unknowns).toEqual([
-      'no in-progress plan item was declared',
-      'the current turn states no reasoning text',
-      'repeated edit error ENOENT (2 times)',
-      'failing tests reported: 3',
-      'no public check command was declared for this work',
-    ])
-  })
-})
-
-describe('evidence digest', () => {
-  it('keeps one digest for the same work and evidence', () => {
-    expect(executionEvidenceDigest(evidenceFor())).toBe(executionEvidenceDigest(evidenceFor()))
-  })
-
-  it('keeps the digest stable when only an outcome detail changes', () => {
-    const changed = evidenceFor({ observations: [{ source: 'read src/table.ts', fact: 'error ENOENT' }] })
-    expect(executionEvidenceDigest(changed)).toBe(executionEvidenceDigest(evidenceFor()))
-  })
-
-  it('forms a new digest for a new call, scope, changed file, or dependency', () => {
-    const base = executionEvidenceDigest(evidenceFor())
-    expect(executionEvidenceDigest(evidenceFor({
-      batch: batchFor([callFor({ arguments: { path: 'src/table.ts', old_string: 'a', new_string: 'c' } })]),
-    }))).not.toBe(base)
-    expect(executionEvidenceDigest(evidenceFor({ allowedScope: ['src/other.ts'] }))).not.toBe(base)
-    expect(executionEvidenceDigest(evidenceFor({ currentChanges: ['src/table.ts'] }))).not.toBe(base)
-    expect(executionEvidenceDigest(evidenceFor({ dependencies: ['src/table.ts', 'src/b.ts'] }))).not.toBe(base)
-  })
-})
-
-describe('cheap executor package', () => {
-  it('states the pending operation, the scope, the facts, and its stop condition', () => {
-    const built = executionPackage(evidenceFor())
-    expect(built.scopePrefixes).toEqual(['src/table.ts'])
-    expect(built.request.scope).toBe('src/table.ts')
-    expect(built.request.goal).toContain('pending edit operation')
-    expect(built.request.goal).toContain('not executed yet')
-    expect(built.request.direction).toContain('old_string')
-    expect(built.request.facts).toContain('read src/table.ts')
-    expect(built.request.facts).toContain('unknown:')
-    expect(built.request.acceptance).toBe('')
-    expect(built.request.stopIf).not.toBe('')
-  })
-
-  it('states that no prior evidence exists when the fact list is empty', () => {
-    const built = executionPackage(evidenceFor({ observations: [], dependencies: [], unknowns: [] }))
-    expect(built.request.facts).toBe('No prior tool evidence is available; inspect the allowed paths first.')
-  })
-
-  it('does not anonymize the executor package the child receives', () => {
-    const built = executionPackage(evidenceFor({
-      objective: 'Reuse what base-model built.',
-      observations: [{ source: 'read src/table.ts', fact: 'base-model note' }],
-    }))
-    expect(built.request.goal).toContain('base-model')
-    expect(built.request.facts).toContain('base-model note')
-  })
-
-  it('carries every call of the batch and its own scope', () => {
-    const built = executionPackage(evidenceFor({
-      batch: batchFor([
-        callFor({ callId: 'call-1', tool: 'read', arguments: { file_path: 'notes.txt' } }),
-        callFor({ callId: 'call-2', tool: 'write', arguments: { file_path: 'notes.txt', content: 'x' } }),
-      ]),
-      allowedScope: ['notes.txt'],
-    }))
-    expect(built.scopePrefixes).toEqual(['notes.txt'])
-    expect(built.request.goal).toContain('pending read, write operations on notes.txt')
-    expect(built.request.direction.split('\n').filter(line => line.startsWith('- '))).toHaveLength(2)
-  })
-
-  it('names an unknown scope without inventing one', () => {
-    const built = executionPackage(evidenceFor({
-      objective: null,
-      objectiveSource: 'none',
-      allowedScope: [],
-      scopeKnown: false,
-      batch: batchFor([callFor({ tool: 'write', arguments: { content: 'x' } })]),
-    }))
-    expect(built.scopePrefixes).toEqual([REPOSITORY_SCOPE])
-    expect(built.request.scope).toContain('the whole repository is in scope')
-    expect(built.request.goal).toContain('the parent did not run')
-  })
-
-  it('states that a truncated argument is an excerpt, never the complete operation', () => {
-    const built = executionPackage(evidenceFor({
-      batch: batchFor([callFor({ tool: 'write', arguments: { path: 'notes.txt', content: 'x'.repeat(500) } }, 64)]),
-      allowedScope: ['notes.txt'],
-    }))
-    expect(built.request.direction).toContain('excerpt only')
-    expect(built.request.direction).toContain('not the complete arguments')
   })
 })
 
@@ -711,7 +616,7 @@ describe('configuration isolation', () => {
       .toThrow(/maxDecisionsPerTask is required/u)
   })
 
-  it('requires the observation budget that bounds the submitted facts', () => {
+  it('requires the observation budget that bounds the cheap package excerpt', () => {
     const { maxToolSummaryBytes: _noSummary, ...withoutSummary } = baseConfig()
     expect(() => resolveConfig(withoutSummary))
       .toThrow(/maxToolSummaryBytes is required/u)

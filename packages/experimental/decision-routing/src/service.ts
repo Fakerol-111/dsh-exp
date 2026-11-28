@@ -47,14 +47,16 @@ import {
 import {
   CHEAP_LABEL,
   STRONG_LABEL,
-  collectExecutionEvidence,
+  currentExecutorLabel,
   currentTask,
-  executionEvidenceDigest,
   executionPackage,
   executionQuestions,
   executionState,
+  executionStateDigest,
   mapExecutionChoice,
   pendingBatch,
+  pendingToolMeta,
+  settledToolMeta,
   type PendingBatch,
   type PendingBatchRequest,
 } from './execution.ts'
@@ -763,11 +765,12 @@ export class DecisionRoutingService extends Service {
    * shared workspace.
    *
    * Only objective execution constraints suppress a judgment: a disabled route, a
-   * delegated child Session, the configured decision budget, and the configured
-   * cooldown. Missing task facts never suppress one — they become input fields.
-   * Every failure, timeout, unknown label, or unavailable cheap execution keeps
-   * the parent on its own work and is recorded as a fault, never as a valid
-   * `strong` answer.
+   * delegated child Session, the configured decision budget, the configured
+   * cooldown, and a spent cheap-execution budget. Missing task facts never
+   * suppress one — absent reasoning, an unknown tool, and a call that names no
+   * path are serialized as `null` or as a minimal entry. Every failure, timeout,
+   * unknown label, or unavailable cheap execution keeps the parent on its own
+   * work and is recorded as a fault, never as a valid `strong` answer.
    * @param input - calling parent Agent, the undispatched batch, the call being prepared, step position, and cancellation.
    * @returns the mapped action; `cheap` carries the handoff text the caller returns as every call's result.
    */
@@ -824,7 +827,7 @@ export class DecisionRoutingService extends Service {
     pending: PendingBatch,
     resolved: BoundaryContext,
   ): Promise<DecisionExecutionOutcome> {
-    const { execution, route, client, maxStateBytes, summaryBytes, delegation } = resolved
+    const { execution, route, client, maxStateBytes, delegation } = resolved
     const session = input.agent.session
     const signals = this.signals.of(session)
     const run = this.executionRun(session, input.turn)
@@ -838,27 +841,34 @@ export class DecisionRoutingService extends Service {
       : Number.isFinite(delegation.maxPerTask)
         ? Math.max(0, delegation.maxPerTask - (this.delegation?.used(session).used ?? 0))
         : null
+    // With no cheap execution left, the two labels no longer describe a choice the
+    // host could carry out. This is a resource limit, recorded separately; it is
+    // never a valid `strong` answer and never another native request.
+    if (remainingSegments === 0) {
+      this.executionAudit({
+        kind: 'execution/suppressed', ...position, reason: 'cheap_budget_exhausted', ...this.executionBudget(run),
+      })
+      return { status: 'blocked', reason: 'cheap_budget_exhausted' }
+    }
     const identities = this.executionIdentities(input.agent)
-    const evidence = collectExecutionEvidence({
-      session,
-      signals,
-      batch: pending,
-      observationBytes: summaryBytes,
-      remainingSegments,
-      remainingDecisions: execution.maxDecisionsPerTask - run.decisions,
-      identities,
-    })
-    const digest = executionEvidenceDigest(evidence)
+    const settled = signals.batches.at(-1)
+    const recent = settled === undefined ? [] : settledToolMeta(settled.outcomes)
+    const pendingTools = pendingToolMeta(pending.calls)
+    const recentReasoning = signals.lastReasoning === '' ? null : signals.lastReasoning
+    const currentExecutor = currentExecutorLabel(input.agent.model.current(), delegation?.candidates[0])
+    const stateInput = { currentExecutor, recentReasoning, recent, pending: pendingTools, identities }
     const questions = executionQuestions(execution.labels, identities)
-    const built = executionState(evidence, maxStateBytes)
-    const truncation = built.state['truncation']
-    const evidenceFacts = {
-      evidenceDigest: digest,
-      objectiveSource: evidence.objectiveSource,
-      scopeKnown: evidence.scopeKnown,
-      unknowns: evidence.unknowns.length,
+    const built = executionState(stateInput, maxStateBytes)
+    const submitted = JSON.stringify(built.state)
+    const stateFacts = {
+      stateDigest: executionStateDigest(built.state),
+      stateBytes: Buffer.byteLength(submitted, 'utf8'),
+      currentExecutor,
+      reasoningChars: recentReasoning?.length ?? 0,
+      reasoningTruncated: recentReasoning !== null && built.state['recent_reasoning'] !== recentReasoning,
+      recentTools: recent.length,
+      pendingTools: pendingTools.length,
       ...built.redacted ? { identityRedacted: true } : {},
-      ...truncation === undefined ? {} : { truncation },
     }
     // Spend the decision before the native call: a failed or timed-out judgment
     // still consumed the configured budget.
@@ -883,14 +893,14 @@ export class DecisionRoutingService extends Service {
       deadline.dispose()
       if (input.signal.aborted) {
         this.executionAudit({
-          kind: 'execution/cancelled', ...position, ...evidenceFacts, decisionId,
+          kind: 'execution/cancelled', ...position, ...stateFacts, decisionId,
           reason: 'cancelled', ...this.executionBudget(run),
         })
         return { status: 'blocked', reason: 'cancelled', decisionId }
       }
       const reason = error instanceof Error ? error.name : 'api_error'
       this.executionAudit({
-        kind: 'execution/fallback', ...position, ...evidenceFacts, decisionId, reason,
+        kind: 'execution/fallback', ...position, ...stateFacts, decisionId, reason,
         startedAt, blockingMs: elapsed(startedMono), action: 'parent', ...this.executionBudget(run),
       })
       return { status: 'fallback', reason, decisionId }
@@ -898,7 +908,7 @@ export class DecisionRoutingService extends Service {
     deadline.dispose()
     const blockingMs = elapsed(startedMono)
     const answered = {
-      ...position, ...evidenceFacts, decisionId, startedAt, blockingMs, ...this.executionBudget(run),
+      ...position, ...stateFacts, decisionId, startedAt, blockingMs, ...this.executionBudget(run),
     }
     if (result.kind === 'failure') {
       this.executionAudit({ kind: 'execution/fallback', ...answered, reason: result.reason, action: 'parent' })
@@ -928,10 +938,10 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
-    const packageForChild = executionPackage(evidence)
+    const packageForChild = executionPackage({ recentReasoning, recent, batch: pending })
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
-      undefined, evidence.objective ?? '', evidence.currentChanges, 'inline',
+      undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
       {
         request: packageForChild.request,
         scopePrefixes: packageForChild.scopePrefixes,
