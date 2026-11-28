@@ -314,6 +314,15 @@ export interface ExplicitSegment {
    * declares an empty acceptance when the parent stated no check command.
    */
   readonly origin?: 'tool' | 'host'
+  /**
+   * Task text and claimed user messages the parent has not published yet. The
+   * first pre-generation boundary sees them only through the claimed step, so
+   * the host seeds the handoff instead of reading them back from the Session.
+   */
+  readonly seed?: {
+    readonly task: string
+    readonly conversation: readonly ConversationEntry[]
+  }
 }
 
 /**
@@ -621,7 +630,7 @@ export class DelegationController {
       })
       return this.blocked(option, 'cheap_budget_exhausted')
     }
-    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles, shared)
+    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles, shared, explicit.seed)
     const cwd = resolve(session.header.cwd ?? process.cwd())
     const before = snapshot(cwd)
     const childController = new AbortController()
@@ -965,14 +974,23 @@ export class DelegationController {
    * @param changedFiles - paths already changed in this task run.
    * @returns the bounded handoff and what it carries.
    */
-  private handoffFor(session: Session, changedFiles: readonly string[], shared: boolean): Handoff {
+  private handoffFor(
+    session: Session,
+    changedFiles: readonly string[],
+    shared: boolean,
+    seed: ExplicitSegment['seed'],
+  ): Handoff {
+    const limits = this.config.handoff
+    const recorded = shared ? conversationOf(session, limits) : []
+    const conversation = mergeConversation(recorded, seed?.conversation ?? [], limits.maxConversation)
     return buildHandoff({
       changedFiles,
       prior: this.deliveries.get(session) ?? [],
       events: currentTurnEvents(session.snapshotEvents()),
-      ...shared ? { conversation: conversationOf(session, this.config.handoff) } : {},
+      ...conversation.length === 0 ? {} : { conversation },
+      ...shared && seed !== undefined && seed.task.trim() !== '' ? { task: seed.task } : {},
       cwd: session.header.cwd,
-      limits: this.config.handoff,
+      limits,
     })
   }
 
@@ -1590,6 +1608,37 @@ function conversationOf(session: Session, limits: HandoffLimits): readonly Conve
     if (text !== '') entries.push({ role: 'assistant', text })
   }
   return entries.slice(-limits.maxConversation)
+}
+
+/**
+ * Merge the Session's recorded conversation with the claimed messages of the
+ * current step. A message that was already published appears once, and only the
+ * newest entries within the configured cap are kept.
+ * @param recorded - visible messages the Session already published.
+ * @param claimed - user messages the step claims but has not published yet.
+ * @param max - most entries the handoff may carry.
+ * @returns deduplicated entries, oldest first.
+ */
+function mergeConversation(
+  recorded: readonly ConversationEntry[],
+  claimed: readonly ConversationEntry[],
+  max: number,
+): readonly ConversationEntry[] {
+  const merged: ConversationEntry[] = []
+  const index = new Map<string, number>()
+  for (const entry of [...recorded, ...claimed]) {
+    const text = entry.text.trim()
+    if (text === '') continue
+    const key = `${entry.role}\u0000${text}`
+    const existing = index.get(key)
+    if (existing !== undefined) {
+      merged[existing] = { role: entry.role, text }
+      continue
+    }
+    index.set(key, merged.length)
+    merged.push({ role: entry.role, text })
+  }
+  return merged.slice(-max)
 }
 
 /**

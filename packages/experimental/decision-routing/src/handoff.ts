@@ -65,6 +65,12 @@ export interface HandoffInput {
   readonly events: readonly SessionEvent[]
   /** Parent conversation entries, oldest first; empty when the caller carries none. */
   readonly conversation?: readonly ConversationEntry[]
+  /**
+   * Accepted task text, including the host constraints. At the first
+   * pre-generation boundary the task is a claimed message that the parent
+   * Session has not published yet, so it cannot be read back from `events`.
+   */
+  readonly task?: string
   /** Session workspace root used to make paths repository-relative. */
   readonly cwd: string | undefined
   /** Configured limits. */
@@ -91,6 +97,8 @@ export interface HandoffStats {
   readonly conversationAvailable: number
   /** Parent conversation entries the text carries. */
   readonly conversationIncluded: number
+  /** Whether the accepted task text was carried separately from the conversation. */
+  readonly taskIncluded: boolean
   /** Whether any included value was shortened; every shortening is marked in place. */
   readonly truncated: boolean
   /** SHA256 of the text, for correlating audit records. */
@@ -290,12 +298,22 @@ export function buildHandoff(input: HandoffInput): Handoff {
     .map(delivery => renderPrior(delivery, limits.perAnswerChars))
   const evidence = toolEvidence(input)
   const toolsAvailable = evidence.available
+  // The accepted task is the one entry the executor cannot recover from the
+  // Session at the first boundary, so it is rendered ahead of the conversation.
+  const task = input.task?.trim() ?? ''
+  const taskInConversation = task !== ''
+    && (input.conversation ?? []).some(entry => entry.role === 'user' && entry.text.trim() === task)
+  const taskText = task === '' || taskInConversation
+    ? undefined
+    : boundHandoffText(task, limits.perConversationChars).text
+  const taskBlockChars = taskText === undefined ? 0 : '## Original task and requirements\n'.length + taskText.length + 2
   // The task and the parent's own words come first: half of what remains after
   // the header and earlier answers is offered to them, newest entry first.
   const conversationAvailable = (input.conversation ?? []).length
   const conversationBudget = Math.max(
     0,
-    Math.floor((limits.maxChars - header(0, 0, 0, 0).join('\n').length - priorText.join('\n\n').length - 256) / 2),
+    Math.floor((limits.maxChars - header(0, 0, 0, 0).join('\n').length
+      - priorText.join('\n\n').length - taskBlockChars - 256) / 2),
   )
   let conversationUsed = 0
   const conversationBlocks: string[] = []
@@ -314,6 +332,7 @@ export function buildHandoff(input: HandoffInput): Handoff {
   // render uses the final counts, so the budget check stays honest.
   const reserve = header(0, 0, 0, 0).join('\n').length
     + priorText.join('\n\n').length
+    + taskBlockChars
     + conversationBlocks.join('\n\n').length
     + 256
   for (const entry of candidates) {
@@ -326,6 +345,7 @@ export function buildHandoff(input: HandoffInput): Handoff {
   const included = picked.length
   const omitted = Math.max(0, toolsAvailable - included)
   sections.push(...header(included, omitted, priorText.length, conversationBlocks.length))
+  if (taskText !== undefined) sections.push('## Original task and requirements', taskText)
   if (conversationBlocks.length > 0) {
     sections.push('## Parent conversation (oldest first)', ...conversationBlocks)
   }
@@ -354,6 +374,7 @@ export function buildHandoff(input: HandoffInput): Handoff {
       priorIncluded: priorText.length,
       conversationAvailable,
       conversationIncluded: conversationBlocks.length,
+      taskIncluded: taskText !== undefined,
       truncated: picked.some(entry => entry.truncated) || text.includes('[truncated:'),
       digest: createHash('sha256').update(text).digest('hex'),
     },

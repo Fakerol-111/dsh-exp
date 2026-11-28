@@ -47,6 +47,7 @@ import {
 import {
   CHEAP_LABEL,
   STRONG_LABEL,
+  claimedConversation,
   continuationPackage,
   currentExecutorLabel,
   currentTask,
@@ -1031,6 +1032,12 @@ export class DecisionRoutingService extends Service {
           step: input.step,
         })
         : executionPackage({ recentReasoning, recent, batch: pending })
+    const seed = delegation.continuation === 'shared_workspace'
+      ? {
+        task: currentTask(session, input.messages ?? []),
+        conversation: claimedConversation(input.messages ?? []),
+      }
+      : undefined
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
       undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
@@ -1040,6 +1047,7 @@ export class DecisionRoutingService extends Service {
         budget: delegation.budget,
         artifactDir: delegation.artifactDir,
         origin: 'host',
+        ...seed === undefined ? {} : { seed },
       },
     )
     if (outcome.status !== 'completed') {

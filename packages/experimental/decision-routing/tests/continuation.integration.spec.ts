@@ -355,6 +355,23 @@ function decisionState(server: DecisionTestServer): Record<string, unknown> {
 }
 
 describe('shared-workspace continuation', () => {
+  it('delivers the original task at the first pre-generation boundary', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [() => messageChunks('continued the task')],
+      labels: ['cheap'],
+    })
+    send(harness.agent, 'Fix the abort path in FetchBodyUtility.ts.')
+    await harness.agent.whenIdle()
+
+    // The task is still a claimed message at this boundary; it must reach the
+    // executor through the handoff rather than disappear with the parent step.
+    expect(harness.childPrompts[0]).toContain('Fix the abort path in FetchBodyUtility.ts.')
+    const start = harness.delegationAudit().find(line => line['kind'] === 'delegation/start')
+    const context = start?.['context'] as Record<string, unknown> | undefined
+    expect(context?.['taskIncluded'] === true || (context?.['conversationIncluded'] as number) > 0).toBe(true)
+  })
+
   it('keeps a failing check’s edits and hands them to the parent without a quality gate', async () => {
     const harness = await setup({
       parentScript: [() => messageChunks('done')],

@@ -25,6 +25,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { readChoiceAnswer, type NativeChoiceQuestion, type NativeDecisionResult } from './alibaba.ts'
 import { REPOSITORY_SCOPE } from './delegation.ts'
+import type { ConversationEntry } from './handoff.ts'
 import { toolOperation, toolPaths } from './tool-meta.ts'
 import type { DecisionSegmentRequest, ExecutionLabel, ExecutionLabels } from './types.ts'
 
@@ -296,6 +297,24 @@ export function currentTask(session: Session, messages: readonly UserMessage[]):
     if (text !== '') return text
   }
   return ''
+}
+
+/**
+ * Read the user-authored messages one step claims but has not published yet.
+ *
+ * At the first pre-generation boundary the accepted task is such a message, so
+ * the continuation handoff takes it from the claim rather than from the Session.
+ * @param messages - messages claimed for the step.
+ * @returns the visible user text of each claimed message, oldest first.
+ */
+export function claimedConversation(messages: readonly UserMessage[]): readonly ConversationEntry[] {
+  const entries: ConversationEntry[] = []
+  for (const message of messages) {
+    if (message.source.kind !== 'user') continue
+    const text = extractTextContent(message.content).trim()
+    if (text !== '') entries.push({ role: 'user', text })
+  }
+  return entries
 }
 
 /**
