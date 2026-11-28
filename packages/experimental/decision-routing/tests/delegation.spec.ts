@@ -18,7 +18,7 @@ function config(overrides: Partial<ResolvedDelegationConfig> = {}): ResolvedDele
   return {
     mode: 'apply', provider: 'spawn', maxPerTask: 1, offerAfterToolBatches: 1,
     timeoutMs: 60_000, acceptanceTimeoutMs: 10_000,
-    budget: { maxRequests: 24, maxTokens: 600_000, stallResponses: 8 },
+    budget: { maxRequests: 24, maxTokens: 600_000 },
     candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     artifactDir: undefined, auditPath: undefined, ...overrides,
   }

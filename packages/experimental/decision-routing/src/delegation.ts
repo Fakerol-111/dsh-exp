@@ -28,9 +28,6 @@ const runCommand = promisify(exec)
 const IGNORED_DIRECTORIES = new Set(['.git', 'node_modules', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox'])
 const IGNORED_SUFFIXES = ['.pyc', '.pyo']
 
-/** Tools whose call means the executor tried to change the workspace. */
-const WRITE_TOOLS = new Set(['edit', 'write', 'multi_edit', 'apply_patch', 'str_replace_editor'])
-
 /** Identical tool calls allowed before the host treats the executor as looping. */
 const REPEATED_CALL_LIMIT = 4
 
@@ -69,7 +66,7 @@ export interface WorkIntent {
 }
 
 /** Why the host stopped a still-running executor. */
-type SegmentStop = 'request_budget' | 'token_budget' | 'no_progress_stall' | 'repeated_tool_call' | 'host_timeout'
+type SegmentStop = 'request_budget' | 'token_budget' | 'repeated_tool_call' | 'host_timeout'
 
 /** The two child facts the budget monitor needs from a Session event. */
 export type SegmentObservation =
@@ -100,8 +97,6 @@ export class SegmentRunMonitor {
   requests = 0
   tokens = 0
   unknownUsage = 0
-  private responsesWithoutWrite = 0
-  private pendingWrite = false
   private readonly calls = new Map<string, number>()
 
   constructor(private readonly budget: ResolvedSegmentBudget) {}
@@ -112,14 +107,10 @@ export class SegmentRunMonitor {
       case 'response':
         this.requests += 1
         this.readUsage(observation.usage)
-        this.responsesWithoutWrite = this.pendingWrite ? 0 : this.responsesWithoutWrite + 1
-        this.pendingWrite = false
         if (this.requests >= this.budget.maxRequests) return 'request_budget'
         if (this.tokens >= this.budget.maxTokens) return 'token_budget'
-        if (this.responsesWithoutWrite >= this.budget.stallResponses) return 'no_progress_stall'
         return undefined
       case 'tool-call': {
-        if (WRITE_TOOLS.has(observation.name)) this.pendingWrite = true
         const key = `${observation.name}\u0000${observation.argumentDigest}`
         const seen = (this.calls.get(key) ?? 0) + 1
         this.calls.set(key, seen)

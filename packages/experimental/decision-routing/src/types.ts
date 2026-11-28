@@ -79,8 +79,6 @@ export interface DecisionDelegationConfig {
   readonly maxRequests?: number
   /** Reported executor tokens allowed per segment; defaults to 600000. */
   readonly maxTokens?: number
-  /** Consecutive responses without a write attempt that stop the executor; defaults to 8. */
-  readonly stallResponses?: number
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -340,7 +338,7 @@ export interface DecisionSegmentSettlement {
   readonly stopReason?: string
   /** Child Session the host monitored, when it could resolve that session. */
   readonly childSessionId?: string
-  /** Host-classified failure, e.g. `MALFORMED_RESPONSE`, `repeated_tool_call`, or `no_progress_stall`. */
+  /** Host-classified failure, e.g. `MALFORMED_RESPONSE`, `repeated_tool_call`, or `request_budget`. */
   readonly failureType?: string
   /** Directory holding the segment patch, hashes, settlement record, and child events, when configured. */
   readonly artifactDir?: string

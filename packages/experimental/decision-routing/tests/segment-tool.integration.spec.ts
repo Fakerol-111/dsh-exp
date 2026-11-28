@@ -52,7 +52,7 @@ interface HarnessOptions {
   readonly artifactDir?: string
   /** Overrides for the package fields the scripted parent submits. */
   readonly packageArgs?: Readonly<Record<string, string>>
-  readonly budget?: { readonly maxRequests: number; readonly maxTokens: number; readonly stallResponses: number }
+  readonly budget?: { readonly maxRequests: number; readonly maxTokens: number }
 }
 
 let activeCtx: Context | undefined

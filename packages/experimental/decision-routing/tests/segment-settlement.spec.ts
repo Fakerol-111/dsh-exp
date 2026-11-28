@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { classifySegment, parseScopePaths, SegmentRunMonitor } from '../src/delegation.ts'
 import type { ResolvedSegmentBudget } from '../src/config.ts'
 
-const BUDGET: ResolvedSegmentBudget = { maxRequests: 5, maxTokens: 1_000, stallResponses: 3 }
+const BUDGET: ResolvedSegmentBudget = { maxRequests: 5, maxTokens: 1_000 }
 
 describe('parseScopePaths', () => {
   it('reads files and directories from a comma-separated scope', () => {
@@ -72,19 +72,25 @@ describe('SegmentRunMonitor', () => {
     expect(monitor.unknownUsage).toBe(1)
   })
 
-  it('stops after consecutive responses with no write attempt', () => {
-    const monitor = new SegmentRunMonitor({ ...BUDGET, stallResponses: 3 })
-    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
-    expect(monitor.observe({ kind: 'tool-call', name: 'read', argumentDigest: 'a' })).toBeUndefined()
-    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
-    expect(monitor.observe({ kind: 'tool-call', name: 'read', argumentDigest: 'b' })).toBeUndefined()
-    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBe('no_progress_stall')
+  it('keeps an exploration segment running while it produces tool calls', () => {
+    const monitor = new SegmentRunMonitor(BUDGET)
+    for (let index = 0; index < 5; index += 1) {
+      expect(monitor.observe({ kind: 'tool-call', name: 'read', argumentDigest: `file-${String(index)}` }))
+        .toBeUndefined()
+      const stop = monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })
+      expect(stop).toBe(index === 4 ? 'request_budget' : undefined)
+    }
+    // No write attempt was ever made; the segment is bounded by requests, not writes.
+    expect(monitor.requests).toBe(5)
   })
 
-  it('does not treat a write attempt as a stalled response', () => {
-    const monitor = new SegmentRunMonitor({ ...BUDGET, stallResponses: 2 })
-    monitor.observe({ kind: 'tool-call', name: 'edit', argumentDigest: 'a' })
+  it('does not stop on responses without any tool call before the request budget', () => {
+    const monitor = new SegmentRunMonitor(BUDGET)
     expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBeUndefined()
+    expect(monitor.observe({ kind: 'response', usage: { inputTokens: 1, outputTokens: 1 } })).toBe('request_budget')
   })
 
   it('stops a repeated identical tool call', () => {

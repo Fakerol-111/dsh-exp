@@ -182,7 +182,6 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     acceptanceTimeoutMs: z.number().step(1).min(1),
     maxRequests: z.number().step(1).min(1),
     maxTokens: z.number().step(1).min(1),
-    stallResponses: z.number().step(1).min(1),
     artifactDir: z.string(),
     candidates: z.array(z.object({
       id: z.string(),
@@ -249,7 +248,6 @@ export interface ResolvedDelegationConfig {
 export interface ResolvedSegmentBudget {
   readonly maxRequests: number
   readonly maxTokens: number
-  readonly stallResponses: number
 }
 
 /** Validated host-triggered execution-label routing. */
@@ -393,7 +391,6 @@ function resolveDelegation(
   const budget: ResolvedSegmentBudget = {
     maxRequests: positiveInteger('delegation.maxRequests', config.maxRequests ?? 24),
     maxTokens: positiveInteger('delegation.maxTokens', config.maxTokens ?? 600_000),
-    stallResponses: positiveInteger('delegation.stallResponses', config.stallResponses ?? 8),
   }
   const delegationCandidates = candidates(config.candidates)
   if (delegationCandidates.length === 0) {
