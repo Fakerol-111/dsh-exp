@@ -74,6 +74,17 @@ interface PendingCall {
 /** Tool names whose call can change a file's content. */
 const MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
 
+/**
+ * Whether one tool call can change file contents. The host-triggered execution
+ * routing uses the same set as evidence tracking, so a call it would never
+ * attribute to a change cannot trigger a handoff.
+ * @param name - registered tool name from a model tool call.
+ * @returns whether the call can write the workspace.
+ */
+export function isMutatingTool(name: string): boolean {
+  return MUTATING_TOOLS.has(name)
+}
+
 /** Create an empty signal record. */
 function emptySignals(): SessionSignals {
   return {
@@ -114,12 +125,21 @@ function filePathOf(tool: string, args: Record<string, unknown> | undefined): st
   return undefined
 }
 
-/** Workspace-relative POSIX path for decision evidence, bounded in length. */
-function workspaceRelative(session: Session, path: string): string {
-  const cwd = session.header.cwd
+/**
+ * Workspace-relative POSIX path for decision evidence, bounded in length.
+ * @param cwd - the Session's workspace root, when one was recorded.
+ * @param path - absolute or already relative path from a tool call or result.
+ * @returns the bounded POSIX path used in Decision input and scope checks.
+ */
+export function workspaceRelative(cwd: string | undefined, path: string): string {
   const normalized = (cwd === undefined || cwd === '' || !isAbsolute(path) ? path : relative(cwd, path))
     .replaceAll('\\', '/')
   return (normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, 240)
+}
+
+/** Workspace-relative POSIX path for one Session's decision evidence, bounded in length. */
+export function workspaceRelativePath(session: Session, path: string): string {
+  return workspaceRelative(session.header.cwd, path)
 }
 
 /** Classify a shell command without retaining its text. */
@@ -286,9 +306,9 @@ export class SessionSignalTracker {
     void signals
     const args = argumentObject(event.data.arguments)
     const rawPath = filePathOf(event.data.name, args)
-    const path = rawPath === undefined ? undefined : workspaceRelative(session, rawPath)
+    const path = rawPath === undefined ? undefined : workspaceRelativePath(session, rawPath)
     const commandClass = commandClassOf(event.data.name, args)
-    const mutates = MUTATING_TOOLS.has(event.data.name)
+    const mutates = isMutatingTool(event.data.name)
       && !(event.data.name === 'str_replace_editor' && args?.['command'] === 'view')
     let calls = this.calls.get(session)
     if (calls === undefined) {

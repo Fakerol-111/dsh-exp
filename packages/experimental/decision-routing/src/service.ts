@@ -6,6 +6,7 @@
  * @module @deepseek-ai/dsh-decision-routing/service
  */
 
+import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -28,18 +29,34 @@ import {
   type NativeQuestion,
 } from './alibaba.ts'
 import { resolveCatalog, settleWithCancellation, type ResolvedCandidate, type RoutingCatalog } from './catalog.ts'
-import { agentLoopEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
+import { agentLoopEnabled, executionEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
 import {
   DelegationController,
   parseScopePaths,
   parseWorkIntent,
   type DelegationOption,
 } from './delegation.ts'
+import {
+  CHEAP_LABEL,
+  STRONG_LABEL,
+  collectExecutionEvidence,
+  currentTask,
+  executionEvidenceDigest,
+  executionPackage,
+  executionQuestions,
+  executionState,
+  leaksIdentity,
+  mapExecutionChoice,
+  pendingWork,
+  type ExecutionEvidence,
+  type PendingWork,
+} from './execution.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
 import type {
   DecisionAgentLoopInput,
   DecisionAgentLoopOutcome,
   DecisionDelegationOutcome,
+  DecisionExecutionOutcome,
   DecisionIntentClarity,
   DecisionLoopAgent,
   DecisionStepAdmissionInput,
@@ -49,6 +66,7 @@ import type {
   DecisionSegmentRequest,
   DecisionTaskStartInput,
   DecisionTaskStartOutcome,
+  ExecutionLabel,
 } from './types.ts'
 
 const EFFORT_QUESTION = 'effort'
@@ -117,6 +135,18 @@ interface PendingLoopTelemetry {
   }
 }
 
+/** One task run's automatic execution-routing state. */
+interface ExecutionRun {
+  /** Turn this run belongs to; a new turn starts a new run. */
+  readonly turn: number
+  /** Execution-label decisions already spent in this run. */
+  decisions: number
+  /** Evidence digests already submitted in this run. */
+  readonly asked: Set<string>
+  /** Step of the newest judgment, used by the same-step and cooldown rules. */
+  last: { readonly turn: number; readonly step: number } | undefined
+}
+
 /**
  * The routing deadline retained past `resolveAgentLoopStep()` so the adopted
  * route's final config and admission `prepareCall()` share the same budget.
@@ -164,6 +194,8 @@ export class DecisionRoutingService extends Service {
   private readonly lastSwitches = new WeakMap<Session, { turn: number; step: number }>()
   /** Automatic escalations per task run, reported in the next Decision state. */
   private readonly escalationRuns = new WeakMap<Session, { turn: number; count: number }>()
+  /** Automatic execution-label routing state per task run. */
+  private readonly executionRuns = new WeakMap<Session, ExecutionRun>()
   /** Bounded structured evidence read from Session events. */
   private readonly signals = new SessionSignalTracker()
   /** Private work-segment execution; absent when delegation is off. */
@@ -659,6 +691,344 @@ export class DecisionRoutingService extends Service {
       files: outcome.files,
       settlement: outcome.settlement,
       message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
+    }
+  }
+
+  /**
+   * Read the bounded facts this service folds from one Session. The automatic
+   * execution trigger reads the same record as the loop stage, so both paths see
+   * one evidence trail and neither replays a model-visible body.
+   * @param session - Session whose tracked facts to read.
+   * @returns the current bounded facts.
+   */
+  signalsOf(session: Session): SessionSignals {
+    return this.signals.of(session)
+  }
+
+  /**
+   * Ask the Decision which executor should carry out one pending work segment.
+   *
+   * The host calls this from its `tools/pre-execute` listener immediately before
+   * a write call would dispatch, so the judgment precedes the work. The parent
+   * model has no routing tool: it cannot enable, skip, or repeat a judgment, and
+   * a `cheap` answer keeps the parent request suspended while the configured
+   * executor runs the segment in the shared workspace.
+   *
+   * The trigger rules are the host's: one judgment per work segment and
+   * evidence, no second judgment in the same step, a cooldown and a per-run
+   * decision budget, and no judgment when the evidence cannot form a segment.
+   * None of them chooses an executor. Every failure, timeout, unknown label, or
+   * unavailable cheap execution keeps the parent on its own work and is recorded
+   * as a fault, never as a valid `strong` answer.
+   * @param input - calling parent Agent, the undispatched call, step position, and cancellation.
+   * @returns the mapped action; `cheap` carries the settlement text the caller returns as the call result.
+   */
+  async routeExecution(input: {
+    readonly agent: Agent
+    readonly tool: string
+    readonly arguments: unknown
+    readonly turn: number
+    readonly step: number
+    readonly signal: AbortSignal
+  }): Promise<DecisionExecutionOutcome> {
+    const config = this.config
+    const execution = config.execution
+    const route = config.decision
+    const maxStateBytes = config.maxStateBytes
+    const summaryBytes = config.maxToolSummaryBytes
+    const delegationConfig = config.delegation
+    const client = this.client
+    const session = input.agent.session
+    if (!executionEnabled(config) || execution === undefined || route === undefined
+      || maxStateBytes === undefined || summaryBytes === undefined || client === undefined) {
+      return { status: 'blocked', reason: 'execution_disabled' }
+    }
+    if (session.header.origin === 'subagent') return { status: 'blocked', reason: 'subagent_session' }
+    const pending = pendingWork(session.header.cwd, input.tool, input.arguments, summaryBytes)
+    const signals = this.signals.of(session)
+    const run = this.executionRun(session, input.turn)
+    if (pending.kind !== 'ready') {
+      const reason = `insufficient_evidence:${pending.kind === 'unscoped' ? 'pending_scope_unknown' : 'pending_work_too_large'}`
+      this.executionAudit({
+        kind: 'execution/suppressed',
+        ...this.executionPendingPosition(input),
+        reason,
+        ...this.executionBudget(run),
+      })
+      return { status: 'blocked', reason }
+    }
+    const position = this.executionPosition(input, pending.pending)
+    const suppressed = this.executionSuppression(input, run)
+    if (suppressed !== undefined) {
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason: suppressed, ...this.executionBudget(run) })
+      return { status: 'blocked', reason: suppressed }
+    }
+    const remainingSegments = delegationConfig === undefined
+      ? 0
+      : Number.isFinite(delegationConfig.maxPerTask)
+        ? Math.max(0, delegationConfig.maxPerTask - (this.delegation?.used(session).used ?? 0))
+        : null
+    const identities = this.executionIdentities(input.agent)
+    const collected = collectExecutionEvidence({
+      session,
+      signals,
+      pending: pending.pending,
+      observationBytes: summaryBytes,
+      remainingSegments,
+      remainingDecisions: execution.maxDecisionsPerTask - run.decisions,
+      identities,
+    })
+    if (collected.kind === 'insufficient') {
+      const reason = `insufficient_evidence:${collected.reason}`
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason, ...this.executionBudget(run) })
+      return { status: 'blocked', reason }
+    }
+    const evidence: ExecutionEvidence = collected.evidence
+    const digest = executionEvidenceDigest(evidence)
+    if (run.asked.has(digest)) {
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason: 'same_evidence', ...this.executionBudget(run) })
+      return { status: 'blocked', reason: 'same_evidence' }
+    }
+    const questions = executionQuestions(execution.labels)
+    if (leaksIdentity(JSON.stringify(questions), identities)) {
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason: 'identity_leak', ...this.executionBudget(run) })
+      return { status: 'blocked', reason: 'identity_leak' }
+    }
+    const built = executionState(evidence, maxStateBytes)
+    if (built.kind === 'unavailable') {
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason: built.reason, ...this.executionBudget(run) })
+      return { status: 'blocked', reason: built.reason }
+    }
+    // Spend the decision before the native call: a failed or timed-out judgment
+    // still consumed the configured budget.
+    run.decisions += 1
+    run.asked.add(digest)
+    run.last = { turn: input.turn, step: input.step }
+    const decisionId = `decision:${randomUUID()}`
+    const startedMono = performance.now()
+    const startedAt = Date.now()
+    const deadline = startDeadline(route.timeoutMs)
+    const signal = AbortSignal.any([input.signal, deadline.signal])
+    let result: NativeDecisionResult
+    try {
+      result = await client.decide(
+        { model: route.model, state: built.state, questions },
+        signal,
+        input.signal,
+        deadline.signal,
+        undefined,
+        { decisionId, stage: 'execution' },
+      )
+    } catch (error: unknown) {
+      deadline.dispose()
+      if (input.signal.aborted) return { status: 'blocked', reason: 'cancelled', decisionId }
+      const reason = error instanceof Error ? error.name : 'api_error'
+      this.executionAudit({
+        kind: 'execution/fallback', ...position, decisionId, reason,
+        evidenceDigest: digest, startedAt, blockingMs: elapsed(startedMono), action: 'parent',
+      })
+      return { status: 'fallback', reason, decisionId }
+    }
+    deadline.dispose()
+    const blockingMs = elapsed(startedMono)
+    const answered = {
+      ...position, decisionId, evidenceDigest: digest, startedAt, blockingMs, ...this.executionBudget(run),
+    }
+    if (result.kind === 'failure') {
+      this.executionAudit({ kind: 'execution/fallback', ...answered, reason: result.reason, action: 'parent' })
+      return { status: 'fallback', reason: result.reason, decisionId }
+    }
+    const choice = mapExecutionChoice(result)
+    if (choice.kind === 'fault') {
+      this.executionAudit({ kind: 'execution/fallback', ...answered, reason: choice.reason, action: 'parent' })
+      return { status: 'fallback', reason: choice.reason, decisionId }
+    }
+    const label: ExecutionLabel = choice.label
+    if (label === STRONG_LABEL) {
+      this.executionAudit({
+        kind: 'execution/strong', ...answered, label, action: 'parent', parent: this.parentIdentity(input.agent),
+      })
+      return { status: 'strong', decisionId, label }
+    }
+    if (execution.mode !== 'apply') {
+      this.executionAudit({ kind: 'execution/shadow', ...answered, label, action: 'parent' })
+      return { status: 'shadow', decisionId, label }
+    }
+    const delegation = this.delegation
+    const option = delegation?.availableFor(session)[0]
+    if (delegation === undefined || delegationConfig === undefined || option === undefined) {
+      this.executionAudit({
+        kind: 'execution/fallback', ...answered, label, reason: 'delegation_unavailable', action: 'parent',
+      })
+      return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
+    }
+    const packageForChild = executionPackage(evidence)
+    const outcome = await delegation.spawn(
+      input.agent, option, decisionId, input.turn, input.step, input.signal,
+      undefined, evidence.objective, evidence.currentChanges, 'inline',
+      {
+        request: packageForChild.request,
+        scopePrefixes: packageForChild.scopePrefixes,
+        budget: delegationConfig.budget,
+        artifactDir: delegationConfig.artifactDir,
+        origin: 'host',
+      },
+    )
+    if (outcome.status !== 'completed') {
+      this.executionAudit({
+        kind: 'execution/fallback', ...answered, label, action: 'parent',
+        reason: outcome.reason ?? 'delegation_blocked',
+      })
+      return { status: 'fallback', reason: outcome.reason ?? 'delegation_blocked', decisionId, label }
+    }
+    const settlement = outcome.settlement
+    const message = [
+      `宿主在派发前接手了这次工具调用（工具：${pending.pending.tool}；目标：`
+        + `${pending.pending.paths.join(', ')}）。该调用本身没有执行。`,
+      outcome.notice ?? '',
+    ].filter(line => line !== '').join('\n')
+    this.executionAudit({
+      kind: 'execution/cheap',
+      ...answered,
+      label,
+      action: 'delegated',
+      parent: this.parentIdentity(input.agent),
+      executor: {
+        candidateId: option.candidate.id,
+        provider: option.candidate.provider,
+        model: option.candidate.model,
+        ...option.candidate.effort === undefined ? {} : { effort: option.candidate.effort },
+      },
+      ...settlement.childSessionId === undefined ? {} : { childSessionId: settlement.childSessionId },
+      settlementKind: settlement.kind,
+      files: settlement.files,
+      ...settlement.failureType === undefined ? {} : { failureType: settlement.failureType },
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+    })
+    return {
+      status: 'cheap',
+      decisionId,
+      // This branch is reachable only for a valid `cheap` answer.
+      label: CHEAP_LABEL,
+      message,
+      settlement,
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+    }
+  }
+
+  /**
+   * Read this task run's execution-routing state, starting a fresh one when the
+   * turn changed. A task run is one turn, matching the loop stage's task-run id.
+   */
+  private executionRun(session: Session, turn: number): ExecutionRun {
+    const existing = this.executionRuns.get(session)
+    if (existing !== undefined && existing.turn === turn) return existing
+    const created: ExecutionRun = { turn, decisions: 0, asked: new Set(), last: undefined }
+    this.executionRuns.set(session, created)
+    return created
+  }
+
+  /** Report why the host must not submit another judgment, or undefined. */
+  private executionSuppression(
+    input: { readonly turn: number; readonly step: number },
+    run: ExecutionRun,
+  ): string | undefined {
+    const execution = this.config.execution
+    if (execution === undefined) return 'execution_disabled'
+    if (run.decisions >= execution.maxDecisionsPerTask) return 'decision_budget_exhausted'
+    if (run.last === undefined) return undefined
+    if (run.last.turn === input.turn && run.last.step === input.step) return 'same_step'
+    if (input.step - run.last.step <= execution.cooldownSteps) return 'cooldown'
+    return undefined
+  }
+
+  /** Audit fields that name the trigger, the caller, and the pending operation. */
+  private executionPosition(
+    input: { readonly agent: Agent; readonly turn: number; readonly step: number },
+    pending: PendingWork,
+  ): Record<string, unknown> {
+    return {
+      ...this.executionPendingPosition({ ...input, tool: pending.tool }),
+      pendingOperation: {
+        tool: pending.tool,
+        paths: pending.paths,
+        argumentsDigest: pending.argumentsDigest,
+      },
+    }
+  }
+
+  /** Audit fields for a pending call whose arguments could not be bounded. */
+  private executionPendingPosition(input: {
+    readonly agent: Agent
+    readonly tool: string
+    readonly turn: number
+    readonly step: number
+  }): Record<string, unknown> {
+    return {
+      trigger: 'host',
+      agentId: String(input.agent.id),
+      sessionId: String(input.agent.session.id),
+      turn: input.turn,
+      step: input.step,
+      pendingOperation: { tool: input.tool },
+    }
+  }
+
+  /** Audit fields for the current decision and segment budgets. */
+  private executionBudget(run: ExecutionRun): Record<string, unknown> {
+    const execution = this.config.execution
+    return {
+      decisions: run.decisions,
+      ...execution === undefined ? {} : { maxDecisionsPerTask: execution.maxDecisionsPerTask },
+    }
+  }
+
+  /** Real parent selection recorded only in the host execution audit. */
+  private parentIdentity(agent: Agent): Readonly<Record<string, unknown>> {
+    const selection = agent.model.current()
+    if (selection === undefined) return {}
+    return {
+      provider: selection.provider,
+      model: selection.model,
+      ...selection.reasoningEffort === undefined ? {} : { effort: String(selection.reasoningEffort) },
+    }
+  }
+
+  /**
+   * Known executor identities that free text must not carry into the Decision
+   * state. Provider, model, and candidate ids are replaced; an effort value is
+   * never serialized as a field, and is not text-replaced because effort ids are
+   * ordinary words that also appear in unrelated prose.
+   */
+  private executionIdentities(agent: Agent): readonly string[] {
+    const identities = new Set<string>()
+    const add = (value: string | undefined): void => {
+      const token = value?.trim()
+      if (token !== undefined && token !== '') identities.add(token)
+    }
+    const selection = agent.model.current()
+    if (selection !== undefined) {
+      add(selection.provider)
+      add(selection.model)
+    }
+    for (const candidate of [...this.config.candidates, ...(this.config.delegation?.candidates ?? [])]) {
+      add(candidate.id)
+      add(`delegate:${candidate.id}`)
+      add(candidate.provider)
+      add(candidate.model)
+    }
+    // Longest first, so one identity that contains another is replaced whole.
+    return [...identities].sort((left, right) => right.length - left.length)
+  }
+
+  /** Append one host execution audit line; auditing never changes execution. */
+  private executionAudit(record: Readonly<Record<string, unknown>>): void {
+    const path = this.config.execution?.auditPath
+    if (path === undefined) return
+    try {
+      appendFileSync(path, `${JSON.stringify({ time: Date.now(), ...record })}\n`)
+    } catch {
+      // Audit does not change execution.
     }
   }
 
@@ -1916,11 +2286,6 @@ function suggestionDiagnostics(
       : { check: suggestion.check, status: 'unavailable', reason: suggestion.reason })
 }
 
-/** Extract model-facing text from one message's content blocks. */
-function messageText(message: { readonly content: readonly ContentBlock[] }): string {
-  return message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-}
-
 /**
  * Whether any message carries an image occurrence the request would send as
  * image bytes. An offloaded image already travels as placeholder text on every
@@ -1931,25 +2296,6 @@ function messageText(message: { readonly content: readonly ContentBlock[] }): st
 function messagesNeedImage(messages: readonly { readonly content: readonly ContentBlock[] }[]): boolean {
   return messages.some(message =>
     message.content.some(block => block.type === 'image' && block.offloaded !== true))
-}
-
-/**
- * Read the task that owns the current step. A claimed user input for this step
- * wins; a tool-continuation step has none, so its turn's most recent accepted
- * user text is used. Injected user-role messages never count as the task.
- */
-function currentTask(session: Session, messages: readonly UserMessage[]): string {
-  for (const message of messages) {
-    if (message.source.kind !== 'user') continue
-    const text = messageText(message)
-    if (text !== '') return text
-  }
-  for (const message of session.deriveMessages().reverse()) {
-    if (message.role !== 'user' || message.source.kind !== 'user') continue
-    const text = messageText(message)
-    if (text !== '') return text
-  }
-  return ''
 }
 
 /** UTF-8 byte length of one string. */

@@ -14,6 +14,7 @@ The plugin asks Alibaba `decision-model-preview` for a native System One decisio
 ## Table of Contents
 
 - [Use this package](#use-this-package)
+- [Execution labels](#execution-labels)
 - [Work intent declaration](#work-intent-declaration)
 - [Understand the implementation](#understand-the-implementation)
 - [Further Exploration](#further-exploration)
@@ -73,6 +74,32 @@ Mount the function plugin on the same Loader context as the `llm` service and, f
     maxToolSummaryBytes: 512
 ```
 
+### Execution labels
+
+Host execution routing asks the Decision which executor should carry out one pending write call. It replaces the identity-bearing judgments above, so the two cannot be enabled together:
+
+```yaml
+execution:
+  mode: apply            # off (default) | shadow | apply
+  maxDecisionsPerTask: 2 # required whenever the mode is not off
+  cooldownSteps: 0
+  labels:                # natural-language criteria for the two labels
+    strong: Suited to complex reasoning, cross-module design, and uncertain work; the higher-cost executor.
+    cheap: The lower-cost executor; suited to work with a clear goal, sufficient context, and a bounded scope.
+  auditPath: .artifacts/decision-routing/execution.jsonl
+```
+
+The surrounding policy must set `enabled: true`, a global `mode` other than `off`, `stages.taskStart: false`, `stages.agentLoop: false`, `effortSelection: off`, `modelSwitch: off`, exactly one `delegation` candidate, `maxStateBytes`, and `maxToolSummaryBytes`. Load fails instead of silently skipping a configured stage, and the parent's `request_delegation` tool is not mounted, so one piece of work is never routed twice.
+
+The host asks from its `tools/pre-execute` listener, after the parent's `tool/call` is durable and before any tool body runs. It acts only on a write call that names a repository path, whose complete arguments fit `maxToolSummaryBytes`, whose goal is stated in the parent's visible plan or assistant text, and that has no earlier writer in the same batch. The judgment therefore precedes the work, and the parent cannot enable, skip, or repeat it.
+
+- `strong` keeps the pending call: the parent's original operation runs unchanged.
+- `cheap` denies that call with the host settlement, so the parent's operation is never dispatched and no success is fabricated. The configured executor runs the segment in the shared workspace while the parent request is suspended, and the parent resumes in the same Agent and Session with exactly one settlement result and a stale-read warning.
+- Trigger rules are the host's: one judgment per step, one per unchanged evidence digest (goal, user requirements, pending operation, scope, read dependencies, changed paths, declared acceptance), a cooldown between judgments, and a per-run decision budget. A `strong` answer is not re-asked for the same evidence.
+- Every failure, timeout, malformed answer, unknown label, or unavailable cheap execution keeps the parent on its own work, and the record distinguishes that fallback from a valid `strong` answer.
+
+The Decision never receives a provider, model, or effort. Its state carries the objective and which visible source stated it, user requirements, observed facts with their sources, read dependencies, unknowns, current changes, allowed scope, the acceptance entry and its coverage limits, the pending operation, the remaining budgets, and the two label descriptions. A known provider, model, or candidate identifier inside any of those strings is replaced with `[executor]`; the mapping from label to real executor stays in the host audit. Two independent records share one `decisionId`: the native audit holds the anonymized request, the native answer, and the mapped label, and the execution audit holds the trigger, evidence digest, action, fault, real parent and executor identities, child Session, and settlement.
+
 ### Work intent declaration
 
 When `stages.agentLoop` is enabled, the plugin registers one parent-only system-prompt section. It asks the parent to state, before a group of related tool calls, one short user-facing line:
@@ -127,11 +154,16 @@ The plugin always submits the native `model`, `state`, and `questions` fields an
 | `handoff` selects `continue` | Abstain; the parent keeps the declared segment |
 | `handoff` selects a submitted `delegate:<candidate>` option | Suspend the parent and execute the declared segment in the shared workspace when both modes are `apply` and the child runtime is available |
 | `handoff` names an option the host no longer offers | Unavailable; record the reason and keep the parent on its own work |
+| `execution` selects `strong` | Keep the pending write call with the parent, which executes it normally |
+| `execution` selects `cheap` | Do not dispatch the pending call; the configured executor runs the segment and one host settlement becomes that call's result |
+| `execution` names a label the host did not submit, or the answer is missing or malformed | Fault fallback; the parent keeps the pending call. The record distinguishes this from a valid `strong` answer |
 | Missing answer, wrong type, unsubmitted choice, extra or unknown candidate | That judgment is unavailable and is not applied |
 | HTTP error, timeout, missing credential, oversized fixed state | Unavailable; keep the baseline |
 | External cancellation | Reject the task-start flow; no Agent and no first main-model request |
 
 A route switch discards an effort answer that described the previous route. The target uses its own configured effort or the adapter default; the baseline effort is never carried across.
+
+The `execution` judgment answers one question over exactly two criteria, `strong` and `cheap`. The native choice is the only accepted answer: the host reads no probability, applies no threshold, and never overrides the answer with one. The question asks which executor is expected to hold quality at lower total cost under the supplied evidence, names the complexity, context, handoff, verification, and redo costs to weigh, and states that neither executor was measured.
 
 During the Agent Loop, the same answer mapping applies with two differences: an effort is applied only to the step's current provider and model, and only when both the global mode and `effortSelection` are `apply` and the chosen effort is one that model declares. A `route` answer applies only when both the global mode and `modelSwitch` are `apply`, the suggestion names a submitted same-provider candidate, and every switch check below passes. A blocked or cross-provider suggestion remains a diagnostic suggestion or an unavailable reason in the telemetry record. The loop record also carries its `step` and a structured `diagnostics` list: each enabled judgment contributes a suggested option id, an abstention, or a rejection reason such as `unknown_candidate`. A blocked route records its reason (`cross_provider_shadow`, `modality_unknown`, `modality_incompatible`, `input_modality_incompatible`, `context_unknown`, `context_insufficient`, `tools_incompatible`, `tools_incomplete`, `switch_quota_exhausted`, `switch_cooldown`, `timeout`, or `target_prepare_failed`) on the route diagnostic. This keeps an applied effort and a simultaneous route suggestion separately queryable without persisting the raw native answer.
 
@@ -175,9 +207,11 @@ The plugin is a function plugin that creates one `DecisionRoutingService`. Routi
 | [`src/config.ts`](src/config.ts) | Schemastery config, cross-field validation, explicit resource budgets |
 | [`src/alibaba.ts`](src/alibaba.ts) | Native request types, response schemas, HTTP deadline handling, state bounding |
 | [`src/catalog.ts`](src/catalog.ts) | Exact-route capability lookup and candidate filtering |
-| [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions |
+| [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions, host execution routing |
+| [`src/execution.ts`](src/execution.ts) | Execution labels, evidence collection, identity anonymization and leak check, state and question builders, answer mapping, child package, evidence digest |
+| [`src/auto.ts`](src/auto.ts) | The `tools/pre-execute` listener that decides when the host may ask, and the handoff denial |
 | [`src/prompt.ts`](src/prompt.ts) | Parent-only work-intent system-prompt section and its allocated order |
-| [`tests/`](tests/) | Native decoding, routing policy, headless unit integration, real Loader composition |
+| [`tests/`](tests/) | Native decoding, routing policy, headless unit integration, real Loader composition, real Agent Loop execution routing |
 
 The client combines the caller's lifecycle signal with one plugin-owned deadline whose timer is deliberately referenced. That timer keeps a headless process alive while capability lookups, the native request, and its response body share the configured budget, and it is cleared on success, fallback, failure, and cancellation. Baseline and candidate capability lookups and provider listings are raced against that signal, so an adapter that ignores it cannot stall the decision; an abandoned lookup that settles later cannot change the returned outcome or surface an unhandled rejection. External cancellation is checked before the deadline, so a host cancellation is never reported as a timeout. HTTP failures retain the status, service code, message, and request id where the service supplied them; the request body and credential are never copied into an error.
 
@@ -230,6 +264,20 @@ No added prompt or output tokens from routing itself. A switched route or effort
 
 A switched model or effort may miss the previous route's cache; the Session log and prompt prefix are unchanged. A shadow decision changes neither.
 
+### Execution-label decision
+
+#### What the model sees
+
+The Decision reads one anonymized work segment: the current objective and which visible source stated it, relevant user requirements, observed code facts with their sources, read dependencies, unknowns, current changes, allowed scope, the acceptance entry and its coverage limits, the pending operation, the remaining budgets, and the two label descriptions. Every known provider, model, and candidate identifier inside those strings is replaced with `[executor]`, and no selection, credential, endpoint, host configuration object, or raw routing log is serialized. An identity that is itself ordinary prose is the limit of this replacement, not a claim that wording cannot reveal capability. The parent model sees no routing rule in this mode: the automatic trigger adds no system-prompt section and no tool, and its only new model-visible input is the settlement returned as the result of the call the host did not dispatch.
+
+#### Token effect
+
+One native call per judged segment, bounded by `execution.maxDecisionsPerTask`; the native service reports only `usage.input_tokens`. A `cheap` segment bills its own child Session and is not part of the parent's context.
+
+#### KV Cache effect
+
+None on the parent prefix from the judgment itself. A `cheap` settlement replaces one pending tool result in the parent history, so the following request diverges there.
+
 ### Delegated child request
 
 #### What the model sees
@@ -262,6 +310,11 @@ The child starts with no parent prefix, so it cannot reuse the parent's cache. T
 - **The complete native answer is not persisted.** Only the outcome, rejection code, usage status, timing, Agent Loop step, and structured per-check diagnostics (option id, status, or reason) reach the Session. Raw answers, tool arguments, and tool output bodies are deliberately excluded.
 - **Endpoint composition is operator-owned.** The plugin requires the complete workspace-scoped URL and does not infer a region or workspace from a key.
 - **Tool evidence is bounded metadata.** The native state includes at most six recent observed tool outcomes within `maxToolSummaryBytes`; output text is excluded. Missing command categories or test counts mean they were not recognized, not that no command or test ran.
+- **The automatic trigger covers model-direct write calls only.** It acts on `write`, `edit`, `multi_edit`, `apply_patch`, and `str_replace_editor` calls that the assistant message declared, and it skips a call that has an earlier writer in the same batch. A PTC sub-dispatch keeps its call/result pairing under its own transport and is never routed; shell tools are treated as possible writers, so a batch that already started one is never split.
+- **An automatic segment has no acceptance unless the parent stated one.** The host reuses an acceptance command only when the parent's own visible intent line declared it. Otherwise the settlement can be at most `partial_unverified`, because the host can verify only that changes stayed inside the allowed paths and that every tool call settled.
+- **The pending operation must fit `maxToolSummaryBytes`.** The executor receives the complete rendered arguments, so a call whose arguments exceed the budget is not handed off; the parent runs it. A truncated description would invite an invented change.
+- **Anonymization is structural and textual, not stylistic.** Provider, model, and candidate identifiers are replaced in every state string, and no selection field is serialized. A bare effort value such as `high` is left in prose because it is an ordinary word, and wording, style, or capability clues in the evidence remain a signal the host does not remove.
+- **The automatic trigger is not yet measured.** These tests use scripted models and the real Agent Loop only; no token, cost, latency, or quality saving is established for this mode.
 
 <a id="dev-note"></a>
 ### Dev Note

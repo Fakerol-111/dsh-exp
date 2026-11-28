@@ -89,6 +89,78 @@ export interface DecisionDelegationConfig {
   readonly auditPath?: string
 }
 
+/**
+ * Execution label the Decision may choose. `strong` keeps the work with the
+ * running parent Agent; `cheap` suspends the parent and starts the configured
+ * cheap executor. The label, not a provider or model, is the Decision's only
+ * view of the executor.
+ */
+export type ExecutionLabel = 'strong' | 'cheap'
+
+/** Model-facing description of each execution label, submitted as Choice criteria. */
+export interface ExecutionLabels {
+  /** Description of keeping the work with the parent Agent. */
+  readonly strong: string
+  /** Description of handing the work to the configured cheap executor. */
+  readonly cheap: string
+}
+
+/**
+ * Host-triggered execution-label routing.
+ *
+ * The host asks before it dispatches a pending write call; the parent model has
+ * no routing tool and cannot enable, skip, or repeat a judgment. `apply` starts
+ * the cheap executor on `cheap`; `shadow` records the answer and leaves the work
+ * with the parent.
+ */
+export interface DecisionExecutionConfig {
+  /** Whether the host asks the Decision and applies the chosen label. */
+  readonly mode?: DecisionMode
+  /**
+   * Decisions one task run may spend. Required whenever the mode is not `off`,
+   * because every decision is one native call.
+   */
+  readonly maxDecisionsPerTask?: number
+  /** Completed steps that must pass after a decision before another; defaults to 0. */
+  readonly cooldownSteps?: number
+  /** Model-facing label descriptions; omitted fields use the documented defaults. */
+  readonly labels?: {
+    /** Description submitted as the `strong` criterion. */
+    readonly strong?: string
+    /** Description submitted as the `cheap` criterion. */
+    readonly cheap?: string
+  }
+  /** Optional JSONL audit file receiving trigger, mapping, and settlement records. */
+  readonly auditPath?: string
+}
+
+/** Effective result of one host-triggered execution-label decision. */
+export type DecisionExecutionOutcome =
+  | {
+    /** Which executor the host will use, or why it kept the parent without a valid `strong` answer. */
+    readonly status: 'strong' | 'shadow' | 'blocked' | 'fallback'
+    /** Machine-readable reason for `blocked` and `fallback`; never a native answer. */
+    readonly reason?: string
+    /** Native Decision id the host recorded, when a call was made. */
+    readonly decisionId?: string
+    /** Label the host mapped from a valid native answer. */
+    readonly label?: ExecutionLabel
+  }
+  | {
+    /** The configured cheap executor ran the pending segment; the parent did not. */
+    readonly status: 'cheap'
+    /** Native Decision id that selected the label. */
+    readonly decisionId: string
+    /** The label a valid native answer selected. */
+    readonly label: 'cheap'
+    /** Model-facing handoff text the caller returns as the pending call's result. */
+    readonly message: string
+    /** Observable settlement of the cheap execution. */
+    readonly settlement: DecisionSegmentSettlement
+    /** Wall time the cheap execution and its settlement took, in milliseconds. */
+    readonly waitMs?: number
+  }
+
 /** What one loop Decision did with the currently declared work segment. */
 export interface DecisionDelegationOutcome {
   readonly status: 'shadow' | 'completed' | 'blocked'

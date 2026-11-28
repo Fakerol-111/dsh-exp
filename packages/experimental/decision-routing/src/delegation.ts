@@ -83,6 +83,12 @@ export interface ExplicitSegment {
   readonly scopePrefixes: readonly string[]
   readonly budget: ResolvedSegmentBudget
   readonly artifactDir: string | undefined
+  /**
+   * Where the package came from. `tool` is the parent's explicit declaration;
+   * `host` is the automatic trigger's package built from the pending call, which
+   * declares an empty acceptance when the parent stated no check command.
+   */
+  readonly origin?: 'tool' | 'host'
 }
 
 /**
@@ -396,7 +402,7 @@ export class DelegationController {
       return this.blocked(option, 'delegation_start_failed')
     }
 
-    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, ...intentClarity === undefined ? {} : { intentClarity } })
+    this.audit({ kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId, ...intentClarity === undefined ? {} : { intentClarity }, ...explicit === undefined ? {} : { segmentOrigin: explicit.origin ?? 'tool' } })
     let stop: SegmentStop | undefined
     let childSessionId: string | undefined
     let childEvents: readonly SessionEvent[] = []
@@ -560,15 +566,18 @@ export class DelegationController {
     const files = changes.map(change => change.path)
     const outOfScope = files.filter(path => !withinScope(path, explicit.scopePrefixes))
     const unsettled = hasUnsettledToolCall(events)
+    const command = explicit.request.acceptance.trim()
     let acceptance: DecisionSegmentSettlement['acceptance'] = {
-      command: explicit.request.acceptance,
+      command,
       ran: false,
       passed: false,
-      output: changes.length === 0 ? '未执行（没有改动）' : '未执行（现场不安全）',
+      output: command === ''
+        ? '未声明验收入口（只核对改动范围与工具结算）'
+        : changes.length === 0 ? '未执行（没有改动）' : '未执行（现场不安全）',
     }
-    if (changes.length > 0 && !unsettled && outOfScope.length === 0) {
-      const outcome = await runAcceptance(explicit.request.acceptance, cwd, this.config.acceptanceTimeoutMs)
-      acceptance = { command: explicit.request.acceptance, ran: true, passed: outcome.passed, output: outcome.output }
+    if (command !== '' && changes.length > 0 && !unsettled && outOfScope.length === 0) {
+      const outcome = await runAcceptance(command, cwd, this.config.acceptanceTimeoutMs)
+      acceptance = { command, ran: true, passed: outcome.passed, output: outcome.output }
     }
     const kind = classifySegment({
       changedFiles: changes.length,
@@ -785,7 +794,9 @@ function buildPackageBrief(explicit: ExplicitSegment, cwd: string, changedFiles:
     `Allowed paths: ${request.scope.trim()}`,
     `Located facts and entry points: ${request.facts.trim()}`,
     `Implementation direction and invariants: ${request.direction.trim()}`,
-    `Public check: ${request.acceptance.trim()}`,
+    `Public check: ${request.acceptance.trim() === ''
+      ? 'none declared by the host; only the allowed paths and the tool settlement can be checked'
+      : request.acceptance.trim()}`,
     `Stop and return if: ${request.stopIf.trim()}`,
     '',
     `Repository path: ${cwd}`,
@@ -835,9 +846,11 @@ function failureTypeOf(args: {
 /** Model-facing settlement report; host observation and executor self-report stay separate. */
 function settlementMessage(settlement: DecisionSegmentSettlement, output: readonly ContentBlock[]): string {
   const files = settlement.files.join(', ') || '<无>'
-  const acceptance = settlement.acceptance.ran
-    ? `${settlement.acceptance.command} → ${settlement.acceptance.passed ? '通过' : '未通过'}${settlement.acceptance.output === '' ? '' : `（${settlement.acceptance.output.slice(-400)}）`}`
-    : `${settlement.acceptance.command} → ${settlement.acceptance.output}`
+  const acceptance = settlement.acceptance.command === ''
+    ? `宿主未声明验证命令 → ${settlement.acceptance.output}`
+    : settlement.acceptance.ran
+      ? `${settlement.acceptance.command} → ${settlement.acceptance.passed ? '通过' : '未通过'}${settlement.acceptance.output === '' ? '' : `（${settlement.acceptance.output.slice(-400)}）`}`
+      : `${settlement.acceptance.command} → ${settlement.acceptance.output}`
   const artifact = settlement.artifactDir === undefined
     ? ''
     : `\n产物：${settlement.artifactDir}（patch.diff、SHA256SUMS、settlement.json、child-events.jsonl）`

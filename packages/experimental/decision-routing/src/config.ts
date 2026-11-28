@@ -11,10 +11,13 @@
 
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
+import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
 import type {
   DecisionCandidateConfig,
   DecisionDelegationConfig,
+  DecisionExecutionConfig,
   DecisionMode,
+  ExecutionLabels,
 } from './types.ts'
 
 /**
@@ -94,6 +97,8 @@ export interface DecisionRoutingConfig {
   readonly requireToolBatch?: boolean
   /** Candidate models for private, host-verified execution of declared work segments. */
   readonly delegation?: DecisionDelegationConfig
+  /** Host-triggered execution-label routing; independent of the task-start and loop stages. */
+  readonly execution?: DecisionExecutionConfig
 }
 
 /**
@@ -188,6 +193,16 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     })),
     auditPath: z.string(),
   }) as unknown as z<DecisionDelegationConfig>,
+  execution: z.object({
+    mode: modeSchema,
+    maxDecisionsPerTask: z.number().step(1).min(1),
+    cooldownSteps: z.number().step(1).min(0),
+    labels: z.object({
+      strong: z.string(),
+      cheap: z.string(),
+    }),
+    auditPath: z.string(),
+  }),
 })
 
 /** Validated routing policy; values that are irrelevant while disabled stay absent. */
@@ -210,6 +225,8 @@ export interface ResolvedDecisionConfig {
   readonly requireToolBatch: boolean
   /** Resolved delegation policy; absent when delegation is off or unconfigured. */
   readonly delegation: ResolvedDelegationConfig | undefined
+  /** Resolved host-triggered execution routing; absent when its mode is `off`. */
+  readonly execution: ResolvedExecutionConfig | undefined
 }
 
 /** Validated delegation policy. */
@@ -233,6 +250,15 @@ export interface ResolvedSegmentBudget {
   readonly maxRequests: number
   readonly maxTokens: number
   readonly stallResponses: number
+}
+
+/** Validated host-triggered execution-label routing. */
+export interface ResolvedExecutionConfig {
+  readonly mode: DecisionMode
+  readonly maxDecisionsPerTask: number
+  readonly cooldownSteps: number
+  readonly labels: ExecutionLabels
+  readonly auditPath: string | undefined
 }
 
 /** Validated switch limits with defaults applied. */
@@ -388,6 +414,100 @@ function resolveDelegation(
 }
 
 /**
+ * Validate the optional host-triggered execution routing.
+ *
+ * The automatic trigger replaces every identity-bearing judgment: it submits
+ * only the two execution labels, so the task-start and loop stages, effort
+ * selection, and route switching must be off and exactly one cheap executor
+ * must be configured. Isolation fails at load instead of silently skipping a
+ * configured stage, and the decision budget is explicit because every judgment
+ * is one native call.
+ * @param config - the `execution` configuration section.
+ * @param context - resolved stages, feature modes, candidates, and delegation.
+ * @returns the resolved policy, or undefined when the mode is `off`.
+ * @throws when the mode conflicts with another stage or lacks a required value.
+ */
+function resolveExecution(
+  config: DecisionExecutionConfig | undefined,
+  context: {
+    readonly active: boolean
+    readonly taskStart: boolean
+    readonly agentLoop: boolean
+    readonly effortSelection: DecisionMode
+    readonly modelSwitch: DecisionMode
+    readonly delegation: ResolvedDelegationConfig | undefined
+  },
+): ResolvedExecutionConfig | undefined {
+  const mode = config?.mode ?? 'off'
+  if (mode === 'off') return undefined
+  if (!context.active) {
+    throw new Error('decision-routing: execution.mode requires enabled routing (enabled: true, mode: shadow or apply)')
+  }
+  const conflicts: string[] = []
+  if (context.taskStart) conflicts.push('stages.taskStart: false')
+  if (context.agentLoop) conflicts.push('stages.agentLoop: false')
+  if (context.effortSelection !== 'off') conflicts.push('effortSelection: off')
+  if (context.modelSwitch !== 'off') conflicts.push('modelSwitch: off')
+  if (conflicts.length > 0) {
+    throw new Error('decision-routing: execution routing replaces the identity-bearing stages; set '
+      + conflicts.join(', '))
+  }
+  const delegation = context.delegation
+  if (delegation === undefined) {
+    throw new Error('decision-routing: execution routing requires delegation.provider and one delegation candidate')
+  }
+  if (delegation.candidates.length !== 1) {
+    throw new Error('decision-routing: execution routing maps the cheap label to exactly one delegation candidate')
+  }
+  const maxDecisionsPerTask = config?.maxDecisionsPerTask
+  if (maxDecisionsPerTask === undefined) {
+    throw new Error('decision-routing: execution.maxDecisionsPerTask is required when execution routing is enabled')
+  }
+  if (!Number.isInteger(maxDecisionsPerTask) || maxDecisionsPerTask <= 0) {
+    throw new Error('decision-routing: execution.maxDecisionsPerTask must be a positive integer')
+  }
+  const cooldownSteps = config?.cooldownSteps ?? 0
+  if (!Number.isInteger(cooldownSteps) || cooldownSteps < 0) {
+    throw new Error('decision-routing: execution.cooldownSteps must be a non-negative integer')
+  }
+  const labels: ExecutionLabels = {
+    strong: config?.labels?.strong?.trim() || DEFAULT_EXECUTION_LABELS.strong,
+    cheap: config?.labels?.cheap?.trim() || DEFAULT_EXECUTION_LABELS.cheap,
+  }
+  assertLabelsAnonymized(labels, delegation.candidates)
+  return {
+    mode,
+    maxDecisionsPerTask,
+    cooldownSteps,
+    labels,
+    auditPath: config?.auditPath?.trim() || undefined,
+  }
+}
+
+/**
+ * Refuse label text that names the configured executor. The Decision must
+ * choose between two labels rather than between two model identities.
+ * @param labels - resolved label descriptions.
+ * @param candidates - the configured cheap executor.
+ * @throws when a description contains a candidate id, provider, or model id.
+ */
+function assertLabelsAnonymized(
+  labels: ExecutionLabels,
+  candidates: readonly DecisionCandidateConfig[],
+): void {
+  for (const label of ['strong', 'cheap'] as const) {
+    const text = labels[label].toLowerCase()
+    for (const candidate of candidates) {
+      for (const identity of [candidate.id, candidate.provider, candidate.model]) {
+        if (identity.trim().length >= 3 && text.includes(identity.trim().toLowerCase())) {
+          throw new Error(`decision-routing: execution.labels.${label} must not name the configured executor`)
+        }
+      }
+    }
+  }
+}
+
+/**
  * Validate the untrusted Loader configuration.
  * @param config - plugin configuration supplied by the Loader.
  * @returns immutable routing policy.
@@ -414,6 +534,17 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
 
   const active = enabled && mode !== 'off'
+  const taskStart = config.stages?.taskStart ?? true
+  const effortSelection = config.effortSelection ?? 'shadow'
+  const modelSwitch = config.modelSwitch ?? 'shadow'
+  const execution = resolveExecution(config.execution, {
+    active,
+    taskStart,
+    agentLoop,
+    effortSelection,
+    modelSwitch,
+    delegation,
+  })
   const decision = config.decision
   const routeConfigured = decision !== undefined
     && ((decision.provider?.trim() ?? '') !== ''
@@ -423,17 +554,18 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     if (active) throw new Error('decision-routing: decision is required when routing is enabled')
     return {
       ...liveSwitches,
-      taskStart: config.stages?.taskStart ?? true,
+      taskStart,
       agentLoop,
       decision: undefined,
       candidates: resolvedCandidates,
-      effortSelection: config.effortSelection ?? 'shadow',
-      modelSwitch: config.modelSwitch ?? 'shadow',
+      effortSelection,
+      modelSwitch,
       modelSwitchLimits,
       routeFitThreshold,
       maxStateBytes: undefined,
       maxToolSummaryBytes: undefined,
       delegation,
+      execution,
     }
   }
 
@@ -445,7 +577,8 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     throw new Error('decision-routing: decision.timeoutMs must be a positive integer')
   }
   const maxStateBytes = config.maxStateBytes
-  const maxToolSummaryBytes = agentLoop ? config.maxToolSummaryBytes : undefined
+  const needsToolSummary = agentLoop || execution !== undefined
+  const maxToolSummaryBytes = needsToolSummary ? config.maxToolSummaryBytes : undefined
   if (agentLoop && maxStateBytes !== undefined) {
     if (maxToolSummaryBytes === undefined) {
       if (active) throw new Error('decision-routing: maxToolSummaryBytes is required when stages.agentLoop is enabled')
@@ -455,9 +588,20 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
       throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
     }
   }
+  if (execution !== undefined && maxStateBytes !== undefined) {
+    if (maxToolSummaryBytes === undefined) {
+      throw new Error('decision-routing: maxToolSummaryBytes is required when execution routing is enabled')
+    }
+    if (!Number.isInteger(maxToolSummaryBytes) || maxToolSummaryBytes <= 0) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be a positive integer')
+    }
+    if (maxToolSummaryBytes >= maxStateBytes) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
+    }
+  }
   return {
     ...liveSwitches,
-    taskStart: config.stages?.taskStart ?? true,
+    taskStart,
     agentLoop,
     decision: {
       provider: requiredString('decision.provider', decision.provider),
@@ -470,13 +614,14 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
         : { auditPath: decision.auditPath.trim() }),
     },
     candidates: resolvedCandidates,
-    effortSelection: config.effortSelection ?? 'shadow',
-    modelSwitch: config.modelSwitch ?? 'shadow',
+    effortSelection,
+    modelSwitch,
     modelSwitchLimits,
     routeFitThreshold,
     maxStateBytes,
-    maxToolSummaryBytes: agentLoop && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
+    maxToolSummaryBytes: needsToolSummary && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
     delegation,
+    execution,
   }
 }
 
@@ -502,6 +647,20 @@ export function agentLoopEnabled(config: ResolvedDecisionConfig): boolean {
   return config.enabled
     && config.mode !== 'off'
     && config.agentLoop
+    && config.decision !== undefined
+    && config.maxStateBytes !== undefined
+    && config.maxToolSummaryBytes !== undefined
+}
+
+/**
+ * Whether this policy lets the host ask the Decision before a write dispatch.
+ * @param config - validated routing policy.
+ * @returns whether the automatic execution trigger may submit a judgment.
+ */
+export function executionEnabled(config: ResolvedDecisionConfig): boolean {
+  return config.enabled
+    && config.mode !== 'off'
+    && config.execution !== undefined
     && config.decision !== undefined
     && config.maxStateBytes !== undefined
     && config.maxToolSummaryBytes !== undefined

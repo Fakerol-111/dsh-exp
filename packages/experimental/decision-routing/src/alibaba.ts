@@ -123,6 +123,14 @@ export type AnswerRead<T> =
  */
 export type NativeAuditMapping = Readonly<Record<string, unknown>>
 
+/** Host-side correlation written beside the audit record; never sent to the service. */
+export interface NativeAuditCorrelation {
+  /** Router-owned id the host execution record carries. */
+  readonly decisionId: string
+  /** Stage that submitted the call. */
+  readonly stage: string
+}
+
 /**
  * Decode one submitted Choice answer.
  * @param value - raw `answers.<id>` value.
@@ -206,6 +214,7 @@ export class AlibabaDecisionClient {
    * @param external - the caller's own signal, checked first so cancellation is never reported as a timeout.
    * @param deadline - the deadline signal used to classify a timeout.
    * @param interpret - maps this call's result to bounded audit facts the raw answers do not state directly.
+   * @param correlation - optional host-side id and stage recorded with the audit line.
    * @returns the native envelope or a typed failure.
    * @throws the caller's abort reason when `external` aborted.
    */
@@ -215,6 +224,7 @@ export class AlibabaDecisionClient {
     external: AbortSignal,
     deadline: AbortSignal,
     interpret?: (result: NativeDecisionResult) => NativeAuditMapping | undefined,
+    correlation?: NativeAuditCorrelation,
   ): Promise<NativeDecisionResult> {
     const result = await this.#request(request, signal, external, deadline)
     let mapped: NativeAuditMapping | undefined
@@ -224,7 +234,7 @@ export class AlibabaDecisionClient {
       // Audit mapping must never turn a completed decision into a failure.
       mapped = undefined
     }
-    this.#audit(request, result, mapped)
+    this.#audit(request, result, mapped, correlation)
     return result
   }
 
@@ -232,13 +242,19 @@ export class AlibabaDecisionClient {
    * Append one bounded record of the exact call the Decision saw and answered.
    * Recording never changes routing behavior.
    */
-  #audit(request: NativeDecisionRequest, result: NativeDecisionResult, mapped?: NativeAuditMapping): void {
+  #audit(
+    request: NativeDecisionRequest,
+    result: NativeDecisionResult,
+    mapped?: NativeAuditMapping,
+    correlation?: NativeAuditCorrelation,
+  ): void {
     const path = this.#route.auditPath
     if (path === undefined) return
     const state = JSON.stringify(request.state)
     try {
       appendFileSync(path, `${JSON.stringify({
         time: Date.now(),
+        ...correlation === undefined ? {} : { decisionId: correlation.decisionId, stage: correlation.stage },
         stateHash: createHash('sha256').update(state).digest('hex'),
         stateBytes: utf8Length(state),
         state: request.state,
