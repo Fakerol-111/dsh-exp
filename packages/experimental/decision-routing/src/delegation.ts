@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlin
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { promisify } from 'node:util'
-import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createDeveloperMessage, createUserMessage, lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock, ReasoningEffortId, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -896,7 +896,8 @@ export class DelegationController {
           wrapUp: {
             entered: wrapUpEntered,
             completed: wrapUpEntered && result?.stopReason === 'completed'
-              && extractTextContent(result.output).trim() !== '',
+              && extractTextContent(result.output).trim() !== ''
+              && answeredWrapUpRequest(childEvents),
             ...wrapUpReason === undefined ? {} : { reason: wrapUpReason },
           },
           ...handoff === undefined ? {} : { handoff },
@@ -1250,14 +1251,14 @@ export class DelegationController {
   }
 
   private requestsOf(events: readonly SessionEvent[]): number {
-    return events.filter(event => event.type === 'assistant/message').length
+    return events.filter(event => countAssistantSettlement(event)).length
   }
 
   private tokensOf(events: readonly SessionEvent[]): number {
     let total = 0
     for (const event of events) {
-      if (event.type !== 'assistant/message' || event.data.usage === undefined) continue
-      const usage = event.data.usage
+      const usage = assistantSettlementUsage(event)
+      if (usage === undefined) continue
       total += usage.totalTokens ?? usage.inputTokens + usage.outputTokens
         + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
     }
@@ -1265,7 +1266,7 @@ export class DelegationController {
   }
 
   private unknownUsageOf(events: readonly SessionEvent[]): number {
-    return events.filter(event => event.type === 'assistant/message' && event.data.usage === undefined).length
+    return events.filter(event => countAssistantSettlement(event) && assistantSettlementUsage(event) === undefined).length
   }
 
   private blocked(option: DelegationOption, reason: string): DecisionDelegationOutcome {
@@ -1335,13 +1336,44 @@ function renderRequest(request: DecisionSegmentRequest): string {
 }
 
 /**
+ * Whether one durable event settles exactly one provider request.
+ *
+ * The Agent Loop commits a completed request as `assistant/message` and a
+ * failed or aborted one as `assistant/attempt`; it never commits both for the
+ * same request. Counting either event is therefore one request, including an
+ * attempt whose request failed after the provider reported its usage.
+ * @param event - committed child event.
+ * @returns whether the event counts toward the executor request budget.
+ */
+function countAssistantSettlement(event: SessionEvent): boolean {
+  return event.type === 'assistant/message' || event.type === 'assistant/attempt'
+}
+
+/**
+ * Read the provider usage one durable Assistant settlement reports.
+ *
+ * The `assistant/message` event carries its usage field for a completed
+ * request; every settlement also embeds the provider's last `usage` chunk in
+ * its stream, which is the only place a failed attempt reports what it spent.
+ * A settlement without either is genuinely unknown and stays undefined.
+ * @param event - committed child event.
+ * @returns the reported usage, or undefined when the runtime reported none.
+ */
+export function assistantSettlementUsage(event: SessionEvent): TokenUsage | undefined {
+  if (event.type === 'assistant/message' && event.data.usage !== undefined) return event.data.usage
+  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined
+  return lastAssistantStreamChunk(event.data.stream, 'usage')?.usage
+}
+
+/**
  * Reduce one child Session event to the fact the budget monitor needs.
  * @param event - committed child event.
  * @returns the observation, or undefined for events the monitor ignores.
  */
 export function segmentObservationOf(event: SessionEvent): SegmentObservation | undefined {
-  if (event.type === 'assistant/message') {
-    return { kind: 'response', ...event.data.usage === undefined ? {} : { usage: event.data.usage } }
+  if (countAssistantSettlement(event)) {
+    const usage = assistantSettlementUsage(event)
+    return { kind: 'response', ...usage === undefined ? {} : { usage } }
   }
   if (event.type === 'tool/call') {
     return {
@@ -1369,6 +1401,27 @@ export function boundAnswer(text: string): { readonly answer: string; readonly t
     answer: `${text.slice(0, headLength)}${marker(headLength + tailLength)}${text.slice(text.length - tailLength)}`,
     truncated: true,
   }
+}
+
+/**
+ * Whether the child answered after the host asked for its reserved report.
+ *
+ * The report request is a `decision-wrap-up` user message appended to the
+ * child's own step. Text recorded before it belongs to the work phase, so a
+ * run that stopped without answering must never be delivered as a report.
+ * @param events - child Session events recorded while the segment ran.
+ * @returns whether an assistant settlement follows the report request.
+ */
+function answeredWrapUpRequest(events: readonly SessionEvent[]): boolean {
+  let requested = false
+  for (const event of events) {
+    if (event.type === 'user/message' && event.data.source.kind === 'decision-wrap-up') {
+      requested = true
+      continue
+    }
+    if (requested && event.type === 'assistant/message') return true
+  }
+  return false
 }
 
 /**
@@ -1407,8 +1460,9 @@ export function deliveryOf(
   }
   const final = extractTextContent(output).trim()
   const fallback = final === '' ? lastAssistantText(events) : ''
+  const answered = wrapUpEntered && answeredWrapUpRequest(events)
   const source = final !== ''
-    ? wrapUpEntered ? 'wrap-up' : 'final'
+    ? answered ? 'wrap-up' : wrapUpEntered ? 'last-message' : 'final'
     : fallback !== '' ? 'last-message' : 'none'
   const bounded = boundAnswer(final !== '' ? final : fallback)
   return {

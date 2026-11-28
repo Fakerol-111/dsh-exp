@@ -138,7 +138,7 @@ Decision 的 state 保持最小，执行者的输入则不然。在 cheap 工作
 
 配置的限制是被拆分的，绝不会被延长。`wrapUp.reserveRequests`（默认 1）属于 `maxRequests` 与 `maxRequestsPerTask`；`reserveTokens` 与 `reserveMs` 属于 token 与墙钟限制。因此一个工作段最多有 `maxRequests - reserveRequests` 次工作请求；如果任务 run 的剩余预算无法在预留之外承担一次工作请求，宿主会拒绝启动该工作段。
 
-达到工作额度时——在当前步骤的工具批次结算之后，绝不会在调用进行中——宿主结束工作阶段，隐藏子 Agent 当前可见的所有工具，并向子 Agent 的下一步注入一次报告请求。该请求说明真正剩余的请求数、token 与秒数，只要求已核实的事实（路径、符号、行位置）、所做的改动、运行过的检查及其结果、仍未完成的事项，以及建议的下一步，并说明工具已经移除。报告就是本次 activation 的最终回答；已完成的报告以 `answerSource: 'wrap-up'` 交付。
+达到工作额度时——在当前步骤的工具批次结算之后，绝不会在调用进行中——宿主结束工作阶段，隐藏子 Agent 当前可见的所有工具，并向子 Agent 的下一步注入一次报告请求。该请求说明真正剩余的请求数、token 与秒数，只要求已核实的事实（路径、符号、行位置）、所做的改动、运行过的检查及其结果、仍未完成的事项，以及建议的下一步，并说明工具已经移除。报告就是本次 activation 的最终回答；已完成的报告以 `answerSource: 'wrap-up'` 交付，而没有回答该请求就停止的执行则以 `answerSource: 'last-message'` 保留此前的文本。
 
 用户取消、轮次中止或宿主硬截止时间绝不会为了取得报告而延长：宿主会停止子 Agent，并结算它已有的事实。若没有收到最终回答，结算会把最后一段助手文本标记为没有最终结论的最后可见文本，空回答也不再声称调查已经交付。工作、报告与总用量分别记录；进行中的响应仍可能超出 token 限制，记录会说明超出量，而不会把限制呈现为硬性保证。
 
@@ -160,7 +160,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 ### 委派规则
 
 - 委派判断只针对 `progress.lastAssistantClaim` 中声明的下一段工作意图，而不是整个任务，因此必须启用 `evidence: true`。Decision 会看到工作意图和候选模型；宿主还要求意图中有明确的验收命令，才会提供委派选项。
-- `mode` 控制是否执行：`shadow` 只记录建议；`apply` 运行选定的候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`maxRequests` / `maxTokens` 限制一个工作段，`maxRequestsPerTask` / `maxTokensPerTask` 限制一个任务 run 的所有工作段，`wrapUp` 在这些限制内为最终报告预留额度，`handoff` 限制传给子 Agent 的执行上下文，`acceptanceTimeoutMs` 限制宿主验收时长。
+- `mode` 控制是否执行：`shadow` 只记录建议；`apply` 运行选定的候选。`maxPerTask` 限制每个任务 run 的执行次数，省略即不设上限；`offerAfterToolBatches` 设置最少已完成工具批次数，`timeoutMs` 限制小模型执行时长，`maxRequests` / `maxTokens` 限制一个工作段，`maxRequestsPerTask` / `maxTokensPerTask` 限制一个任务 run 的所有工作段，`wrapUp` 在这些限制内为最终报告预留额度，`handoff` 限制传给子 Agent 的执行上下文，`acceptanceTimeoutMs` 限制宿主验收时长。每一次 provider 请求都计入请求上限，包括失败或中止的 attempt，其已报告的用量从该次结算的流中读取。
 - 父 Agent 的请求会挂起，直到候选执行完成、宿主计算改动文件集并运行验收命令。小模型直接在父工作区工作，只收到意图、仓库路径、此前已改动路径和验收命令；它看不到父历史。
 - Agent Loop 委派只在验收通过后保留改动。执行失败、出错、取消、超时或验收失败时，只回滚本次工作段修改的文件，并向父 Agent 追加唯一一条 developer message，包含文件清单、验收输出和接管说明。显式 `request_delegation` 工具与宿主执行触发把工作区实际留下了什么分项结算：执行者的停止原因（`completed`、`budget`、`timeout`、`cancelled` 或 `error`，加上具体原因）、文件变化、交付的回答及其来源、已结算的工具调用及其目标、工作与报告用量的拆分，以及验收结果。`verified` 保留通过验收的范围内改动；`partial_unverified` 保留提前停止或检查未通过的范围内改动，让父 Agent 读取实际 diff 后决定保留、修复或撤销；`read_only_completed` 报告产生了真实结论的执行——包括预算削减后预留的收尾报告——并交付该结论；`no_change` 报告没有留下文件改动也没有产生最终结论的执行；`unsafe_or_unknown`（越界文件或未结算的工具调用）先归档再回滚。仅仅没有文件改动绝不意味着“没有进展”，自我报告也绝不算作验证。请求与 token 预算在响应后停止子执行者，一条结算记录带上停止原因、交付的回答及其来源、工具证据、文件、检查结果、交接统计、失败类型和产物路径。父 Agent 随后从这次交付恢复；产物树是审计附件，不是必读内容，关于改动文件的消息会提醒它此前读取的内容已陈旧。
 - 子 Agent 是由宿主持有的私有一次性执行。`list_agents` 不会显示它；`send_message` 和祖先中断操作会拒绝其 Session id。父 Agent 不会收到启动通知、句柄或子 Agent 身份，只会在请求恢复时看到唯一的完成消息。

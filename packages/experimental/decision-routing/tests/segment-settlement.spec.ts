@@ -5,16 +5,18 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { brandNumber } from '@deepseek-ai/dsh-brand'
+import { brandNumber, brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
-import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import {
+  assistantSettlementUsage,
   boundAnswer,
   classifySegment,
   deliveryOf,
   parseScopePaths,
   planSegmentBudget,
   SegmentRunMonitor,
+  segmentObservationOf,
   segmentStopOf,
 } from '../src/delegation.ts'
 import type { ResolvedSegmentBudget, ResolvedWrapUpConfig } from '../src/config.ts'
@@ -275,6 +277,87 @@ describe('planSegmentBudget', () => {
   })
 })
 
+describe('assistant settlement accounting', () => {
+  /** One failed attempt that reported usage before the provider cut it. */
+  const failed: SessionEvent = {
+    type: 'assistant/attempt',
+    seq: brandNumber<SessionSeq>(1),
+    time: 1,
+    data: {
+      turn: 1,
+      step: 1,
+      stream: [{ type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 120, outputTokens: 10 } } }],
+    },
+  }
+
+  it('reads the usage a failed attempt reported in its stream', () => {
+    expect(assistantSettlementUsage(failed)).toEqual({ inputTokens: 120, outputTokens: 10 })
+    expect(segmentObservationOf(failed)).toEqual({
+      kind: 'response',
+      usage: { inputTokens: 120, outputTokens: 10 },
+    })
+  })
+
+  it('counts that failed attempt as one request in the segment budget', () => {
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget({ ...BUDGET, maxRequests: 2 }, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
+    const observation = segmentObservationOf(failed)
+    expect(observation).toBeDefined()
+    expect(monitor.observe(observation!)).toBeUndefined()
+    expect(monitor.requests).toBe(1)
+    expect(monitor.tokens).toBe(130)
+    expect(monitor.unknownUsage).toBe(0)
+  })
+
+  it('reads the settlement stream when the message event carries no usage field', () => {
+    const message: SessionEvent = {
+      type: 'assistant/message',
+      seq: brandNumber<SessionSeq>(3),
+      time: 4,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({ content: [], source: { provider: 'p', model: 'm' } }),
+        stream: [{ type: 'chunk', time: 5, chunk: { type: 'usage', usage: { inputTokens: 7, outputTokens: 3 } } }],
+      },
+    }
+    expect(assistantSettlementUsage(message)).toEqual({ inputTokens: 7, outputTokens: 3 })
+  })
+
+  it('ignores an event that is not an assistant settlement', () => {
+    const call: SessionEvent = {
+      type: 'tool/call',
+      seq: brandNumber<SessionSeq>(4),
+      time: 6,
+      data: { turn: 1, step: 1, callId: brandString<ToolCallId>('call-1'), name: 'read', arguments: '{}' },
+    }
+    expect(assistantSettlementUsage(call)).toBeUndefined()
+    expect(segmentObservationOf(call)).toMatchObject({ kind: 'tool-call', name: 'read' })
+  })
+
+  it('counts a settlement without any usage as unknown, never as zero', () => {
+    const silent: SessionEvent = {
+      type: 'assistant/attempt',
+      seq: brandNumber<SessionSeq>(2),
+      time: 3,
+      data: { turn: 1, step: 1, stream: [] },
+    }
+    expect(assistantSettlementUsage(silent)).toBeUndefined()
+    const monitor = new SegmentRunMonitor(
+      planSegmentBudget(BUDGET, WRAP_UP, ledger(), 60_000)!,
+      ledger(),
+    )
+    const observation = segmentObservationOf(silent)
+    expect(monitor.observe(observation!)).toBeUndefined()
+    expect(monitor.requests).toBe(1)
+    expect(monitor.tokens).toBe(0)
+    expect(monitor.unknownUsage).toBe(1)
+  })
+})
+
 describe('deliveryOf', () => {
   it('delivers the activation result as the final answer', () => {
     const delivery = deliveryOf([], [{ type: 'text', text: '  final answer  ' }], '.', false)
@@ -284,9 +367,53 @@ describe('deliveryOf', () => {
   })
 
   it('labels the answer of a reserved wrap-up request as such', () => {
-    const delivery = deliveryOf([], [{ type: 'text', text: 'report' }], '.', true)
+    const request: SessionEvent = {
+      type: 'user/message',
+      seq: brandNumber<SessionSeq>(10),
+      time: 10,
+      surfaceOp: 'append',
+      data: createUserMessage({ source: { kind: 'decision-wrap-up' }, content: [{ type: 'text', text: 'report now' }] }),
+    }
+    const answer: SessionEvent = {
+      type: 'assistant/message',
+      seq: brandNumber<SessionSeq>(11),
+      time: 11,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 2,
+        message: createAssistantMessage({ content: [{ type: 'text', text: 'report' }], source: { provider: 'p', model: 'm' } }),
+        stream: [],
+      },
+    }
+    const delivery = deliveryOf([request, answer], [{ type: 'text', text: 'report' }], '.', true)
     expect(delivery.answer).toBe('report')
     expect(delivery.answerSource).toBe('wrap-up')
+  })
+
+  it('does not call text recorded before the report request a report', () => {
+    const work: SessionEvent = {
+      type: 'assistant/message',
+      seq: brandNumber<SessionSeq>(12),
+      time: 12,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({ content: [{ type: 'text', text: 'still investigating' }], source: { provider: 'p', model: 'm' } }),
+        stream: [],
+      },
+    }
+    const request: SessionEvent = {
+      type: 'user/message',
+      seq: brandNumber<SessionSeq>(13),
+      time: 13,
+      surfaceOp: 'append',
+      data: createUserMessage({ source: { kind: 'decision-wrap-up' }, content: [{ type: 'text', text: 'report now' }] }),
+    }
+    // The report request failed: the host must not promote the work-phase text.
+    const delivery = deliveryOf([work, request], [{ type: 'text', text: 'still investigating' }], '.', true)
+    expect(delivery.answerSource).toBe('last-message')
   })
 
   it('falls back to the last assistant text when the host stopped the child early', () => {
