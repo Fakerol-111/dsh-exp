@@ -367,6 +367,8 @@ describe('reserved final report', () => {
     expect(requestText(harness.childAdapter.requests[3]!)).toContain('The host ended the work phase')
     expect(requestText(harness.childAdapter.requests[3]!)).toContain('Every tool is now unavailable')
     expect(requestText(harness.childAdapter.requests[3]!)).toContain('model request left')
+    expect(requestText(harness.childAdapter.requests[3]!)).toContain('This is the final report request')
+    expect(requestText(harness.childAdapter.requests[3]!)).toContain('headroom for this report')
 
     const message = settlements(harness.agent)
     expect(message).toHaveLength(1)
@@ -451,6 +453,35 @@ describe('reserved final report', () => {
     expect(message[0]).toContain('最后可见文本（宿主在收尾前停止，未形成最终结论）')
     expect(message[0]).toContain('收尾请求没有形成最终答复')
     expect(message[0]).not.toContain('小模型收尾报告')
+  })
+
+  it('honors the hard request limit after a wrap-up instead of granting more work', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [
+        () => messageChunks('work one', { id: 'r1', name: 'read', args: { file_path: 'notes.txt', offset: 1 } }),
+        () => messageChunks('work two', { id: 'r2', name: 'read', args: { file_path: 'notes.txt', offset: 2 } }),
+        () => messageChunks('work three', { id: 'r3', name: 'read', args: { file_path: 'notes.txt', offset: 3 } }),
+        () => messageChunks('work four', { id: 'r4', name: 'read', args: { file_path: 'notes.txt', offset: 4 } }),
+        // The report request tries one more tool; the host must stop at the
+        // segment total instead of granting another request.
+        () => messageChunks('attempt', { id: 'r5', name: 'read', args: { file_path: 'notes.txt', offset: 5 } }),
+        () => messageChunks('late report'),
+      ],
+      labels: ['cheap'],
+      delegation: {
+        maxRequests: 5,
+        wrapUp: { reserveRequests: 1, reserveTokens: 1_000, reserveMs: 5_000 },
+        timeoutMs: 20_000,
+      },
+    })
+    send(harness.agent)
+    await harness.agent.whenIdle()
+
+    const message = settlements(harness.agent)
+    expect(harness.childAdapter.requests).toHaveLength(5)
+    expect(message).toHaveLength(1)
+    expect(message[0]).toContain('停止：request_budget（预算上限）')
   })
 
   it('returns a cancellation without spending a report request', async () => {

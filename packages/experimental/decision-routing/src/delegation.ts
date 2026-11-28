@@ -613,7 +613,7 @@ export class DelegationController {
       ...handoff === undefined ? {} : { context: handoff.stats },
     })
     let stop: SegmentStop | undefined
-    let hardStop = false
+    let hardStop: SegmentStop | undefined
     let childSessionId: string | undefined
     let childEvents: readonly SessionEvent[] = []
     let disposed = false
@@ -647,9 +647,11 @@ export class DelegationController {
         const monitor = new SegmentRunMonitor(plan, ledger)
         activeMonitor = monitor
         const stopChild = (reason: SegmentStop): void => {
-          if (stop !== undefined) return
-          stop = reason
-          hardStop = true
+          // A wrap-up already set the work-phase stop; that must not suppress the
+          // host's own hard stop, which still has to dispose the child.
+          if (hardStop !== undefined) return
+          hardStop = reason
+          if (stop === undefined) stop = reason
           void disposeOnce()
         }
         const enterWrapUp = (reason: SegmentStop): void => {
@@ -764,7 +766,7 @@ export class DelegationController {
       }
     }
 
-    if (failure !== undefined || result?.stopReason !== 'completed' || hardStop) {
+    if (failure !== undefined || result?.stopReason !== 'completed' || hardStop !== undefined) {
       const disposeError = await disposeOnce()
       if (disposeError !== undefined) failure = `${failure ?? result?.stopReason ?? 'host_stop'}: ${disposeError}`
     }
@@ -785,6 +787,9 @@ export class DelegationController {
       },
     }
     if (explicit !== undefined && plan !== undefined) {
+      // A hard stop is the run's actual terminal cause even when the work phase
+      // had already ended in a wrap-up; the wrap-up record keeps the trigger.
+      const finalStop = hardStop ?? stop
       const settlement = await this.settleExplicit({
         explicit,
         cwd,
@@ -792,7 +797,7 @@ export class DelegationController {
         changes,
         ...result === undefined ? {} : { result },
         ...failure === undefined ? {} : { failure },
-        ...stop === undefined ? {} : { stop },
+        ...finalStop === undefined ? {} : { stop: finalStop },
         events: childEvents,
         ...childSessionId === undefined ? {} : { childSessionId },
         elapsedMs,
@@ -1414,14 +1419,17 @@ function wrapUpMessage(reason: string, args: {
  * It reuses the child's existing conversation, states the numbers it really has
  * left, names the fields the parent needs, and says the tools are gone. It never
  * asks for work the run already finished and never summarizes on the child's
- * behalf.
+ * behalf. The remaining allowance is headroom for this report, not permission to
+ * resume work: a token-triggered wrap-up can happen while several requests are
+ * still unspent, and the model must answer the report now.
  */
 function wrapUpInstruction(reason: string, requests: number, tokens: number, ms: number): string {
   return [
     `The host ended the work phase (${reason}). Every tool is now unavailable and the host rejects any tool call.`,
-    `Before the host stops this run you have ${String(requests)} model request${requests === 1 ? '' : 's'} left `
-      + '(this one included), about ' + `${String(tokens)} tokens, and ${String(Math.round(ms / 1000))} seconds.`,
-    'Do not describe plans or guesses as completed work. Reply with a short final report containing only what you already verified:',
+    `This is the final report request. You have ${String(requests)} model request${requests === 1 ? '' : 's'} left `
+      + '(this one included), about ' + `${String(tokens)} tokens, and ${String(Math.round(ms / 1000))} seconds; `
+      + 'that allowance is headroom for this report, not permission to continue work.',
+    'Do not describe plans or guesses as completed work. Reply now with a short final report containing only what you already verified:',
     '1. Confirmed facts, with file paths, symbols, and line positions you actually saw.',
     '2. Changes you made, with each path and a one-line summary (say "none" when you made none).',
     '3. Checks you ran and their real results (say "none" when you ran none).',
