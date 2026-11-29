@@ -6,7 +6,9 @@
  * Its input is the original task plus the user's later corrections, and the
  * exact state submitted with the execution-label Decision. Its non-empty text
  * output is delivered verbatim as the executor's "本次接续工作" section; this
- * module never rewrites, retries, or evaluates that text.
+ * module never rewrites, retries, or scores that text. The one exception is the
+ * refusal sentence the instruction asks for: a note that says the work cannot be
+ * determined produces no delivery and no cheap segment.
  *
  * @module @deepseek-ai/dsh-decision-routing/handoff-summary
  */
@@ -76,9 +78,19 @@ export type HandoffSummaryFailure =
   | 'cancelled'
   | 'timeout'
   | 'empty_output'
+  | 'no_determinable_work'
   | 'truncated'
   | 'unexpected_tool_calls'
   | 'api_error'
+
+/**
+ * The sentence {@link HANDOFF_SUMMARY_INSTRUCTION} asks for when the materials
+ * name no concrete work. The host recognizes this one pinned phrase instead of
+ * scoring the note: a note that says the work cannot be determined must not
+ * start a cheap segment, while a note that merely lacks a path, a root cause, or
+ * an acceptance command still does.
+ */
+export const HANDOFF_SUMMARY_REFUSAL = '无法确定交接任务'
 
 /** One summarizer request's observable result, including its own usage. */
 export interface HandoffSummaryReport {
@@ -345,11 +357,22 @@ export async function requestHandoffSummary(request: HandoffSummaryRequest): Pro
     : { ...report, stopReason: failure, failure }
 }
 
-/** Map one terminal finish and its output to a usable-result failure, or undefined. */
+/**
+ * Map one terminal finish and its output to a usable-result failure, or undefined.
+ *
+ * A note that states the pinned refusal sentence yields no task, so it is a
+ * failure rather than a delivery; the host never rewrites the note to recover
+ * one. Any other non-empty text is delivered unchanged, including a note that
+ * names no path, root cause, or acceptance command.
+ * @param finish - terminal finish reason of the response.
+ * @param text - complete text output of that response.
+ * @returns the failure class, or undefined when the text is deliverable.
+ */
 function failureOf(finish: FinishReason, text: string): HandoffSummaryFailure | undefined {
   if (finish.kind === 'error' || finish.kind === 'aborted') return 'api_error'
   if (finish.kind === 'max-tokens') return 'truncated'
   if (finish.kind === 'tool-calls') return 'unexpected_tool_calls'
+  if (text.includes(HANDOFF_SUMMARY_REFUSAL)) return 'no_determinable_work'
   return text.trim() === '' ? 'empty_output' : undefined
 }
 

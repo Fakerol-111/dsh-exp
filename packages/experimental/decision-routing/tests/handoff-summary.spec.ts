@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   HANDOFF_SUMMARY_INSTRUCTION,
+  HANDOFF_SUMMARY_REFUSAL,
   renderHandoffSummaryInput,
   requestHandoffSummary,
 } from '../src/handoff-summary.ts'
@@ -183,6 +184,8 @@ describe('handoff summary request', () => {
       { type: 'usage', usage: { inputTokens: 1, outputTokens: 0 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ] as StreamChunk[], 'empty_output'],
+    ['the pinned refusal sentence', textChunks(`目前${HANDOFF_SUMMARY_REFUSAL}：现场只有一次仓库状态检查。`),
+      'no_determinable_work'],
     ['truncation', [
       { type: 'block-start', index: 0, blockType: 'text' },
       { type: 'text-delta', index: 0, text: 'half a note' },
@@ -200,5 +203,17 @@ describe('handoff summary request', () => {
     const report = await requestHandoffSummary(request(fake.llm))
     expect(report.failure).toBe(reason)
     expect(report.text).toBeUndefined()
+  })
+
+  it('asks for the pinned refusal sentence it recognizes', () => {
+    expect(HANDOFF_SUMMARY_INSTRUCTION).toContain(HANDOFF_SUMMARY_REFUSAL)
+  })
+
+  it('still delivers a note that names no path, root cause, or check', async () => {
+    const note = '先把 `FetchBodyUtility.ts` 的 abort 分支读完，确认关闭时 body 读取是否还有未拒绝的等待。'
+    const fake = fakeLlm(() => chunksOf(textChunks(note)))
+    const report = await requestHandoffSummary(request(fake.llm))
+    expect(report.failure).toBeUndefined()
+    expect(report.text).toBe(note)
   })
 })

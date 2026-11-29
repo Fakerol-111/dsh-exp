@@ -792,6 +792,8 @@ describe('optional handoff note', () => {
 
   it.each([
     ['empty output', () => messageChunks(''), 'empty_output', 2_000],
+    ['a refusal', () => messageChunks('目前无法确定交接任务：现场只有一次仓库状态检查。'),
+      'no_determinable_work', 2_000],
     ['timeout', HANG, 'timeout', 50],
   ] as const)('falls back on %s and keeps the parent working', async (_name, entry, reason, timeoutMs) => {
     const harness = await setup({
