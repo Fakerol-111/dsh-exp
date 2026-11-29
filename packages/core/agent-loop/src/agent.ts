@@ -23,9 +23,13 @@ import type {
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
+  INVALID_TOOL_ARGUMENTS_CODE,
   LlmError,
+  MODEL_REQUEST_RECOVERY_SOURCE,
+  boundContextSummary,
   createAssistantMessage,
   createDeveloperMessage,
+  createUserMessage,
   errorChain,
   markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm'
@@ -50,6 +54,34 @@ interface LoopProjections {
   readonly modelSelection: () => ModelSelectionProjectionState
   /** Current queued and claimed input. */
   readonly inbox: () => InboxState
+}
+
+/** Bound on provider detail quoted back in a recovery notice. */
+const RECOVERY_DETAIL_MAX_CHARS = 300
+
+/**
+ * Model-facing correction for a response the loop could not turn into tool
+ * calls. It names the cause, states that nothing ran, and asks for a complete
+ * regeneration; splitting the work is a suggestion, not a rewritten call.
+ * @param reason - which model-output defect dropped the calls.
+ * @param detail - provider or adapter detail quoted for diagnosis.
+ * @returns the exact user-message text the next request carries.
+ */
+function toolCallRecoveryNotice(
+  reason: 'invalid-tool-arguments' | 'truncated-tool-calls',
+  detail: string,
+): string {
+  if (reason === 'invalid-tool-arguments') {
+    const quoted = detail.trim() === '' ? '' : ` (${detail.slice(0, RECOVERY_DETAIL_MAX_CHARS)})`
+    return [
+      `Host correction: your previous response was not used because its tool-call arguments were not valid JSON${quoted}. No tool from that response ran, and no file changed.`,
+      'Re-issue the complete call with valid JSON arguments. If one argument is long, split the work into smaller calls.',
+    ].join('\n')
+  }
+  return [
+    'Host correction: your previous response was cut off by the model output limit, so its incomplete tool calls were dropped. No tool ran, and no file changed.',
+    'Re-issue the complete call with smaller arguments. For a long file, use several smaller write or edit calls instead of one.',
+  ].join('\n')
 }
 
 type Phase =
@@ -742,6 +774,9 @@ export class ReactLoopAgent implements Agent {
     // admission; only later attempts (and the baseline route) prepare here.
     let admittedRequest = decision.request
     let firstAttempt = true
+    // Counted per step: regenerations answer a model output the loop could not
+    // execute, so they spend the step's own request budget like any attempt.
+    let toolCallRecoveries = 0
     while (true) {
       const { config, preparedCall } = firstAttempt && admittedRequest !== undefined
         ? admittedRequest
@@ -844,6 +879,20 @@ export class ReactLoopAgent implements Agent {
       }
       try {
         const finish = live.finish
+        // A response whose tool calls cannot run leaves nothing to dispatch. When
+        // the failure is the model's own argument JSON (never a broken envelope),
+        // feed the correction back and let it re-issue the call in this step.
+        if (finish.kind === 'error' && finish.failure.code === INVALID_TOOL_ARGUMENTS_CODE
+          && toolCallRecoveries < this.loopCtx.agentLoop.config.maxToolCallRecoveries) {
+          toolCallRecoveries += 1
+          live.settle(
+            'assistant/attempt',
+            () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+          )
+          this.recordToolCallRecovery('invalid-tool-arguments', finish.failure.message)
+          signal.throwIfAborted()
+          continue
+        }
         if (finish.kind === 'error' || finish.kind === 'aborted') {
           live.settle(
             'assistant/attempt',
@@ -885,7 +934,17 @@ export class ReactLoopAgent implements Agent {
             stream: live.stream,
           }, { surfaceOp: 'append' }).seq,
         )
-        if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
+        if (finish.kind === 'max-tokens') {
+          // Tool calls the output limit cut off never run. Keep the safe prefix,
+          // then ask for a smaller re-issue instead of ending the turn here.
+          if (live.droppedToolCalls && toolCallRecoveries < this.loopCtx.agentLoop.config.maxToolCallRecoveries) {
+            toolCallRecoveries += 1
+            this.recordToolCallRecovery('truncated-tool-calls', '')
+            signal.throwIfAborted()
+            continue
+          }
+          return { kind: 'max-tokens' }
+        }
 
         const toolCalls = message.content.filter(block => block.type === 'tool-call')
         if (toolCalls.length === 0) return { kind: 'completed' }
@@ -911,6 +970,27 @@ export class ReactLoopAgent implements Agent {
         throw error
       }
     }
+  }
+
+  /**
+   * Append the model-facing correction for a response the loop could not turn
+   * into executable tool calls. The failed attempt is already settled as
+   * `assistant/attempt`; this message is the only new model-visible input, so
+   * the next request stays reconstructable from the log.
+   * @param reason - which model-output defect dropped the calls.
+   * @param detail - provider or adapter detail quoted for diagnosis.
+   */
+  private recordToolCallRecovery(
+    reason: 'invalid-tool-arguments' | 'truncated-tool-calls',
+    detail: string,
+  ): void {
+    const summary = reason === 'invalid-tool-arguments'
+      ? 'the previous tool call did not run: its arguments were not valid JSON'
+      : 'the previous tool call did not run: the output limit cut it off'
+    this.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: toolCallRecoveryNotice(reason, detail) }],
+      source: { kind: MODEL_REQUEST_RECOVERY_SOURCE, form: 'notice', summary: boundContextSummary(summary) },
+    }), { surfaceOp: 'append' })
   }
 
   /**

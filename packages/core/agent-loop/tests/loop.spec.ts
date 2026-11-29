@@ -31,7 +31,7 @@ function driverDone(agent: Agent): Promise<void> {
   return (agent as Agent & { done: Promise<void> }).done
 }
 
-async function harness(adapter: MockAdapter, persona = '') {
+async function harness(adapter: MockAdapter, persona = '', loopConfig: { maxToolCallRecoveries?: number } = {}) {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
@@ -40,7 +40,7 @@ async function harness(adapter: MockAdapter, persona = '') {
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolExecutor)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, { agents: [], ...loopConfig })
   ctx.llm.registerAdapter(['mock'], adapter)
   return ctx
 }
@@ -1518,7 +1518,7 @@ describe('agent loop', () => {
     expect(reasons).toEqual([{ kind: 'max-tokens' }, { kind: 'completed' }])
   })
 
-  it('does not dispatch tool calls from a max-tokens-truncated step', async () => {
+  it('does not dispatch a max-tokens-truncated tool call and asks for a smaller re-issue', async () => {
     const callId = brandString<ToolCallId>('c1')
     const adapter = new MockAdapter([[
       { type: 'block-start', index: 0, blockType: 'tool-call' },
@@ -1526,7 +1526,7 @@ describe('agent loop', () => {
       { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'echo', arguments: '{"text":"x"}' } },
       { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } },
       { type: 'finish', reason: { kind: 'max-tokens' } },
-    ]])
+    ], textResponse('smaller')])
     const ctx = await harness(adapter)
     let executions = 0
     ctx.tools.register(defineContentToolFixture({
@@ -1548,13 +1548,15 @@ describe('agent loop', () => {
 
     expect(executions).toBe(0)
     expect(agent.session.snapshotEvents().some(e => e.type === 'tool/call')).toBe(false)
-    expect(agent.session.deriveMessages().slice(1)).toEqual([{
-      id: expect.any(String) as unknown,
-      role: 'user',
-      content: [{ type: 'text', text: 'go' }],
-      source: { kind: 'user' },
-    }])
-    expect(reasons).toEqual([{ kind: 'max-tokens' }])
+    // The truncated call is dropped, then one correction asks for a smaller call.
+    expect(adapter.requests).toHaveLength(2)
+    const correction = agent.session.snapshotEvents().find(e => e.type === 'user/message'
+      && e.data.source.kind === 'model-request-recovery')
+    const correctionText = correction?.type === 'user/message'
+      ? correction.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
+      : ''
+    expect(correctionText).toContain('cut off by the model output limit')
+    expect(reasons).toEqual([{ kind: 'completed' }])
     // Empty content still needs an assistant/message to carry usage; derivation
     // skips that host so it does not create a spurious assistant turn.
     const assistantMessage = agent.session.snapshotEvents().find(e => e.type === 'assistant/message')
@@ -1571,6 +1573,30 @@ describe('agent loop', () => {
     })
   })
 
+  it('ends the turn with max-tokens once the recovery bound is exhausted', async () => {
+    const callId = brandString<ToolCallId>('c1')
+    const truncated = (): StreamChunk[] => [
+      { type: 'block-start', index: 0, blockType: 'tool-call' },
+      { type: 'tool-call-delta', index: 0, id: callId, name: 'echo', argumentsDelta: '{"text":"x"}' },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'echo', arguments: '{"text":"x"}' } },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ]
+    const adapter = new MockAdapter([truncated(), truncated(), truncated()])
+    const ctx = await harness(adapter, '', { maxToolCallRecoveries: 1 })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
+
+    const reasons: TurnEndReason[] = []
+    ctx.on('session/event', (_s, event) => { if (event.type === 'turn/end') reasons.push(event.data.reason) })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(2)
+    expect(reasons).toEqual([{ kind: 'max-tokens' }])
+    expect(agent.session.snapshotEvents().filter(e => e.type === 'user/message'
+      && e.data.source.kind === 'model-request-recovery')).toHaveLength(1)
+  })
+
   it('appends an empty completion anchor for a max-tokens step with no usage', async () => {
     // The truncated tool call is dropped from durable content, while the
     // successful provider call still needs an exact replay anchor.
@@ -1580,7 +1606,7 @@ describe('agent loop', () => {
       { type: 'tool-call-delta', index: 0, id: callId, name: 'echo', argumentsDelta: '{"text":"x"}' },
       { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'echo', arguments: '{"text":"x"}' } },
       { type: 'finish', reason: { kind: 'max-tokens' } },
-    ]])
+    ], textResponse('regenerated')])
     const ctx = await harness(adapter)
     ctx.tools.register(defineContentToolFixture({
       name: 'echo',
@@ -1596,7 +1622,7 @@ describe('agent loop', () => {
     send(agent, 'go')
     await waitForIdle(ctx, agent)
 
-    expect(reasons).toEqual([{ kind: 'max-tokens' }])
+    expect(reasons).toEqual([{ kind: 'completed' }])
     const assistant = agent.session.snapshotEvents().find(e => e.type === 'assistant/message')!
     expect(assistant.type === 'assistant/message' && assistant.data).toMatchObject({
       turn: 1,
@@ -1610,12 +1636,7 @@ describe('agent loop', () => {
     })
     expect(assistant.sourceEventSeqs).toBeUndefined()
     expect(assistant.type === 'assistant/message' ? assistant.data.stream.length : 0).toBeGreaterThan(0)
-    expect(agent.session.deriveMessages().slice(1)).toEqual([{
-      id: expect.any(String) as unknown,
-      role: 'user',
-      content: [{ type: 'text', text: 'go' }],
-      source: { kind: 'user' },
-    }])
+    expect(agent.session.deriveMessages().slice(1).map(message => message.role)).toEqual(['user', 'user', 'assistant'])
   })
 
   it('appends an empty completion anchor for a normal stop with no usage', async () => {
@@ -1666,7 +1687,7 @@ describe('agent loop', () => {
         reason: { kind: 'max-tokens' },
         replayState: { response: { responseId: 'resp-1' }, blocks: ['text-meta', 'tool-meta'] },
       },
-    ], textResponse('continued')])
+    ], textResponse('continued'), textResponse('continued again')])
     const ctx = await harness(adapter)
     const agent = await ctx.agentLoop.create(brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
 
@@ -1676,7 +1697,7 @@ describe('agent loop', () => {
     await waitForIdle(ctx, agent)
 
     expect(agent.session.snapshotEvents().some(e => e.type === 'tool/call')).toBe(false)
-    // The follow-up request replays the truncated message with its replay
+    // The recovery request replays the truncated message with its replay
     // metadata pruned in step with the dropped tool call.
     expect(adapter.requests[1]?.messages[2]?.source).toEqual({
       kind: 'model',
@@ -1705,13 +1726,25 @@ describe('agent loop', () => {
       {
         id: expect.any(String) as unknown,
         role: 'user',
+        content: [{ type: 'text', text: expect.stringContaining('cut off by the model output limit') as unknown as string }],
+        source: { kind: 'model-request-recovery', form: 'notice', summary: expect.any(String) as unknown as string },
+      },
+      {
+        id: expect.any(String) as unknown,
+        role: 'assistant',
+        content: [{ type: 'text', text: 'continued' }],
+        source: { kind: 'model', provider: 'mock', model: 'mock' },
+      },
+      {
+        id: expect.any(String) as unknown,
+        role: 'user',
         content: [{ type: 'text', text: 'continue' }],
         source: { kind: 'user' },
       },
       {
         id: expect.any(String) as unknown,
         role: 'assistant',
-        content: [{ type: 'text', text: 'continued' }],
+        content: [{ type: 'text', text: 'continued again' }],
         source: { kind: 'model', provider: 'mock', model: 'mock' },
       },
     ])
@@ -1975,5 +2008,139 @@ describe('agent loop', () => {
     expect(replayed.snapshotEvents().slice(0, agent.session.seq).map(e => e.type)).toEqual(
       agent.session.snapshotEvents().map(e => e.type))
     expect(replayed.snapshotEvents().at(-1)?.type).toBe('session/end-seed')
+  })
+})
+
+describe('tool-call recovery', () => {
+  /** One completed response whose tool-call arguments did not parse. */
+  const invalidArguments = (
+    message = 'Tool call "edit": Unterminated string in JSON at position 4289',
+    usage = { inputTokens: 7, outputTokens: 3 },
+  ): StreamChunk[] => [
+    { type: 'usage', usage },
+    { type: 'finish', reason: { kind: 'error', failure: { message, code: 'INVALID_TOOL_ARGUMENTS' } } },
+  ]
+
+  const echoTool = (count: () => void) => defineContentToolFixture({
+    name: 'echo',
+    description: '',
+    parameters: { text: { type: 'string' } },
+    async execute(args) {
+      count()
+      return [{ type: 'text', text: String(args.text) }]
+    },
+  })
+
+  const corrections = (agent: Agent) => agent.session.snapshotEvents().filter(event => event.type === 'user/message'
+    && event.data.source.kind === 'model-request-recovery')
+
+  it('feeds an unusable response back and runs only the re-issued call', async () => {
+    const adapter = new MockAdapter([
+      invalidArguments(),
+      toolCallResponse('c1', 'echo', { text: 'x' }),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    let executions = 0
+    ctx.tools.register(echoTool(() => { executions += 1 }))
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('recovery-reissue'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'edit the file')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(3)
+    expect(executions).toBe(1)
+    const events = agent.session.snapshotEvents()
+    // The failed attempt is logged once, and no tool ran from it.
+    expect(events.filter(event => event.type === 'assistant/attempt')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'tool/call')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'tool/result')).toHaveLength(1)
+    expect(corrections(agent)).toHaveLength(1)
+    expect(userTexts(agent)).toContainEqual(expect.stringContaining('Unterminated string in JSON'))
+    expect(userTexts(agent)).toContainEqual(expect.stringContaining('No tool from that response ran'))
+    // The regenerated request carries the correction, so the model sees it.
+    expect(JSON.stringify(adapter.requests[1])).toContain('Unterminated string in JSON')
+    expect(events.findLast(event => event.type === 'turn/end')).toMatchObject({ data: { reason: { kind: 'completed' } } })
+  })
+
+  it('keeps each failed attempt usage and the regeneration usage on the record', async () => {
+    const adapter = new MockAdapter([
+      invalidArguments(undefined, { inputTokens: 7, outputTokens: 3 }),
+      toolCallResponse('c1', 'echo', { text: 'x' }),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    ctx.tools.register(echoTool(() => {}))
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('recovery-usage'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    const events = agent.session.snapshotEvents()
+    const attempt = events.find(event => event.type === 'assistant/attempt')
+    const attemptChunks: readonly unknown[] = attempt?.type === 'assistant/attempt'
+      ? attempt.data.stream.map((member): unknown => member.chunk)
+      : []
+    expect(attemptChunks).toContainEqual({ type: 'usage', usage: { inputTokens: 7, outputTokens: 3 } })
+    const settled = events.filter(event => event.type === 'assistant/message')
+    expect(settled).toHaveLength(2)
+    expect(settled.map(event => event.type === 'assistant/message' ? event.data.usage?.inputTokens : undefined))
+      .toEqual([10, 10])
+  })
+
+  it('stops regenerating after the configured bound and reports the original failure', async () => {
+    const adapter = new MockAdapter([
+      invalidArguments('Tool call "edit": Unterminated string in JSON', { inputTokens: 5, outputTokens: 1 }),
+      invalidArguments('Tool call "edit": Unterminated string in JSON', { inputTokens: 6, outputTokens: 2 }),
+    ])
+    const ctx = await harness(adapter, '', { maxToolCallRecoveries: 1 })
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('recovery-bound'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'edit the file')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(2)
+    expect(corrections(agent)).toHaveLength(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'assistant/attempt')).toHaveLength(2)
+    expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'error', error: { code: 'INVALID_TOOL_ARGUMENTS' } } },
+    })
+  })
+
+  it('does not regenerate a broken response envelope', async () => {
+    const adapter = new MockAdapter([[
+      { type: 'finish', reason: { kind: 'error', failure: { message: 'DeepSeek Messages stream: bad event ordering', code: 'MALFORMED_RESPONSE' } } },
+    ]])
+    const ctx = await harness(adapter)
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('recovery-envelope'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(corrections(agent)).toHaveLength(0)
+    expect(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE' } } },
+    })
+  })
+
+  it('does not replay a tool that already ran in an earlier step', async () => {
+    const adapter = new MockAdapter([
+      toolCallResponse('c1', 'echo', { text: 'x' }),
+      invalidArguments('Tool call "echo": Unterminated string in JSON'),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    let executions = 0
+    ctx.tools.register(echoTool(() => { executions += 1 }))
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('recovery-no-replay'), { provider: 'mock', model: 'mock' })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(3)
+    expect(executions).toBe(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'tool/call')).toHaveLength(1)
+    expect(corrections(agent)).toHaveLength(1)
   })
 })

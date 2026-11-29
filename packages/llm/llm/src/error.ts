@@ -45,6 +45,7 @@ export const LLM_FAILURE_CODES = {
   INVALID_REPLAY_STATE: {},
   INVALID_REQUEST: {},
   INVALID_RESPONSE: {},
+  INVALID_TOOL_ARGUMENTS: { retryChoice: true },
   MALFORMED_RESPONSE: { retryChoice: true },
   MISSING_CREDENTIAL: {},
   MODEL_SWITCH_COMPACTION_FAILED: {},
@@ -78,6 +79,15 @@ export const RETRY_CODE_CHOICES: readonly BuiltinLlmFailureCode[] = Object.freez
   (Object.keys(LLM_FAILURE_CODES) as (keyof typeof LLM_FAILURE_CODES)[])
     .filter(code => 'retryChoice' in LLM_FAILURE_CODES[code]),
 )
+
+/**
+ * Canonical provider-neutral code for a completed provider response whose
+ * tool-call arguments were not valid JSON. Distinct from `MALFORMED_RESPONSE`,
+ * which covers a broken response envelope or transport: only this code names a
+ * model output that a same-session recovery may ask the model to regenerate,
+ * and it never means a tool ran.
+ */
+export const INVALID_TOOL_ARGUMENTS_CODE = 'INVALID_TOOL_ARGUMENTS' satisfies BuiltinLlmFailureCode
 
 /** Canonical provider-neutral code for a model request rejected because its context window was exceeded. */
 export const CONTEXT_WINDOW_EXCEEDED_CODE = 'CONTEXT_WINDOW_EXCEEDED' satisfies BuiltinLlmFailureCode

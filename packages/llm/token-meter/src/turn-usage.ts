@@ -1,4 +1,5 @@
 import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
+import { MODEL_REQUEST_RECOVERY_SOURCE } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
@@ -221,6 +222,14 @@ export function deriveTurnTokenUsage(events: readonly SessionEvent[]): TurnToken
         || state.by !== 'retry'
         || !sameAttempt(state, event.data.turn, event.data.step)) invalid = true
       else state = { kind: 'open', turn, step: event.data.step }
+      continue
+    }
+    // The loop's tool-call recovery starts another attempt in the same step after
+    // settling the unusable one; its correction message is that boundary.
+    if (event.type === 'user/message' && event.data.source.kind === MODEL_REQUEST_RECOVERY_SOURCE) {
+      if ((state.kind !== 'finishClosed' && state.kind !== 'settled')
+        || state.turn !== turn) invalid = true
+      else state = { kind: 'open', turn, step: state.step }
       continue
     }
     if (event.type === 'assistant/attempt') {

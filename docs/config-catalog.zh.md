@@ -108,6 +108,14 @@ export interface Config {
    * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
    */
   maxParallelToolCalls: Volatile<number>
+  /**
+   * Maximum same-step regenerations after a response whose tool calls could not
+   * run: arguments that were not valid JSON, or calls cut off by the output
+   * limit. Each regeneration is a normal model request against the same Session.
+   * `0` disables the recovery; omission defaults to
+   * {@link DEFAULT_MAX_TOOL_CALL_RECOVERIES}.
+   */
+  maxToolCallRecoveries: number
   /** Agents created or resumed at plugin startup; a resumed agent records its configured route as the Session's model selection. */
   agents: (AgentOptions & {
     /** Stable config label used in logs and as the fresh combined-id prefix. */
@@ -1023,7 +1031,7 @@ export interface Config extends CuaConfig {
 
 - `inject`: `llm`
 - `refs`: `Volatile` (`@deepseek-ai/cosmokit`)
-- `source`: [`packages/experimental/decision-routing/src/index.ts:32`](../packages/experimental/decision-routing/src/index.ts)
+- `source`: [`packages/experimental/decision-routing/src/index.ts:34`](../packages/experimental/decision-routing/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
@@ -1151,6 +1159,12 @@ export interface DecisionModelSwitchLimits {
 export interface DecisionDelegationConfig {
   /** Whether delegation suggestions are reported or executed. */
   readonly mode: DecisionMode
+  /**
+   * How an executed segment is settled and what the parent receives; defaults
+   * to `legacy`. `shared_workspace` keeps the workspace the executor left and
+   * performs no quality gate.
+   */
+  readonly continuation?: DecisionContinuationMode
   /** Registered subagent provider name. */
   readonly provider: string
   /** Delegations allowed per task run; defaults to unlimited. */
@@ -1165,8 +1179,14 @@ export interface DecisionDelegationConfig {
   readonly maxRequests?: number
   /** Reported executor tokens allowed per segment; defaults to 600000. */
   readonly maxTokens?: number
-  /** Consecutive responses without a write attempt that stop the executor; defaults to 8. */
-  readonly stallResponses?: number
+  /** Reported executor requests allowed across every segment of one task run; defaults to 60. */
+  readonly maxRequestsPerTask?: number
+  /** Reported executor tokens allowed across every segment of one task run; defaults to 1200000. */
+  readonly maxTokensPerTask?: number
+  /** Reserved final-report request, tokens, and wall clock inside those limits. */
+  readonly wrapUp?: DecisionWrapUpConfig
+  /** Bounded execution-context handoff built from the parent Session and earlier cheap answers. */
+  readonly handoff?: DecisionHandoffConfig
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -1178,14 +1198,24 @@ export interface DecisionDelegationConfig {
 /**
  * Host-triggered execution-label routing.
  *
- * The host asks before it dispatches a pending write call; the parent model has
- * no routing tool and cannot enable, skip, or repeat a judgment. `apply` starts
- * the cheap executor on `cheap`; `shadow` records the answer and leaves the work
- * with the parent.
+ * The host asks once per routing boundary and owns the cheap segment. With the
+ * `pre_generation` trigger the boundary is the parent's next model request:
+ * nothing the parent would generate for that step exists yet. With the legacy
+ * `tool_batch` trigger the boundary is the first dispatch of an already
+ * generated tool batch. Exactly one trigger is mounted; the host asks once per
+ * piece of work. `apply` starts the cheap executor on `cheap`; `shadow` records
+ * the answer and leaves the work with the parent.
  */
 export interface DecisionExecutionConfig {
   /** Whether the host asks the Decision and applies the chosen label. */
   readonly mode?: DecisionMode
+  /**
+   * Boundary that submits the judgment. `pre_generation` asks before the next
+   * parent request; `tool_batch` asks before an already generated tool batch
+   * dispatches. The two are mutually exclusive, and `pre_generation` is the
+   * default because it can replace work the parent has not generated yet.
+   */
+  readonly trigger?: 'pre_generation' | 'tool_batch'
   /**
    * Decisions one task run may spend. Required whenever the mode is not `off`,
    * because every decision is one native call.
@@ -1202,6 +1232,49 @@ export interface DecisionExecutionConfig {
   }
   /** Optional JSONL audit file receiving trigger, mapping, and settlement records. */
   readonly auditPath?: string
+}
+
+/**
+ * How one cheap execution is settled.
+ *
+ * `legacy` reserves a final-report request, hides the tools, classifies the
+ * result, and restores the segment start on an unsafe outcome. `shared_workspace`
+ * keeps whatever the executor left, runs no acceptance gate, reserves no report
+ * request, and hands the workspace back as recorded facts.
+ */
+export type DecisionContinuationMode = 'legacy' | 'shared_workspace'
+
+/**
+ * Reserved end of one cheap segment.
+ *
+ * The reserve is part of the segment's own limits, not an extension of them:
+ * `maxRequests` includes the wrap-up request, so a segment has at most
+ * `maxRequests - reserveRequests` work requests. Tokens and wall clock reserve
+ * the same way, and the executor is told the real numbers it has left.
+ */
+export interface DecisionWrapUpConfig {
+  /** Model requests reserved for the final report; defaults to 1. */
+  readonly reserveRequests?: number
+  /** Tokens reserved for the final report; defaults to 60000. */
+  readonly reserveTokens?: number
+  /** Milliseconds reserved for the final report; defaults to 60000. */
+  readonly reserveMs?: number
+}
+
+/** Bounded execution-context handoff handed to one cheap segment. */
+export interface DecisionHandoffConfig {
+  /** Complete character budget for the handoff text; defaults to 16000. */
+  readonly maxChars?: number
+  /** Character budget for one tool result body; defaults to 1500. */
+  readonly perToolChars?: number
+  /** Most parent tool results the handoff carries; defaults to 12. */
+  readonly maxTools?: number
+  /** Character budget for one earlier cheap answer; defaults to 2000. */
+  readonly perAnswerChars?: number
+  /** Most parent conversation entries the handoff carries; defaults to 8. */
+  readonly maxConversation?: number
+  /** Character budget for one parent conversation entry; defaults to 4000. */
+  readonly perConversationChars?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-decision-routing -->

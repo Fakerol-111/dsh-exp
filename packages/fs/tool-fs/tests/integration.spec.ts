@@ -241,6 +241,22 @@ describe('guarded deployment (with dsh-fs-observation-policy)', () => {
       expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('b b b')
     })
 
+    it('names the current file in a not-found match and keeps the edits already applied', async () => {
+      await writeFile(join(dir, 'a.txt'), 'alpha beta')
+      await call('read', { file_path: 'a.txt' })
+      expect((await call('edit', { file_path: 'a.txt', old_string: 'alpha', new_string: 'ALPHA' })).isError).toBe(false)
+      const stale = await call('edit', { file_path: 'a.txt', old_string: 'alpha beta', new_string: 'x' })
+      expect(stale.isError).toBe(true)
+      expect(stale.error).toMatchObject({ info: { code: 'FS_EDIT_NOT_FOUND' } })
+      expect(text(stale)).toContain(`old_string was not found in "${join(dir, 'a.txt')}"`)
+      // The earlier successful edit is untouched by the failed one.
+      expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('ALPHA beta')
+      // Following the feedback (read again, use the current text) succeeds.
+      expect((await call('read', { file_path: 'a.txt' })).isError).toBe(false)
+      expect((await call('edit', { file_path: 'a.txt', old_string: 'ALPHA beta', new_string: 'gamma' })).isError).toBe(false)
+      expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('gamma')
+    })
+
     it('supports a full write→edit cycle without an intervening read', async () => {
       await call('write', { file_path: 'a.txt', content: 'one two' })
       const result = await call('edit', { file_path: 'a.txt', old_string: 'two', new_string: 'three' })

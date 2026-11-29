@@ -55,6 +55,14 @@ function attempt(seq: number, chunks: readonly StreamChunk[], step = 1): Session
   })
 }
 
+/** The loop's model-request correction, which separates two attempts in one step. */
+function correction(seq: number): SessionEvent {
+  return event(seq, 'user/message', {
+    content: [{ type: 'text', text: 'Host correction: the tool call did not run.' }],
+    source: { kind: 'model-request-recovery', form: 'notice', summary: 'the tool call did not run' },
+  })
+}
+
 function completeAttempt(...middle: readonly SessionEvent[]): SessionEvent[] {
   return [
     event(1, 'turn/start', { turn: 1 }),
@@ -115,6 +123,39 @@ describe('deriveTurnTokenUsage', () => {
       message(4, undefined, 'deepseek', 'deepseek-chat', 1, usage()),
     ))
     expect(result).toMatchObject({ uncachedInputTokens: 100, outputTokens: 20, totalTokens: 170 })
+  })
+
+  it('counts both a failed attempt and its in-step regeneration', () => {
+    const failed = attempt(3, [
+      { type: 'usage', usage: usage({ inputTokens: 30, outputTokens: 5, totalTokens: 45, cacheReadTokens: 10 }) },
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS', message: 'bad json' } } },
+    ])
+    const regenerated = message(7, usage({ inputTokens: 40, outputTokens: 10, totalTokens: 70, cacheReadTokens: 20 }))
+    expect(deriveTurnTokenUsage(completeAttempt(failed, correction(5), regenerated))).toEqual({
+      uncachedInputTokens: 70,
+      outputTokens: 15,
+      totalTokens: 115,
+      cacheReadTokens: 30,
+    })
+    // A truncated message leaves the same boundary behind its settled attempt.
+    expect(deriveTurnTokenUsage(completeAttempt(
+      message(3, usage({ inputTokens: 30, outputTokens: 5, totalTokens: 45, cacheReadTokens: 10 })),
+      correction(5),
+      regenerated,
+    ))).toMatchObject({
+      uncachedInputTokens: 70,
+      outputTokens: 15,
+      totalTokens: 115,
+      cacheReadTokens: 30,
+      routes: [{ provider: 'deepseek', model: 'deepseek-chat' }],
+    })
+  })
+
+  it('fails closed for a correction that does not follow a settled attempt', () => {
+    expect(deriveTurnTokenUsage(completeAttempt(
+      correction(3),
+      message(7, usage()),
+    ))).toBeUndefined()
   })
 
   it('counts an error-finished attempt once across its retry boundary', () => {

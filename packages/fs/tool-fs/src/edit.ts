@@ -146,6 +146,23 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController): void 
       }
       return mutationResult(ctx, target, outcome, exec)
     },
+    // The schema refuses a call without `old_string` before `execute` runs, so
+    // the file is untouched and the default `missing required property` result
+    // says neither that nor which tool form fits the model's intent. Name both.
+    finalizeContent(exec, result) {
+      if (result.error?.info?.code !== 'INVALID_ARGS') return undefined
+      const args = exec.arguments
+      if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined
+      const record = args as Record<string, unknown>
+      const path = record['file_path']
+      if (typeof path !== 'string' || path.trim() === '' || record['old_string'] !== undefined) return undefined
+      return [{
+        type: 'text',
+        text: `Error: the edit was not executed and "${path}" was not changed: this call had no \`old_string\`.\n`
+          + '`edit` replaces literal existing text, so it needs both `old_string` (the exact current text to replace) and `new_string`.\n'
+          + 'If you intend to rewrite the whole file, use `write` instead; otherwise read the file and pass its exact current text as `old_string`.',
+      }]
+    },
     // Pure display: a diff card of the literal replacement (old_string → new_string), derived
     // from the call args. `oldText: old_string || null` matches claude-agent-acp's Edit arm;
     // new_string is a required arg here, so it maps straight to newText.

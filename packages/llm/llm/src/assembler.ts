@@ -198,6 +198,20 @@ export class BlockAssembler {
   }
 
   /**
+   * Whether the shared keep/drop decision removed at least one tool-call block.
+   * Only a `max-tokens` finish drops blocks, so this is false for every other
+   * reason; a consumer uses it to tell "the model stopped without a call" from
+   * "the output limit cut a call off before it could run".
+   */
+  get droppedToolCalls(): boolean {
+    if (this.finish.kind !== 'max-tokens') return false
+    return this.order.some((index) => {
+      const partial = this.mustGet(index)
+      return (partial.block?.type ?? partial.blockType) === 'tool-call'
+    })
+  }
+
+  /**
    * The assembled assistant message.
    * @param source - provider/model attribution (without the `kind` tag) for the assembled message.
    * @returns a frozen assistant-role message over `blocks()` (same open-block assembly rules).

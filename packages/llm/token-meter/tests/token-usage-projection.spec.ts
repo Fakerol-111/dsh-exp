@@ -219,6 +219,34 @@ describe('tokenUsage session projection', () => {
     })
   })
 
+  it('adds an in-step regeneration after the loop correction', async () => {
+    const { ctx, session } = await harness()
+    startStep(session, 1, 1)
+    usageChunk(session, { inputTokens: 10, outputTokens: 2 }, 1, 1)
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Host correction' }],
+      source: { kind: 'model-request-recovery', form: 'notice', summary: 'the tool call did not run' },
+    }), { surfaceOp: 'append' })
+    finalUsage(session, { inputTokens: 12, outputTokens: 4 }, 1, 1)
+
+    // The failed attempt keeps its own contribution; the regeneration adds.
+    expect(projected(ctx, session)).toEqual({
+      uncachedInputTokens: 22,
+      outputTokens: 6,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    })
+  })
+
+  it('leaves the total alone for a correction with no settled attempt', async () => {
+    const { ctx, session } = await harness()
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Host correction' }],
+      source: { kind: 'model-request-recovery', form: 'notice', summary: 'the tool call did not run' },
+    }), { surfaceOp: 'append' })
+    expect(projected(ctx, session)).toEqual(ZERO)
+  })
+
   it('accumulates disjoint buckets across steps without adding reasoning twice', async () => {
     const { ctx, session } = await harness()
     startStep(session, 1, 1)

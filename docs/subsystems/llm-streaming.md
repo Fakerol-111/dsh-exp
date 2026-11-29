@@ -87,6 +87,14 @@ interface MessageSourceMap {
   model: ModelMessageSource
   tool: ToolMessageSource
   'system-prompt': SystemPromptMessageSource
+  /**
+   * Host correction the agent loop appends when a response's tool calls could
+   * not run. It states what did not run and asks for a complete re-issue; it
+   * never carries the model's own arguments or a replacement implementation.
+   * Accounting reads this kind to separate the failed attempt from the
+   * regeneration in the same step.
+   */
+  'model-request-recovery': { kind: 'model-request-recovery'; form: 'notice'; summary: string }
 }
 ```
 
@@ -413,6 +421,13 @@ declare class BlockAssembler {
    * entries do not align with the emitted blocks.
    */
   get replayState(): ReplayEnvelope | undefined;
+  /**
+   * Whether the shared keep/drop decision removed at least one tool-call block.
+   * Only a `max-tokens` finish drops blocks, so this is false for every other
+   * reason; a consumer uses it to tell "the model stopped without a call" from
+   * "the output limit cut a call off before it could run".
+   */
+  get droppedToolCalls(): boolean;
   /**
    * The assembled assistant message.
    * @param source - provider/model attribution (without the `kind` tag) for the assembled message.

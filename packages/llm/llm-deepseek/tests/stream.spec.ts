@@ -92,7 +92,24 @@ describe('Messages stream', () => {
     await expect(chunks(translate(events([start,
       { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a', name: 'read', input: {} } },
       { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } },
-      { type: 'content_block_stop', index: 0 }, ...end('tool_use')]), MODEL))).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' })
+      { type: 'content_block_stop', index: 0 }, ...end('tool_use')]), MODEL))).rejects.toMatchObject({ code: 'INVALID_TOOL_ARGUMENTS' })
+  })
+
+  it('reports the consumed usage before refusing invalid tool JSON', async () => {
+    const collected: unknown[] = []
+    await expect((async () => {
+      for await (const chunk of translate(events([start,
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a', name: 'edit', input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"old_string":' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 7 } },
+        { type: 'message_stop' }]), MODEL)) collected.push(chunk)
+    })()).rejects.toMatchObject({ code: 'INVALID_TOOL_ARGUMENTS' })
+    const reported = collected.flatMap((chunk) => {
+      const record = chunk as { type?: string; usage?: { outputTokens?: number } }
+      return record.type === 'usage' && record.usage?.outputTokens !== undefined ? [record.usage.outputTokens] : []
+    })
+    expect(reported).toEqual([7])
   })
 
   it('refuses unsupported response content, empty responses and premature EOF', async () => {

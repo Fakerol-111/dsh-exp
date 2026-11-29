@@ -519,6 +519,28 @@ describe('edit tool', () => {
     expect(result.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
   })
 
+  it('states that a call without old_string did not run and leaves the file untouched', async () => {
+    const { ctx, fs } = await setup()
+    fs.files.set('key:a.txt', 'hello')
+    // The schema drops the whole argument object when a required field is
+    // missing; the model still has to learn the file is unchanged and which
+    // tool form fits a whole-file rewrite.
+    const result = await call(ctx, 'edit', { file_path: 'a.txt', new_string: 'replacement' })
+    expect(result.isError).toBe(true)
+    expect(result.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+    expect(text(result)).toContain('the edit was not executed and "a.txt" was not changed')
+    expect(text(result)).toContain('this call had no `old_string`')
+    expect(text(result)).toContain('use `write` instead')
+    expect(fs.files.get('key:a.txt')).toBe('hello')
+
+    // The corrected call still runs, so the feedback does not poison the tool.
+    const session = { header: {} }
+    await call(ctx, 'read', { file_path: 'a.txt' }, { session })
+    const corrected = await call(ctx, 'edit', { file_path: 'a.txt', old_string: 'hello', new_string: 'bye' }, { session })
+    expect(corrected.isError).toBe(false)
+    expect(fs.files.get('key:a.txt')).toBe('bye')
+  })
+
   it('propagates FS_NOT_OBSERVED when the file was never read (the gate decides)', async () => {
     const { ctx, fs } = await setup()
     fs.files.set('key:a.txt', 'hello')

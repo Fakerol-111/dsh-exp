@@ -138,4 +138,9 @@ export class AssistantStreamAttempt {
   get replayState(): ReplayEnvelope | undefined {
     return this.assembler.replayState
   }
+
+  /** Whether a `max-tokens` finish dropped a tool call this attempt streamed. */
+  get droppedToolCalls(): boolean {
+    return this.assembler.droppedToolCalls
+  }
 }

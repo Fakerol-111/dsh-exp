@@ -49,8 +49,9 @@ export * from './content.ts'
 export * from './assistant-stream.ts'
 export type * from './message.ts'
 export {
-  CONTEXT_SUMMARY_MAX_CHARS, boundContextSummary, createAssistantMessage, createDeveloperMessage, createMessage,
-  createSystemMessage, createToolResultMessage, createUserMessage, freezeMessage,
+  CONTEXT_SUMMARY_MAX_CHARS, MODEL_REQUEST_RECOVERY_SOURCE, boundContextSummary,
+  createAssistantMessage, createDeveloperMessage, createMessage, createSystemMessage,
+  createToolResultMessage, createUserMessage, freezeMessage,
 } from './message.ts'
 export * from './retry-policy.ts'
 export { BlockAssembler } from './assembler.ts'

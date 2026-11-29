@@ -1,7 +1,7 @@
 /** Translate Messages events while preserving block order and cumulative usage. */
 
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { LlmError, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import { INVALID_TOOL_ARGUMENTS_CODE, LlmError, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, FinishReason, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { object, replayState } from './replay.ts'
 import type { ReplayBlock } from './replay.ts'
@@ -23,8 +23,8 @@ export function string(value: unknown): string {
   return value
 }
 
-function malformed(detail: string): never {
-  throw new LlmError(`DeepSeek Messages stream: ${detail}`, 'MALFORMED_RESPONSE')
+function malformed(detail: string, code: 'MALFORMED_RESPONSE' | typeof INVALID_TOOL_ARGUMENTS_CODE = 'MALFORMED_RESPONSE'): never {
+  throw new LlmError(`DeepSeek Messages stream: ${detail}`, code)
 }
 
 function indexOf(event: Record<string, unknown>): number {
@@ -167,8 +167,17 @@ export async function* translate(events: AsyncIterable<Record<string, unknown>>,
         for (const { content } of blocks.values()) {
           if (content.type !== 'tool-call') continue
           let parsed: unknown
-          try { parsed = JSON.parse(content.arguments) } catch (_invalidProviderToolJson) { return malformed('tool input is invalid JSON') }
-          object(parsed)
+          try { parsed = JSON.parse(content.arguments) } catch (_invalidProviderToolJson) {
+            // The call never reached the tool: report the consumed usage first so
+            // the failed attempt stays on the ledger, then name the model-output
+            // defect a same-session regeneration may fix.
+            yield { type: 'usage', usage }
+            return malformed('tool input is invalid JSON', INVALID_TOOL_ARGUMENTS_CODE)
+          }
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            yield { type: 'usage', usage }
+            return malformed('tool input is not a JSON object', INVALID_TOOL_ARGUMENTS_CODE)
+          }
         }
       }
       yield { type: 'usage', usage }

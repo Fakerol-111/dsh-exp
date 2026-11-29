@@ -3,7 +3,7 @@
  */
 
 import { z } from 'zod'
-import { lastAssistantStreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import { MODEL_REQUEST_RECOVERY_SOURCE, lastAssistantStreamChunk, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -118,6 +118,12 @@ export const tokenUsageProjectionDefinition = {
       return state.last?.turn === event.data.turn && state.last.step === event.data.step
         ? { ...state, last: null }
         : state
+    }
+    // The loop's tool-call recovery starts a second attempt in the same step:
+    // its correction message closes the failed attempt's slot so the
+    // regeneration adds to the total instead of replacing it.
+    if (event.type === 'user/message' && event.data.source.kind === MODEL_REQUEST_RECOVERY_SOURCE) {
+      return state.last === null ? state : { ...state, last: null }
     }
     if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') {
       return state

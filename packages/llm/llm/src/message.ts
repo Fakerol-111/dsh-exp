@@ -111,7 +111,21 @@ export interface MessageSourceMap {
   model: ModelMessageSource
   tool: ToolMessageSource
   'system-prompt': SystemPromptMessageSource
+  /**
+   * Host correction the agent loop appends when a response's tool calls could
+   * not run. It states what did not run and asks for a complete re-issue; it
+   * never carries the model's own arguments or a replacement implementation.
+   * Accounting reads this kind to separate the failed attempt from the
+   * regeneration in the same step.
+   */
+  'model-request-recovery': { kind: 'model-request-recovery'; form: 'notice'; summary: string }
 }
+
+/**
+ * Source kind of the agent loop's tool-call correction message, shared by its
+ * producer and the token accounting that keys the attempt boundary on it.
+ */
+export const MODEL_REQUEST_RECOVERY_SOURCE = 'model-request-recovery'
 
 /**
  * Bound for a `notice` summary. Producers commit the one-line account to the

@@ -94,7 +94,7 @@ describe('completed tool-call arguments through the public runtime', () => {
   ] as const)('%s rejects malformed completed arguments without successful replay', async (api, events) => {
     const raw = '{"value":"unfinished'
     const { chunks, assembler, server } = await collect(api, events(raw))
-    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'MALFORMED_RESPONSE' } })
+    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS' } })
     expect(assembler.finish).toHaveProperty('failure.message', expect.stringContaining(raw))
     expect(assembler.replayState).toBeUndefined()
     expect(chunks.filter(chunk => chunk.type === 'finish')).toHaveLength(1)
@@ -104,7 +104,7 @@ describe('completed tool-call arguments through the public runtime', () => {
 
   it.each(['null', '[]', '42'])('rejects non-object completed arguments %s', async (raw) => {
     const { assembler } = await collect('openai-completions', completionsEvents(raw))
-    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'MALFORMED_RESPONSE' } })
+    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS' } })
     expect(assembler.replayState).toBeUndefined()
   })
 
@@ -112,7 +112,7 @@ describe('completed tool-call arguments through the public runtime', () => {
     const raw = '{"value":"final-invalid'
     const { chunks, assembler } = await collect('openai-responses', responsesEvents(raw, '{"value":"valid-prefix"}'))
     expect(chunks).toContainEqual(expect.objectContaining({ type: 'tool-call-delta', argumentsDelta: '{"value":"valid-prefix"}' }))
-    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'MALFORMED_RESPONSE' } })
+    expect(assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'INVALID_TOOL_ARGUMENTS' } })
     expect(assembler.finish).toHaveProperty('failure.message', expect.stringContaining(raw))
     expect(assembler.replayState).toBeUndefined()
   })
@@ -120,7 +120,7 @@ describe('completed tool-call arguments through the public runtime', () => {
   it('retains the first completed-argument failure when several calls are invalid', async () => {
     const { assembler } = await collect('openai-responses', responsesEvents('[]', undefined, true, '[1]'))
     expect(assembler.finish).toEqual({ kind: 'error', failure: {
-      code: 'MALFORMED_RESPONSE', message: 'Tool call "count": Tool arguments must be a JSON object\n\nReceived arguments:\n[1]',
+      code: 'INVALID_TOOL_ARGUMENTS', message: 'Tool call "count": Tool arguments must be a JSON object\n\nReceived arguments:\n[1]',
     } })
     expect(assembler.replayState).toBeUndefined()
   })
@@ -133,7 +133,7 @@ describe('completed tool-call arguments through the public runtime', () => {
     const { assembler } = await collect('openai-responses', events)
     expect(assembler.finish).toMatchObject({ kind: 'error' })
     expect(assembler.finish).toHaveProperty('failure.message', expect.stringContaining('upstream failure'))
-    expect(assembler.finish).not.toMatchObject({ failure: { code: 'MALFORMED_RESPONSE' } })
+    expect(assembler.finish).not.toMatchObject({ failure: { code: 'INVALID_TOOL_ARGUMENTS' } })
     expect(assembler.replayState).toBeUndefined()
   })
 
@@ -164,7 +164,18 @@ describe('completed tool-call arguments through the public runtime', () => {
 
   it('does not dispatch an earlier valid parallel call when a later call is malformed', async () => {
     const raw = '{"value":"unfinished'
-    const server = await mockServer([{ events: responsesEvents(raw, undefined, true) }])
+    const reply = { type: 'message', id: 'message_reissued', role: 'assistant', content: [{ type: 'output_text', text: 're-issued', annotations: [] }] }
+    const server = await mockServer([
+      { events: responsesEvents(raw, undefined, true) },
+      { events: [
+        JSON.stringify({ type: 'response.created', response: { id: 'response_reissued' } }),
+        JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: reply }),
+        JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: reply }),
+        JSON.stringify({ type: 'response.completed', response: {
+          id: 'response_reissued', status: 'completed', output: [reply], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        } }),
+      ] },
+    ])
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx)
@@ -186,15 +197,19 @@ describe('completed tool-call arguments through the public runtime', () => {
     await idle
     const events = agent.session.snapshotEvents()
     expect(executions).toBe(0)
-    expect(events.filter(event => event.type === 'tool/call' || event.type === 'tool/result' || event.type === 'assistant/message')).toEqual([])
+    expect(events.filter(event => event.type === 'tool/call' || event.type === 'tool/result')).toEqual([])
     const attempts = events.filter(event => event.type === 'assistant/attempt')
     expect(attempts).toHaveLength(1)
     expect(JSON.stringify(attempts)).toContain('call_valid|item_valid')
-    expect(JSON.stringify(attempts)).toContain('MALFORMED_RESPONSE')
+    expect(JSON.stringify(attempts)).toContain('INVALID_TOOL_ARGUMENTS')
     expect(JSON.stringify(attempts)).not.toContain('replayState')
-    expect(events.find(event => event.type === 'turn/end')).toMatchObject({
-      data: { reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE' } } },
-    })
-    expect(server.requests).toHaveLength(1)
+    // The unusable response is corrected in place: the same Session asks the
+    // model for a complete call instead of ending the turn.
+    const corrections = events.filter(event => event.type === 'user/message'
+      && event.data.source.kind === 'model-request-recovery')
+    expect(corrections).toHaveLength(1)
+    expect(events.find(event => event.type === 'turn/end')).toMatchObject({ data: { reason: { kind: 'completed' } } })
+    expect(server.requests).toHaveLength(2)
+    expect(JSON.stringify(server.requests[1])).toContain('not valid JSON')
   })
 })
