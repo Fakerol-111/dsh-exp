@@ -104,6 +104,73 @@ describe('SessionSignalTracker', () => {
     expect(tracker.of(s).lastAssistant).toBe('Root cause is in parseDuration.')
   })
 
+  it('keeps the newest reasoning of a parent that writes no visible text', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    tracker.observe(s, event('assistant/message', {
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: 'Pending body reads must reject with AbortError.' },
+          { type: 'tool-call', id: 'c1', name: 'edit', arguments: '{}' },
+        ],
+      },
+    } as never))
+    expect(tracker.of(s).lastReasoning).toBe('Pending body reads must reject with AbortError.')
+    expect(tracker.of(s).lastAssistant).toBe('')
+    tracker.observe(s, event('turn/start', { turn: 2 }))
+    expect(tracker.of(s).lastReasoning).toBe('')
+  })
+
+  it('replaces the reasoning with the newest response, including an empty one', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    tracker.observe(s, event('assistant/message', {
+      message: { role: 'assistant', content: [{ type: 'reasoning', text: 'First plan.' }] },
+    } as never))
+    tracker.observe(s, event('assistant/message', {
+      message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+    } as never))
+    // The older plan never becomes this response's reasoning.
+    expect(tracker.of(s).lastReasoning).toBe('')
+  })
+
+  it('retains the complete reasoning instead of a fixed prefix', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    const reasoning = `${'调查'.repeat(600)}END-MARKER`
+    tracker.observe(s, event('assistant/message', {
+      message: { role: 'assistant', content: [{ type: 'reasoning', text: reasoning }] },
+    } as never))
+    expect(tracker.of(s).lastReasoning).toBe(reasoning)
+  })
+
+  it('records every declared path and the structured subcommand of a settled call', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    tracker.observe(s, call('c1', 'str_replace_editor', {
+      command: 'view',
+      paths: ['C:\\ws\\src\\a.ts', 'src/b.ts'],
+    }))
+    tracker.observe(s, result('c1', 'ok'))
+    const outcome = tracker.of(s).batches[0]?.outcomes[0]
+    expect(outcome).toMatchObject({
+      tool: 'str_replace_editor',
+      paths: ['src/a.ts', 'src/b.ts'],
+      path: 'src/a.ts',
+      operation: 'view',
+      ok: true,
+    })
+  })
+
+  it('never reads a shell command body as a structured subcommand', () => {
+    const tracker = new SessionSignalTracker()
+    const s = session()
+    tracker.observe(s, call('c1', 'pwsh', { command: 'test' }))
+    tracker.observe(s, result('c1', 'ok'))
+    expect(tracker.of(s).batches[0]?.outcomes[0]?.operation).toBeUndefined()
+  })
+
   it('tracks the step that last wrote the plan and the assistant claim', () => {
     const tracker = new SessionSignalTracker()
     const s = session()

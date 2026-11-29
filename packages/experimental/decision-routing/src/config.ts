@@ -11,10 +11,17 @@
 
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
+import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
+import type { HandoffLimits } from './handoff.ts'
 import type {
   DecisionCandidateConfig,
+  DecisionContinuationMode,
   DecisionDelegationConfig,
+  DecisionExecutionConfig,
+  DecisionHandoffConfig,
   DecisionMode,
+  DecisionWrapUpConfig,
+  ExecutionLabels,
 } from './types.ts'
 
 /**
@@ -94,6 +101,8 @@ export interface DecisionRoutingConfig {
   readonly requireToolBatch?: boolean
   /** Candidate models for private, host-verified execution of declared work segments. */
   readonly delegation?: DecisionDelegationConfig
+  /** Host-triggered execution-label routing; independent of the task-start and loop stages. */
+  readonly execution?: DecisionExecutionConfig
 }
 
 /**
@@ -170,11 +179,30 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   requireToolBatch: z.boolean().volatile(),
   delegation: z.object({
     mode: modeSchema,
+    continuation: z.union(['legacy', 'shared_workspace']),
     provider: z.string(),
     maxPerTask: z.number().step(1).min(0),
     offerAfterToolBatches: z.number().step(1).min(0),
     timeoutMs: z.number().step(1).min(1),
     acceptanceTimeoutMs: z.number().step(1).min(1),
+    maxRequests: z.number().step(1).min(1),
+    maxTokens: z.number().step(1).min(1),
+    maxRequestsPerTask: z.number().step(1).min(1),
+    maxTokensPerTask: z.number().step(1).min(1),
+    wrapUp: z.object({
+      reserveRequests: z.number().step(1).min(1),
+      reserveTokens: z.number().step(1).min(1),
+      reserveMs: z.number().step(1).min(1),
+    }),
+    handoff: z.object({
+      maxChars: z.number().step(1).min(1),
+      perToolChars: z.number().step(1).min(1),
+      maxTools: z.number().step(1).min(1),
+      perAnswerChars: z.number().step(1).min(1),
+      maxConversation: z.number().step(1).min(1),
+      perConversationChars: z.number().step(1).min(1),
+    }),
+    artifactDir: z.string(),
     candidates: z.array(z.object({
       id: z.string(),
       provider: z.string(),
@@ -184,6 +212,17 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
     })),
     auditPath: z.string(),
   }) as unknown as z<DecisionDelegationConfig>,
+  execution: z.object({
+    mode: modeSchema,
+    trigger: z.union(['pre_generation', 'tool_batch']),
+    maxDecisionsPerTask: z.number().step(1).min(1),
+    cooldownSteps: z.number().step(1).min(0),
+    labels: z.object({
+      strong: z.string(),
+      cheap: z.string(),
+    }),
+    auditPath: z.string(),
+  }),
 })
 
 /** Validated routing policy; values that are irrelevant while disabled stay absent. */
@@ -206,18 +245,58 @@ export interface ResolvedDecisionConfig {
   readonly requireToolBatch: boolean
   /** Resolved delegation policy; absent when delegation is off or unconfigured. */
   readonly delegation: ResolvedDelegationConfig | undefined
+  /** Resolved host-triggered execution routing; absent when its mode is `off`. */
+  readonly execution: ResolvedExecutionConfig | undefined
 }
 
 /** Validated delegation policy. */
 export interface ResolvedDelegationConfig {
   readonly mode: DecisionMode
+  /** How an executed segment is settled; `legacy` reserves a final report. */
+  readonly continuation: DecisionContinuationMode
   readonly provider: string
   /** Segments one task run may delegate; `Infinity` when the configuration sets no cap. */
   readonly maxPerTask: number
   readonly offerAfterToolBatches: number
   readonly timeoutMs: number
   readonly acceptanceTimeoutMs: number
+  /** Executor budget for one segment; every limit is checked after each response. */
+  readonly budget: ResolvedSegmentBudget
+  /** Final-report reserve carved out of those limits; absent for `shared_workspace`. */
+  readonly wrapUp: ResolvedWrapUpConfig | undefined
+  /** Explicit handoff text limits. */
+  readonly handoff: HandoffLimits
+  readonly artifactDir: string | undefined
   readonly candidates: readonly DecisionCandidateConfig[]
+  readonly auditPath: string | undefined
+}
+
+/** Validated executor budget for one delegated segment and the whole task run. */
+export interface ResolvedSegmentBudget {
+  readonly maxRequests: number
+  readonly maxTokens: number
+  readonly maxRequestsPerTask: number
+  readonly maxTokensPerTask: number
+}
+
+/**
+ * Final-report reserve inside one segment's limits. The reserve is a floor, so
+ * a segment can never start with fewer than one work request and one report
+ * request; configuration rejects a reserve that leaves no work.
+ */
+export interface ResolvedWrapUpConfig {
+  readonly reserveRequests: number
+  readonly reserveTokens: number
+  readonly reserveMs: number
+}
+
+/** Validated host-triggered execution-label routing. */
+export interface ResolvedExecutionConfig {
+  readonly mode: DecisionMode
+  readonly trigger: 'pre_generation' | 'tool_batch'
+  readonly maxDecisionsPerTask: number
+  readonly cooldownSteps: number
+  readonly labels: ExecutionLabels
   readonly auditPath: string | undefined
 }
 
@@ -252,6 +331,14 @@ const DEFAULT_ESCALATE_ON_FAILURE = true
 function nonNegativeInteger(name: string, value: number): number {
   if (!Number.isInteger(value) || value < 0) {
     throw new Error(`decision-routing: modelSwitchLimits.${name} must be a non-negative integer`)
+  }
+  return value
+}
+
+/** Validate one positive integer delegation limit. */
+function positiveInteger(name: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`decision-routing: ${name} must be a positive integer`)
   }
   return value
 }
@@ -324,6 +411,7 @@ function resolveDelegation(
   }
   const mode = config.mode ?? 'shadow'
   if (mode === 'off') return undefined
+  const continuation = config.continuation ?? 'legacy'
   const provider = requiredString('delegation.provider', config.provider)
   // Delegation has no default cap: omitting the field lets a task run delegate
   // as many verified segments as the Decision asks for.
@@ -342,19 +430,214 @@ function resolveDelegation(
   if (!Number.isInteger(acceptanceTimeoutMs) || acceptanceTimeoutMs <= 0) {
     throw new Error('decision-routing: delegation.acceptanceTimeoutMs must be a positive integer')
   }
+  const budget: ResolvedSegmentBudget = {
+    maxRequests: positiveInteger('delegation.maxRequests', config.maxRequests ?? 24),
+    maxTokens: positiveInteger('delegation.maxTokens', config.maxTokens ?? 600_000),
+    maxRequestsPerTask: positiveInteger(
+      'delegation.maxRequestsPerTask',
+      config.maxRequestsPerTask ?? 60,
+    ),
+    maxTokensPerTask: positiveInteger(
+      'delegation.maxTokensPerTask',
+      config.maxTokensPerTask ?? 1_200_000,
+    ),
+  }
   const delegationCandidates = candidates(config.candidates)
   if (delegationCandidates.length === 0) {
     throw new Error('decision-routing: delegation.candidates must not be empty')
   }
+  if (continuation === 'shared_workspace') {
+    const reserve: DecisionWrapUpConfig | undefined = config.wrapUp
+    if (reserve !== undefined
+      && (reserve.reserveRequests !== undefined || reserve.reserveTokens !== undefined
+        || reserve.reserveMs !== undefined)) {
+      throw new Error('decision-routing: delegation.wrapUp reserves a final report; '
+        + 'shared_workspace reserves no report request and must not configure one')
+    }
+  }
+  const wrapUp = continuation === 'shared_workspace' ? undefined : resolveWrapUp(config.wrapUp, budget, timeoutMs)
+  const handoff = resolveHandoff(config.handoff)
   return {
     mode,
+    continuation,
     provider,
     maxPerTask,
     offerAfterToolBatches,
     timeoutMs,
     acceptanceTimeoutMs,
+    budget,
+    wrapUp,
+    handoff,
+    artifactDir: config.artifactDir?.trim() || undefined,
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
+  }
+}
+
+/**
+ * Resolve the final-report reserve. The reserve is two-sided: the segment must
+ * keep at least one work request beside it, and the task-run totals must be
+ * able to fund the same reserve for their last segment.
+ * @param config - configured reserve, or undefined for the documented defaults.
+ * @param budget - resolved per-segment and per-task-run limits.
+ * @param timeoutMs - child deadline the wall-clock reserve is carved from.
+ * @returns the validated reserve.
+ * @throws when a reserve leaves no work request or exceeds a limit.
+ */
+function resolveWrapUp(
+  config: DecisionWrapUpConfig | undefined,
+  budget: ResolvedSegmentBudget,
+  timeoutMs: number,
+): ResolvedWrapUpConfig {
+  const reserveRequests = positiveInteger('delegation.wrapUp.reserveRequests', config?.reserveRequests ?? 1)
+  // The token and wall-clock defaults derive from their own limit so the reserve
+  // always leaves work room: a fixed default would disable small test budgets.
+  const defaultReserveTokens = Math.max(1, Math.min(60_000, Math.floor(budget.maxTokens / 4)))
+  const defaultReserveMs = Math.max(1, Math.min(60_000, Math.floor(timeoutMs / 4)))
+  const reserveTokens = positiveInteger('delegation.wrapUp.reserveTokens', config?.reserveTokens ?? defaultReserveTokens)
+  const reserveMs = positiveInteger('delegation.wrapUp.reserveMs', config?.reserveMs ?? defaultReserveMs)
+  if (budget.maxRequests - reserveRequests < 1) {
+    throw new Error('decision-routing: delegation.wrapUp.reserveRequests must leave at least one work request in '
+      + 'delegation.maxRequests')
+  }
+  if (budget.maxRequestsPerTask - reserveRequests < 1) {
+    throw new Error('decision-routing: delegation.wrapUp.reserveRequests must leave at least one work request in '
+      + 'delegation.maxRequestsPerTask')
+  }
+  if (reserveTokens >= budget.maxTokens) {
+    throw new Error('decision-routing: delegation.wrapUp.reserveTokens must be less than delegation.maxTokens')
+  }
+  if (reserveTokens >= budget.maxTokensPerTask) {
+    throw new Error('decision-routing: delegation.wrapUp.reserveTokens must be less than delegation.maxTokensPerTask')
+  }
+  if (reserveMs >= timeoutMs) {
+    throw new Error('decision-routing: delegation.wrapUp.reserveMs must be less than delegation.timeoutMs')
+  }
+  return { reserveRequests, reserveTokens, reserveMs }
+}
+
+/**
+ * Resolve the explicit handoff text limits.
+ * @param config - configured limits, or undefined for the documented defaults.
+ * @returns the validated limits.
+ * @throws when a body budget cannot fit inside the complete budget.
+ */
+function resolveHandoff(config: DecisionHandoffConfig | undefined): HandoffLimits {
+  const maxChars = positiveInteger('delegation.handoff.maxChars', config?.maxChars ?? 16_000)
+  const perToolChars = positiveInteger('delegation.handoff.perToolChars', config?.perToolChars ?? 1_500)
+  const maxTools = positiveInteger('delegation.handoff.maxTools', config?.maxTools ?? 12)
+  const perAnswerChars = positiveInteger('delegation.handoff.perAnswerChars', config?.perAnswerChars ?? 2_000)
+  const maxConversation = positiveInteger('delegation.handoff.maxConversation', config?.maxConversation ?? 8)
+  const perConversationChars = positiveInteger(
+    'delegation.handoff.perConversationChars',
+    config?.perConversationChars ?? 4_000,
+  )
+  if (perToolChars >= maxChars) {
+    throw new Error('decision-routing: delegation.handoff.perToolChars must be less than delegation.handoff.maxChars')
+  }
+  if (perAnswerChars >= maxChars) {
+    throw new Error('decision-routing: delegation.handoff.perAnswerChars must be less than delegation.handoff.maxChars')
+  }
+  if (perConversationChars >= maxChars) {
+    throw new Error('decision-routing: delegation.handoff.perConversationChars must be less than '
+      + 'delegation.handoff.maxChars')
+  }
+  return { maxChars, perToolChars, maxTools, perAnswerChars, maxConversation, perConversationChars }
+}
+
+/**
+ * Validate the optional host-triggered execution routing.
+ *
+ * The automatic trigger replaces every identity-bearing judgment: it submits
+ * only the two execution labels, so the task-start and loop stages, effort
+ * selection, and route switching must be off and exactly one cheap executor
+ * must be configured. Isolation fails at load instead of silently skipping a
+ * configured stage, and the decision budget is explicit because every judgment
+ * is one native call.
+ * @param config - the `execution` configuration section.
+ * @param context - resolved stages, feature modes, candidates, and delegation.
+ * @returns the resolved policy, or undefined when the mode is `off`.
+ * @throws when the mode conflicts with another stage or lacks a required value.
+ */
+function resolveExecution(
+  config: DecisionExecutionConfig | undefined,
+  context: {
+    readonly active: boolean
+    readonly taskStart: boolean
+    readonly agentLoop: boolean
+    readonly effortSelection: DecisionMode
+    readonly modelSwitch: DecisionMode
+    readonly delegation: ResolvedDelegationConfig | undefined
+  },
+): ResolvedExecutionConfig | undefined {
+  const mode = config?.mode ?? 'off'
+  if (mode === 'off') return undefined
+  if (!context.active) {
+    throw new Error('decision-routing: execution.mode requires enabled routing (enabled: true, mode: shadow or apply)')
+  }
+  const conflicts: string[] = []
+  if (context.taskStart) conflicts.push('stages.taskStart: false')
+  if (context.agentLoop) conflicts.push('stages.agentLoop: false')
+  if (context.effortSelection !== 'off') conflicts.push('effortSelection: off')
+  if (context.modelSwitch !== 'off') conflicts.push('modelSwitch: off')
+  if (conflicts.length > 0) {
+    throw new Error('decision-routing: execution routing replaces the identity-bearing stages; set '
+      + conflicts.join(', '))
+  }
+  const delegation = context.delegation
+  if (delegation === undefined) {
+    throw new Error('decision-routing: execution routing requires delegation.provider and one delegation candidate')
+  }
+  if (delegation.candidates.length !== 1) {
+    throw new Error('decision-routing: execution routing maps the cheap label to exactly one delegation candidate')
+  }
+  const maxDecisionsPerTask = config?.maxDecisionsPerTask
+  if (maxDecisionsPerTask === undefined) {
+    throw new Error('decision-routing: execution.maxDecisionsPerTask is required when execution routing is enabled')
+  }
+  if (!Number.isInteger(maxDecisionsPerTask) || maxDecisionsPerTask <= 0) {
+    throw new Error('decision-routing: execution.maxDecisionsPerTask must be a positive integer')
+  }
+  const cooldownSteps = config?.cooldownSteps ?? 0
+  if (!Number.isInteger(cooldownSteps) || cooldownSteps < 0) {
+    throw new Error('decision-routing: execution.cooldownSteps must be a non-negative integer')
+  }
+  const labels: ExecutionLabels = {
+    strong: config?.labels?.strong?.trim() || DEFAULT_EXECUTION_LABELS.strong,
+    cheap: config?.labels?.cheap?.trim() || DEFAULT_EXECUTION_LABELS.cheap,
+  }
+  assertLabelsAnonymized(labels, delegation.candidates)
+  const trigger = config?.trigger ?? 'pre_generation'
+  return {
+    mode,
+    trigger,
+    maxDecisionsPerTask,
+    cooldownSteps,
+    labels,
+    auditPath: config?.auditPath?.trim() || undefined,
+  }
+}
+
+/**
+ * Refuse label text that names the configured executor. The Decision must
+ * choose between two labels rather than between two model identities.
+ * @param labels - resolved label descriptions.
+ * @param candidates - the configured cheap executor.
+ * @throws when a description contains a candidate id, provider, or model id.
+ */
+function assertLabelsAnonymized(
+  labels: ExecutionLabels,
+  candidates: readonly DecisionCandidateConfig[],
+): void {
+  for (const label of ['strong', 'cheap'] as const) {
+    const text = labels[label].toLowerCase()
+    for (const candidate of candidates) {
+      for (const identity of [candidate.id, candidate.provider, candidate.model]) {
+        if (identity.trim().length >= 3 && text.includes(identity.trim().toLowerCase())) {
+          throw new Error(`decision-routing: execution.labels.${label} must not name the configured executor`)
+        }
+      }
+    }
   }
 }
 
@@ -385,6 +668,21 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
 
   const active = enabled && mode !== 'off'
+  const taskStart = config.stages?.taskStart ?? true
+  const effortSelection = config.effortSelection ?? 'shadow'
+  const modelSwitch = config.modelSwitch ?? 'shadow'
+  const execution = resolveExecution(config.execution, {
+    active,
+    taskStart,
+    agentLoop,
+    effortSelection,
+    modelSwitch,
+    delegation,
+  })
+  if (delegation?.continuation === 'shared_workspace' && execution?.trigger === 'tool_batch') {
+    throw new Error('decision-routing: shared_workspace continuation runs before generation; '
+      + 'set execution.trigger: pre_generation')
+  }
   const decision = config.decision
   const routeConfigured = decision !== undefined
     && ((decision.provider?.trim() ?? '') !== ''
@@ -394,17 +692,18 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     if (active) throw new Error('decision-routing: decision is required when routing is enabled')
     return {
       ...liveSwitches,
-      taskStart: config.stages?.taskStart ?? true,
+      taskStart,
       agentLoop,
       decision: undefined,
       candidates: resolvedCandidates,
-      effortSelection: config.effortSelection ?? 'shadow',
-      modelSwitch: config.modelSwitch ?? 'shadow',
+      effortSelection,
+      modelSwitch,
       modelSwitchLimits,
       routeFitThreshold,
       maxStateBytes: undefined,
       maxToolSummaryBytes: undefined,
       delegation,
+      execution,
     }
   }
 
@@ -416,7 +715,8 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     throw new Error('decision-routing: decision.timeoutMs must be a positive integer')
   }
   const maxStateBytes = config.maxStateBytes
-  const maxToolSummaryBytes = agentLoop ? config.maxToolSummaryBytes : undefined
+  const needsToolSummary = agentLoop || execution !== undefined
+  const maxToolSummaryBytes = needsToolSummary ? config.maxToolSummaryBytes : undefined
   if (agentLoop && maxStateBytes !== undefined) {
     if (maxToolSummaryBytes === undefined) {
       if (active) throw new Error('decision-routing: maxToolSummaryBytes is required when stages.agentLoop is enabled')
@@ -426,9 +726,20 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
       throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
     }
   }
+  if (execution !== undefined && maxStateBytes !== undefined) {
+    if (maxToolSummaryBytes === undefined) {
+      throw new Error('decision-routing: maxToolSummaryBytes is required when execution routing is enabled')
+    }
+    if (!Number.isInteger(maxToolSummaryBytes) || maxToolSummaryBytes <= 0) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be a positive integer')
+    }
+    if (maxToolSummaryBytes >= maxStateBytes) {
+      throw new Error('decision-routing: maxToolSummaryBytes must be less than maxStateBytes')
+    }
+  }
   return {
     ...liveSwitches,
-    taskStart: config.stages?.taskStart ?? true,
+    taskStart,
     agentLoop,
     decision: {
       provider: requiredString('decision.provider', decision.provider),
@@ -441,13 +752,14 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
         : { auditPath: decision.auditPath.trim() }),
     },
     candidates: resolvedCandidates,
-    effortSelection: config.effortSelection ?? 'shadow',
-    modelSwitch: config.modelSwitch ?? 'shadow',
+    effortSelection,
+    modelSwitch,
     modelSwitchLimits,
     routeFitThreshold,
     maxStateBytes,
-    maxToolSummaryBytes: agentLoop && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
+    maxToolSummaryBytes: needsToolSummary && maxStateBytes !== undefined ? maxToolSummaryBytes : undefined,
     delegation,
+    execution,
   }
 }
 
@@ -473,6 +785,20 @@ export function agentLoopEnabled(config: ResolvedDecisionConfig): boolean {
   return config.enabled
     && config.mode !== 'off'
     && config.agentLoop
+    && config.decision !== undefined
+    && config.maxStateBytes !== undefined
+    && config.maxToolSummaryBytes !== undefined
+}
+
+/**
+ * Whether this policy lets the host ask the Decision before a write dispatch.
+ * @param config - validated routing policy.
+ * @returns whether the automatic execution trigger may submit a judgment.
+ */
+export function executionEnabled(config: ResolvedDecisionConfig): boolean {
+  return config.enabled
+    && config.mode !== 'off'
+    && config.execution !== undefined
     && config.decision !== undefined
     && config.maxStateBytes !== undefined
     && config.maxToolSummaryBytes !== undefined

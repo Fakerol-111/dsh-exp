@@ -10,10 +10,12 @@
  * @module @deepseek-ai/dsh-decision-routing/signals
  */
 
-import { isAbsolute, relative } from 'node:path'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { toolOperation, toolPaths, workspaceRelative } from './tool-meta.ts'
+
+export { workspaceRelative } from './tool-meta.ts'
 
 /** One tool invocation paired with its result. */
 export interface ToolOutcome {
@@ -25,8 +27,12 @@ export interface ToolOutcome {
   readonly errorCode?: string
   /** Whitelisted category of a shell command; never the command text. */
   readonly commandClass?: 'test' | 'build' | 'install' | 'git' | 'other'
-  /** Path a file tool wrote or edited; never file content. */
+  /** First target path of the call; never file content. */
   readonly path?: string
+  /** Every target path the call declared, in argument order. */
+  readonly paths?: readonly string[]
+  /** Structured subcommand the call declared, never an inferred operation. */
+  readonly operation?: string
   /** Test counts parsed from the result text. */
   readonly tests?: { readonly passed: number; readonly failed: number }
 }
@@ -53,6 +59,13 @@ export interface SessionSignals {
   /** Step whose tool batch last wrote the plan; 0 when no plan was written. */
   planStep: number
   lastAssistant: string
+  /**
+   * Reasoning text of the newest assistant response, exactly as the response
+   * carried it; an empty string means that response carried none. Bounding the
+   * value is the state builder's job, so this record never replaces a transcript
+   * with a summary.
+   */
+  lastReasoning: string
   /** Step whose assistant text last replaced the claim; 0 when none exists. */
   claimStep: number
   lastTestOutcome: ToolOutcome | undefined
@@ -65,7 +78,8 @@ export interface SessionSignals {
 /** A tool call's whitelisted facts, held until its result arrives. */
 interface PendingCall {
   readonly tool: string
-  readonly path?: string
+  readonly paths: readonly string[]
+  readonly operation?: string
   readonly commandClass?: ToolOutcome['commandClass']
   /** Whether this call can change file contents; reads never count as changes. */
   readonly mutates?: boolean
@@ -73,6 +87,17 @@ interface PendingCall {
 
 /** Tool names whose call can change a file's content. */
 const MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
+
+/**
+ * Whether one tool call can change file contents. The host-triggered execution
+ * routing uses the same set as evidence tracking, so a call it would never
+ * attribute to a change cannot trigger a handoff.
+ * @param name - registered tool name from a model tool call.
+ * @returns whether the call can write the workspace.
+ */
+export function isMutatingTool(name: string): boolean {
+  return MUTATING_TOOLS.has(name)
+}
 
 /** Create an empty signal record. */
 function emptySignals(): SessionSignals {
@@ -84,6 +109,7 @@ function emptySignals(): SessionSignals {
     plan: [],
     planStep: 0,
     lastAssistant: '',
+    lastReasoning: '',
     claimStep: 0,
     lastTestOutcome: undefined,
     lastError: undefined,
@@ -103,23 +129,14 @@ function argumentObject(argumentsText: string): Record<string, unknown> | undefi
   }
 }
 
-/** Read the first declared path-like argument. */
-function filePathOf(tool: string, args: Record<string, unknown> | undefined): string | undefined {
-  if (args === undefined) return undefined
-  if (!['write', 'edit', 'apply_patch', 'read'].includes(tool)) return undefined
-  for (const key of ['path', 'file_path', 'filePath']) {
-    const value = args[key]
-    if (typeof value === 'string' && value.trim() !== '') return value.slice(0, 240)
-  }
-  return undefined
-}
-
-/** Workspace-relative POSIX path for decision evidence, bounded in length. */
-function workspaceRelative(session: Session, path: string): string {
-  const cwd = session.header.cwd
-  const normalized = (cwd === undefined || cwd === '' || !isAbsolute(path) ? path : relative(cwd, path))
-    .replaceAll('\\', '/')
-  return (normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, 240)
+/**
+ * Workspace-relative POSIX path for one Session's decision evidence, bounded in length.
+ * @param session - Session whose workspace root resolves the path.
+ * @param path - absolute or already relative path from a tool call or result.
+ * @returns the bounded POSIX path used in Decision input and scope checks.
+ */
+export function workspaceRelativePath(session: Session, path: string): string {
+  return workspaceRelative(session.header.cwd, path)
 }
 
 /** Classify a shell command without retaining its text. */
@@ -253,6 +270,7 @@ export class SessionSignalTracker {
         signals.plan = []
         signals.planStep = 0
         signals.lastAssistant = ''
+        signals.lastReasoning = ''
         signals.claimStep = 0
         this.calls.set(session, new Map())
         return
@@ -265,6 +283,13 @@ export class SessionSignalTracker {
           signals.lastAssistant = text.slice(0, 480)
           signals.claimStep = signals.step
         }
+        const reasoning = event.data.message.content
+          .flatMap(block => block.type === 'reasoning' ? [block.text] : [])
+          .join('\n')
+        // The newest response replaces the previous one even when it carries no
+        // reasoning: the state must not present an older turn's plan as this
+        // batch's reasoning.
+        signals.lastReasoning = reasoning.trim() === '' ? '' : reasoning
         return
       }
       case 'tool/call':
@@ -285,10 +310,10 @@ export class SessionSignalTracker {
   ): void {
     void signals
     const args = argumentObject(event.data.arguments)
-    const rawPath = filePathOf(event.data.name, args)
-    const path = rawPath === undefined ? undefined : workspaceRelative(session, rawPath)
+    const paths = toolPaths(session.header.cwd, event.data.name, args)
+    const operation = toolOperation(event.data.name, args)
     const commandClass = commandClassOf(event.data.name, args)
-    const mutates = MUTATING_TOOLS.has(event.data.name)
+    const mutates = isMutatingTool(event.data.name)
       && !(event.data.name === 'str_replace_editor' && args?.['command'] === 'view')
     let calls = this.calls.get(session)
     if (calls === undefined) {
@@ -297,7 +322,8 @@ export class SessionSignalTracker {
     }
     calls.set(event.data.callId, {
       tool: event.data.name,
-      ...path === undefined ? {} : { path },
+      paths,
+      ...operation === undefined ? {} : { operation },
       ...commandClass === undefined ? {} : { commandClass },
       mutates,
     })
@@ -314,12 +340,15 @@ export class SessionSignalTracker {
     const pending = this.calls.get(session)?.get(message.toolCallId)
     const text = resultText(message.content)
     const tests = testCounts(text)
+    const firstPath = pending?.paths[0]
     const outcome: ToolOutcome = {
       tool: pending?.tool ?? 'unknown',
       ok: message.isError !== true,
       ...event.data.error === undefined ? {} : { errorCode: event.data.error.code.slice(0, 64) },
       ...pending?.commandClass === undefined ? {} : { commandClass: pending.commandClass },
-      ...pending?.path === undefined ? {} : { path: pending.path },
+      ...pending === undefined ? {} : { paths: pending.paths },
+      ...firstPath === undefined ? {} : { path: firstPath },
+      ...pending?.operation === undefined ? {} : { operation: pending.operation },
       ...tests === undefined ? {} : { tests },
     }
     const batch = signals.batches.find(entry => entry.step === event.data.step)

@@ -1,21 +1,25 @@
 /**
- * Experimental Decision routing: calls Alibaba `decision-model-preview` before
- * the first task request and before each later Agent Loop step fixes its model
- * selection.
+ * Experimental Decision routing: asks the native Decision which reasoning
+ * effort, allowed model, or execution label should run a piece of work.
  *
- * The plugin is a function plugin; it creates the `decisionRouting` service in
- * `apply`. Routing is disabled by default and performs no call until an
- * explicit native route, candidate allowlist, deadline, and state budget are
- * configured.
+ * Task-start and Agent Loop routing change the parent's own selection. Host
+ * execution routing is separate: the host asks before the parent's next request
+ * (or, when configured, before one pending tool batch dispatches) and hands that
+ * segment's work to a separate executor on a `cheap` answer. Both are disabled
+ * by default and perform no call until an explicit native route, resource
+ * budget, and (for either execution path) an allowlist are configured.
  *
  * @module @deepseek-ai/dsh-decision-routing
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { agentLoopEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingRuntimeConfig } from './config.ts'
+import { registerAutoExecution } from './auto.ts'
+import { agentLoopEnabled, executionEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingRuntimeConfig } from './config.ts'
 import { createStepAdmissionHook, createStepFallbackHook, createStepModelHook } from './hook.ts'
+import { registerPreStepExecution } from './pre-step.ts'
 import { registerWorkIntentPrompt } from './prompt.ts'
 import { DecisionRoutingService } from './service.ts'
+import { registerSegmentTool } from './tool.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'decision-routing'
@@ -50,6 +54,22 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/step-model-admission', createStepAdmissionHook(service))
   ctx.on('agent/step-model-fallback', createStepFallbackHook(service))
   // The rule describes work the Agent Loop Decision judges, so it exists only
-  // while that stage is enabled.
+  // while that stage is enabled. Configuration rejects enabling it together
+  // with host execution routing.
   if (agentLoopEnabled(resolved)) registerWorkIntentPrompt(ctx)
+  if (executionEnabled(resolved)) {
+    // The automatic trigger owns the routing decision, so the parent's own
+    // delegation tool is not mounted: one piece of work cannot be routed twice.
+    // Exactly one boundary is mounted: the pre-generation step by default, or
+    // the legacy tool-dispatch boundary when the configuration selects it.
+    if (resolved.execution?.trigger === 'tool_batch') {
+      registerAutoExecution(ctx, service)
+    } else {
+      registerPreStepExecution(ctx, service)
+    }
+  } else if (resolved.delegation?.mode === 'apply') {
+    // The explicit segment tool is the only path that can route work the parent
+    // has not started; it is the parent's own call, not a host trigger.
+    registerSegmentTool(ctx, service)
+  }
 }

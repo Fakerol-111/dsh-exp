@@ -1023,7 +1023,7 @@ export interface Config extends CuaConfig {
 
 - `inject`: `llm`
 - `refs`: `Volatile` (`@deepseek-ai/cosmokit`)
-- `source`: [`packages/experimental/decision-routing/src/index.ts:30`](../packages/experimental/decision-routing/src/index.ts)
+- `source`: [`packages/experimental/decision-routing/src/index.ts:32`](../packages/experimental/decision-routing/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
@@ -1077,6 +1077,8 @@ export interface DecisionRoutingConfig {
   readonly requireToolBatch?: boolean
   /** Candidate models for private, host-verified execution of declared work segments. */
   readonly delegation?: DecisionDelegationConfig
+  /** Host-triggered execution-label routing; independent of the task-start and loop stages. */
+  readonly execution?: DecisionExecutionConfig
 }
 
 /**
@@ -1159,9 +1161,46 @@ export interface DecisionDelegationConfig {
   readonly timeoutMs?: number
   /** Host-side acceptance deadline in milliseconds; defaults to 120000. */
   readonly acceptanceTimeoutMs?: number
+  /** Completed executor responses allowed per segment; defaults to 24. */
+  readonly maxRequests?: number
+  /** Reported executor tokens allowed per segment; defaults to 600000. */
+  readonly maxTokens?: number
+  /** Consecutive responses without a write attempt that stop the executor; defaults to 8. */
+  readonly stallResponses?: number
+  /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
+  readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
   readonly candidates: readonly DecisionCandidateConfig[]
   /** Optional JSONL audit file receiving one line per action. */
+  readonly auditPath?: string
+}
+
+/**
+ * Host-triggered execution-label routing.
+ *
+ * The host asks before it dispatches a pending write call; the parent model has
+ * no routing tool and cannot enable, skip, or repeat a judgment. `apply` starts
+ * the cheap executor on `cheap`; `shadow` records the answer and leaves the work
+ * with the parent.
+ */
+export interface DecisionExecutionConfig {
+  /** Whether the host asks the Decision and applies the chosen label. */
+  readonly mode?: DecisionMode
+  /**
+   * Decisions one task run may spend. Required whenever the mode is not `off`,
+   * because every decision is one native call.
+   */
+  readonly maxDecisionsPerTask?: number
+  /** Completed steps that must pass after a decision before another; defaults to 0. */
+  readonly cooldownSteps?: number
+  /** Model-facing label descriptions; omitted fields use the documented defaults. */
+  readonly labels?: {
+    /** Description submitted as the `strong` criterion. */
+    readonly strong?: string
+    /** Description submitted as the `cheap` criterion. */
+    readonly cheap?: string
+  }
+  /** Optional JSONL audit file receiving trigger, mapping, and settlement records. */
   readonly auditPath?: string
 }
 ```

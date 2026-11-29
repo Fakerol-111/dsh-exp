@@ -6,11 +6,12 @@
  * @module @deepseek-ai/dsh-decision-routing/service
  */
 
+import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
 import { type ContentBlock, type ReasoningEffortId, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import type { DecisionDiagnostic, DecisionTelemetryRecord } from '@deepseek-ai/dsh-token-meter'
@@ -28,23 +29,56 @@ import {
   type NativeQuestion,
 } from './alibaba.ts'
 import { resolveCatalog, settleWithCancellation, type ResolvedCandidate, type RoutingCatalog } from './catalog.ts'
-import { agentLoopEnabled, taskStartEnabled, type ResolvedDecisionConfig } from './config.ts'
+import {
+  agentLoopEnabled,
+  executionEnabled,
+  taskStartEnabled,
+  type ResolvedDecisionConfig,
+  type ResolvedDecisionRoute,
+  type ResolvedDelegationConfig,
+  type ResolvedExecutionConfig,
+} from './config.ts'
 import {
   DelegationController,
+  parseScopePaths,
+  parseWorkIntent,
   type DelegationOption,
 } from './delegation.ts'
+import {
+  CHEAP_LABEL,
+  STRONG_LABEL,
+  claimedConversation,
+  continuationPackage,
+  currentExecutorLabel,
+  currentTask,
+  executionPackage,
+  executionQuestions,
+  executionState,
+  executionStateDigest,
+  generationPackage,
+  mapExecutionChoice,
+  pendingBatch,
+  pendingToolMeta,
+  settledToolMeta,
+  type PendingBatch,
+  type PendingBatchRequest,
+} from './execution.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
 import type {
   DecisionAgentLoopInput,
   DecisionAgentLoopOutcome,
   DecisionDelegationOutcome,
+  DecisionExecutionOutcome,
   DecisionIntentClarity,
   DecisionLoopAgent,
   DecisionStepAdmissionInput,
   DecisionStepFallbackInput,
   DecisionSuggestion,
+  DecisionSegmentOutcome,
+  DecisionSegmentRequest,
   DecisionTaskStartInput,
   DecisionTaskStartOutcome,
+  ExecutionLabel,
 } from './types.ts'
 
 const EFFORT_QUESTION = 'effort'
@@ -113,6 +147,60 @@ interface PendingLoopTelemetry {
   }
 }
 
+/** One task run's automatic execution-routing state. */
+interface ExecutionRun {
+  /** Turn this run belongs to; a new turn starts a new run. */
+  readonly turn: number
+  /** Execution-label decisions already spent in this run. */
+  decisions: number
+  /** Step of the newest judgment, used by the configured cooldown rule. */
+  last: { readonly turn: number; readonly step: number } | undefined
+}
+
+/** One execution-label judgment per parent model response, shared by its calls. */
+interface ExecutionBoundary {
+  /** Turn that owns the batch. */
+  readonly turn: number
+  /** Step that owns the batch. */
+  readonly step: number
+  /** Calls of this batch that already entered the boundary. */
+  readonly asked: Set<string>
+  /** The batch's shared judgment; present once its first call opened it. */
+  pending?: Promise<DecisionExecutionOutcome>
+}
+
+/**
+ * One routing boundary's facts. The tool-batch trigger supplies `batch` and
+ * `callId`; the pre-generation trigger supplies the step's claimed `messages`
+ * and no batch, because the parent has not generated the work yet.
+ */
+interface BoundaryInput {
+  /** Parent Agent whose work is being routed. */
+  readonly agent: Agent
+  /** Turn that owns the boundary. */
+  readonly turn: number
+  /** Step that owns the boundary. */
+  readonly step: number
+  /** External cancellation. */
+  readonly signal: AbortSignal
+  /** Calls of the already generated parent response, for the tool-batch trigger. */
+  readonly batch?: PendingBatchRequest
+  /** Call identity the dispatch boundary is preparing, for the tool-batch trigger. */
+  readonly callId?: string
+  /** Messages claimed for the step, for the pre-generation trigger. */
+  readonly messages?: readonly UserMessage[]
+}
+
+/** Validated resources one batch judgment needs. */
+interface BoundaryContext {
+  readonly execution: ResolvedExecutionConfig
+  readonly route: ResolvedDecisionRoute
+  readonly client: AlibabaDecisionClient
+  readonly maxStateBytes: number
+  readonly summaryBytes: number
+  readonly delegation: ResolvedDelegationConfig | undefined
+}
+
 /**
  * The routing deadline retained past `resolveAgentLoopStep()` so the adopted
  * route's final config and admission `prepareCall()` share the same budget.
@@ -160,6 +248,10 @@ export class DecisionRoutingService extends Service {
   private readonly lastSwitches = new WeakMap<Session, { turn: number; step: number }>()
   /** Automatic escalations per task run, reported in the next Decision state. */
   private readonly escalationRuns = new WeakMap<Session, { turn: number; count: number }>()
+  /** Automatic execution-label routing state per task run. */
+  private readonly executionRuns = new WeakMap<Session, ExecutionRun>()
+  /** Batch boundary of the most recent parent model response, one judgment per batch. */
+  private readonly executionBoundaries = new WeakMap<Session, ExecutionBoundary>()
   /** Bounded structured evidence read from Session events. */
   private readonly signals = new SessionSignalTracker()
   /** Private work-segment execution; absent when delegation is off. */
@@ -517,6 +609,633 @@ export class DecisionRoutingService extends Service {
         this.disposeAdmissionBudget(session)
         this.admissionBudgets.set(session.id, admissionBudget)
       }
+    }
+  }
+
+  /**
+   * Route one explicitly declared work segment.
+   *
+   * The parent calls this from a tool, so the declaration and the host's choice
+   * happen inside one step: when the Decision selects a candidate, the host
+   * suspends the tool call, runs the candidate in the shared repository,
+   * verifies the declared acceptance, and returns the outcome as the tool
+   * result. Otherwise the parent keeps the segment and is told to do it itself.
+   * This is the only path that can route a segment the parent has not started.
+   * @param input - calling agent, declared segment, and call cancellation.
+   * @returns the effective outcome and its model-facing text.
+   */
+  async requestSegment(input: {
+    readonly agent: Agent
+    readonly request: DecisionSegmentRequest
+    readonly signal: AbortSignal
+  }): Promise<DecisionSegmentOutcome> {
+    const blocked = (reason: string, message: string): DecisionSegmentOutcome =>
+      ({ status: 'blocked', reason, message })
+    const session = input.agent.session
+    const delegation = this.delegation
+    if (delegation === undefined || this.config.delegation?.mode !== 'apply') {
+      return blocked('delegation_disabled', 'The host is not routing explicit segments; do this work yourself now.')
+    }
+    if (session.header.origin === 'subagent') {
+      return blocked('subagent_session', 'A delegated worker may not delegate again; do this work yourself now.')
+    }
+    const intentLine = segmentIntentLine(input.request)
+    if (parseWorkIntent(intentLine) === undefined) {
+      return blocked(
+        'acceptance_invalid',
+        'The acceptance must be one command line the host runs from the repository root, without ";" or an empty value. Fix the arguments and call again, or do this work yourself now.',
+      )
+    }
+    const scopePrefixes = parseScopePaths(input.request.scope)
+    if (scopePrefixes.length === 0) {
+      return blocked(
+        'scope_invalid',
+        'The scope must name at least one repository-relative file or directory path, comma separated; the host needs it to tell a scoped change from an out-of-scope one. Fix the arguments and call again, or do this work yourself now.',
+      )
+    }
+    const options = delegation.availableFor(session)
+    if (options.length === 0) {
+      return blocked('delegation_budget_exhausted', 'This task already used its delegation budget; do this work yourself now.')
+    }
+    const route = this.config.decision
+    const maxStateBytes = this.config.maxStateBytes
+    const client = this.client
+    if (route === undefined || maxStateBytes === undefined || client === undefined) {
+      return blocked('routing_disabled', 'The host is not routing explicit segments; do this work yourself now.')
+    }
+    const signals = this.signals.of(session)
+    const baseline: Readonly<ModelSelection> = input.agent.model.current()
+      ?? { provider: route.provider, model: route.model }
+    const summaryBytes = this.config.maxToolSummaryBytes
+    const recentToolResults = summaryBytes === undefined
+      ? undefined
+      : boundedRecentResults(recentToolFacts(signals), summaryBytes)
+    const state = boundedState({
+      stage: 'agent_loop',
+      baseline: {
+        provider: baseline.provider,
+        model: baseline.model,
+        ...baseline.reasoningEffort === undefined ? {} : { effort: String(baseline.reasoningEffort) },
+      },
+      ...recentToolResults === undefined ? {} : { recentToolResults },
+      progress: { lastAssistantClaim: intentLine },
+      package: {
+        goal: input.request.goal.trim(),
+        allowedPaths: scopePrefixes,
+        facts: input.request.facts.trim(),
+        direction: input.request.direction.trim(),
+        acceptance: input.request.acceptance.trim(),
+        stopIf: input.request.stopIf.trim(),
+      },
+      handoff: {
+        repositoryPath: session.header.cwd ?? 'unknown',
+        alreadyChangedFiles: signals.changedFiles,
+      },
+    }, currentTask(session, []), maxStateBytes)
+    if (state === undefined) {
+      return blocked('state_too_large', 'The host could not bound the routing state; do this work yourself now.')
+    }
+    const questions: Record<string, NativeQuestion> = { [HANDOFF_QUESTION]: handoffQuestion(options, 'request') }
+    const decisionId = `decision:${randomUUID()}`
+    const deadline = startDeadline(route.timeoutMs)
+    let result: NativeDecisionResult
+    try {
+      result = await client.decide(
+        { model: route.model, state, questions },
+        input.signal,
+        input.signal,
+        deadline.signal,
+        native => intentAudit(native, questions),
+      )
+    } finally {
+      deadline.dispose()
+    }
+    if (result.kind === 'failure') {
+      return {
+        status: 'kept', decisionId, reason: `decision_${result.reason}`,
+        message: 'The routing decision was unavailable, so the host kept this segment with you. Do it yourself now.',
+      }
+    }
+    const mapped = mapAnswers(result, baseline, [], this.config, questions, options)
+    const answer = mapped.suggestions.find(entry => entry.check === 'handoff')
+    const suggestion = answer?.kind === 'suggestion' ? answer : undefined
+    const option = suggestion === undefined
+      ? undefined
+      : options.find(entry => entry.optionKey === suggestion.value)
+    if (option === undefined) {
+      return {
+        status: 'kept', decisionId,
+        reason: suggestion === undefined ? 'continue' : 'unknown_handoff_option',
+        message: 'The host kept this segment with you. Do it yourself now.',
+      }
+    }
+    const outcome = await delegation.spawn(
+      input.agent, option, decisionId, signals.turn, signals.step, input.signal,
+      mapped.intent, intentLine, signals.changedFiles, 'inline',
+      {
+        request: input.request,
+        scopePrefixes,
+        budget: this.config.delegation.budget,
+        artifactDir: this.config.delegation.artifactDir,
+      },
+    )
+    return {
+      status: 'delegated',
+      decisionId,
+      ...outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId },
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+      files: outcome.files,
+      settlement: outcome.settlement,
+      message: outcome.notice ?? 'The delegated segment finished; its reported changes are already on disk.',
+    }
+  }
+
+  /**
+   * Read the bounded facts this service folds from one Session. The automatic
+   * execution trigger reads the same record as the loop stage, so both paths see
+   * one evidence trail and neither replays a model-visible body.
+   * @param session - Session whose tracked facts to read.
+   * @returns the current bounded facts.
+   */
+  signalsOf(session: Session): SessionSignals {
+    return this.signals.of(session)
+  }
+
+  /**
+   * Ask the Decision which executor should carry out the parent's next segment
+   * of work, before that work is generated.
+   *
+   * The host calls this from its `agent/pre-step` listener, after the previous
+   * tool batch settled and before the step's tools, prompt, and request are
+   * fixed. Nothing the parent would generate for this step exists yet, so a
+   * `cheap` answer replaces work rather than a tool call: the host runs the
+   * configured executor on the current conversation state, then returns one
+   * settlement message that the loop includes in the resumed step. The parent
+   * Agent, Session, provider, model, and effort stay unchanged.
+   * @param input - calling parent Agent, the claimed step messages, step position, and cancellation.
+   * @returns the mapped action; `cheap` carries the settlement text the listener hands to the step.
+   */
+  async routeGeneration(input: BoundaryInput): Promise<DecisionExecutionOutcome> {
+    const config = this.config
+    const execution = config.execution
+    const route = config.decision
+    const maxStateBytes = config.maxStateBytes
+    const summaryBytes = config.maxToolSummaryBytes
+    const client = this.client
+    if (!executionEnabled(config) || execution === undefined || route === undefined
+      || maxStateBytes === undefined || summaryBytes === undefined || client === undefined) {
+      return { status: 'blocked', reason: 'execution_disabled' }
+    }
+    const session = input.agent.session
+    if (session.header.origin === 'subagent') return { status: 'blocked', reason: 'subagent_session' }
+    const position = {
+      trigger: 'host',
+      boundary: 'pre_generation',
+      agentId: String(input.agent.id),
+      sessionId: String(session.id),
+      turn: input.turn,
+      step: input.step,
+    }
+    return this.decideBoundary(input, position, undefined, {
+      execution,
+      route,
+      client,
+      maxStateBytes,
+      summaryBytes,
+      delegation: config.delegation,
+    }).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.name : 'host_error'
+      this.executionAudit({ kind: 'execution/fallback', ...position, reason, action: 'parent' })
+      return { status: 'fallback', reason }
+    })
+  }
+
+  /**
+   * Ask the Decision which executor should carry out one pending tool batch.
+   *
+   * The host calls this from its `tools/pre-execute` listener for every direct
+   * call of a parent Agent, before any tool body would run. The first call of one
+   * parent model response opens the judgment for the whole batch; the calls that
+   * follow wait for that same judgment, so no tool of the batch starts before the
+   * Decision has answered. The parent model has no routing tool: it cannot
+   * enable, skip, or repeat a judgment, and a `cheap` answer keeps the parent
+   * request suspended while the configured executor runs the batch's work in the
+   * shared workspace.
+   *
+   * Only objective execution constraints suppress a judgment: a disabled route, a
+   * delegated child Session, the configured decision budget, the configured
+   * cooldown, and a spent cheap-execution budget. Missing task facts never
+   * suppress one — absent reasoning, an unknown tool, and a call that names no
+   * path are serialized as `null` or as a minimal entry. Every failure, timeout,
+   * unknown label, or unavailable cheap execution keeps the parent on its own
+   * work and is recorded as a fault, never as a valid `strong` answer.
+   * @param input - calling parent Agent, the undispatched batch, the call being prepared, step position, and cancellation.
+   * @returns the mapped action; `cheap` carries the handoff text the caller returns as every call's result.
+   */
+  async routeExecution(input: BoundaryInput & {
+    readonly batch: PendingBatchRequest
+    readonly callId: string
+  }): Promise<DecisionExecutionOutcome> {
+    const config = this.config
+    const execution = config.execution
+    const route = config.decision
+    const maxStateBytes = config.maxStateBytes
+    const summaryBytes = config.maxToolSummaryBytes
+    const client = this.client
+    if (!executionEnabled(config) || execution === undefined || route === undefined
+      || maxStateBytes === undefined || summaryBytes === undefined || client === undefined) {
+      return { status: 'blocked', reason: 'execution_disabled' }
+    }
+    const session = input.agent.session
+    if (session.header.origin === 'subagent') return { status: 'blocked', reason: 'subagent_session' }
+    const pending = pendingBatch(session.header.cwd, input.batch, summaryBytes)
+    const position = this.executionPosition(input, pending)
+    const boundary = this.executionBoundary(session, input.turn, input.step)
+    if (boundary.asked.has(input.callId)) {
+      this.executionAudit({ kind: 'execution/duplicate', ...position, reason: 'duplicate_call' })
+      return { status: 'blocked', reason: 'duplicate_call' }
+    }
+    boundary.asked.add(input.callId)
+    if (boundary.pending !== undefined) return boundary.pending
+    // One batch keeps one judgment. A host-side failure inside the judgment is
+    // recorded and keeps the parent's calls, so routing never breaks a tool call.
+    boundary.pending = this.decideBoundary(input, position, pending, {
+      execution,
+      route,
+      client,
+      maxStateBytes,
+      summaryBytes,
+      delegation: config.delegation,
+    }).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.name : 'host_error'
+      this.executionAudit({ kind: 'execution/fallback', ...position, reason, action: 'parent' })
+      return { status: 'fallback', reason }
+    })
+    return boundary.pending
+  }
+
+  /**
+   * Judge one batch's pending work and settle the boundary the caller shares.
+   * @param input - calling parent Agent, the undispatched batch, and cancellation.
+   * @param position - audit fields naming the trigger and the pending calls.
+   * @param pending - the bounded batch.
+   * @param resolved - validated route, client, budgets, and cheap configuration.
+   * @returns the mapped action for every call of the batch.
+   */
+  private async decideBoundary(
+    input: BoundaryInput,
+    position: Readonly<Record<string, unknown>>,
+    pending: PendingBatch | undefined,
+    resolved: BoundaryContext,
+  ): Promise<DecisionExecutionOutcome> {
+    const { execution, route, client, maxStateBytes, delegation } = resolved
+    const session = input.agent.session
+    const signals = this.signals.of(session)
+    const run = this.executionRun(session, input.turn)
+    const suppressed = this.executionSuppression(input, run)
+    if (suppressed !== undefined) {
+      this.executionAudit({ kind: 'execution/suppressed', ...position, reason: suppressed, ...this.executionBudget(run) })
+      return { status: 'blocked', reason: suppressed }
+    }
+    const remainingSegments = delegation === undefined
+      ? 0
+      : Number.isFinite(delegation.maxPerTask)
+        ? Math.max(0, delegation.maxPerTask - (this.delegation?.used(session).used ?? 0))
+        : null
+    // With no cheap execution left, the two labels no longer describe a choice the
+    // host could carry out. This is a resource limit, recorded separately; it is
+    // never a valid `strong` answer and never another native request.
+    if (remainingSegments === 0) {
+      this.executionAudit({
+        kind: 'execution/suppressed', ...position, reason: 'cheap_budget_exhausted', ...this.executionBudget(run),
+      })
+      return { status: 'blocked', reason: 'cheap_budget_exhausted' }
+    }
+    // The task-run ledger bounds every segment, not only the current one. Once it
+    // can no longer fund an executable segment the host records the resource and
+    // keeps the parent without spending another native call. A shared-workspace
+    // continuation reserves no report, so only a fully spent allowance stops it.
+    const taskUsage = this.delegation?.taskUsage(session)
+    const sharedContinuation = delegation?.continuation === 'shared_workspace'
+    const reserve = delegation?.wrapUp
+    const cheapTaskExhausted = taskUsage !== undefined && (sharedContinuation
+      ? taskUsage.requests >= taskUsage.maxRequests || taskUsage.tokens >= taskUsage.maxTokens
+      : reserve !== undefined
+        && (taskUsage.maxRequests - taskUsage.requests < reserve.reserveRequests + 1
+          || taskUsage.maxTokens - taskUsage.tokens < reserve.reserveTokens + 1))
+    if (cheapTaskExhausted) {
+      this.executionAudit({
+        kind: 'execution/suppressed', ...position, reason: 'cheap_task_budget_exhausted',
+        ...this.executionBudget(run), cheapRequests: taskUsage.requests, cheapTokens: taskUsage.tokens,
+        cheapContinuation: sharedContinuation,
+        ...reserve === undefined ? {} : { cheapReserve: reserve },
+      })
+      return { status: 'blocked', reason: 'cheap_task_budget_exhausted' }
+    }
+    const identities = this.executionIdentities(input.agent)
+    const settled = signals.batches.at(-1)
+    const recent = settled === undefined ? [] : settledToolMeta(settled.outcomes)
+    const pendingTools = pending === undefined ? [] : pendingToolMeta(pending.calls)
+    const recentReasoning = signals.lastReasoning === '' ? null : signals.lastReasoning
+    const currentExecutor = currentExecutorLabel(input.agent.model.current(), delegation?.candidates[0])
+    const stateInput = { currentExecutor, recentReasoning, recent, pending: pendingTools, identities }
+    const questions = executionQuestions(execution.labels, identities)
+    const built = executionState(stateInput, maxStateBytes)
+    const submitted = JSON.stringify(built.state)
+    const stateFacts = {
+      stateDigest: executionStateDigest(built.state),
+      stateBytes: Buffer.byteLength(submitted, 'utf8'),
+      currentExecutor,
+      reasoningChars: recentReasoning?.length ?? 0,
+      reasoningTruncated: recentReasoning !== null && built.state['recent_reasoning'] !== recentReasoning,
+      recentTools: recent.length,
+      pendingTools: pendingTools.length,
+      ...built.redacted ? { identityRedacted: true } : {},
+    }
+    // Spend the decision before the native call: a failed or timed-out judgment
+    // still consumed the configured budget.
+    run.decisions += 1
+    run.last = { turn: input.turn, step: input.step }
+    const decisionId = `decision:${randomUUID()}`
+    const startedMono = performance.now()
+    const startedAt = Date.now()
+    const deadline = startDeadline(route.timeoutMs)
+    const signal = AbortSignal.any([input.signal, deadline.signal])
+    let result: NativeDecisionResult
+    try {
+      result = await client.decide(
+        { model: route.model, state: built.state, questions },
+        signal,
+        input.signal,
+        deadline.signal,
+        undefined,
+        { decisionId, stage: 'execution' },
+      )
+    } catch (error: unknown) {
+      deadline.dispose()
+      if (input.signal.aborted) {
+        this.executionAudit({
+          kind: 'execution/cancelled', ...position, ...stateFacts, decisionId,
+          reason: 'cancelled', ...this.executionBudget(run),
+        })
+        return { status: 'blocked', reason: 'cancelled', decisionId }
+      }
+      const reason = error instanceof Error ? error.name : 'api_error'
+      this.executionAudit({
+        kind: 'execution/fallback', ...position, ...stateFacts, decisionId, reason,
+        startedAt, blockingMs: elapsed(startedMono), action: 'parent', ...this.executionBudget(run),
+      })
+      return { status: 'fallback', reason, decisionId }
+    }
+    deadline.dispose()
+    const blockingMs = elapsed(startedMono)
+    const answered = {
+      ...position, ...stateFacts, decisionId, startedAt, blockingMs, ...this.executionBudget(run),
+    }
+    if (result.kind === 'failure') {
+      this.executionAudit({ kind: 'execution/fallback', ...answered, reason: result.reason, action: 'parent' })
+      return { status: 'fallback', reason: result.reason, decisionId }
+    }
+    const choice = mapExecutionChoice(result)
+    if (choice.kind === 'fault') {
+      this.executionAudit({ kind: 'execution/fallback', ...answered, reason: choice.reason, action: 'parent' })
+      return { status: 'fallback', reason: choice.reason, decisionId }
+    }
+    const label: ExecutionLabel = choice.label
+    if (label === STRONG_LABEL) {
+      this.executionAudit({
+        kind: 'execution/strong', ...answered, label, action: 'parent', parent: this.parentIdentity(input.agent),
+      })
+      return { status: 'strong', decisionId, label }
+    }
+    if (execution.mode !== 'apply') {
+      this.executionAudit({ kind: 'execution/shadow', ...answered, label, action: 'parent' })
+      return { status: 'shadow', decisionId, label }
+    }
+    const delegationController = this.delegation
+    const option = delegationController?.availableFor(session)[0]
+    if (delegationController === undefined || delegation === undefined || option === undefined) {
+      this.executionAudit({
+        kind: 'execution/fallback', ...answered, label, reason: 'delegation_unavailable', action: 'parent',
+      })
+      return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
+    }
+    const packageForChild = delegation.continuation === 'shared_workspace'
+      ? continuationPackage({ step: input.step })
+      : pending === undefined
+        ? generationPackage({
+          task: currentTask(session, input.messages ?? []),
+          recentReasoning,
+          lastAssistant: signals.lastAssistant,
+          recent,
+          changedFiles: signals.changedFiles,
+          step: input.step,
+        })
+        : executionPackage({ recentReasoning, recent, batch: pending })
+    const seed = delegation.continuation === 'shared_workspace'
+      ? {
+        task: currentTask(session, input.messages ?? []),
+        conversation: claimedConversation(input.messages ?? []),
+      }
+      : undefined
+    const outcome = await delegationController.spawn(
+      input.agent, option, decisionId, input.turn, input.step, input.signal,
+      undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
+      {
+        request: packageForChild.request,
+        scopePrefixes: packageForChild.scopePrefixes,
+        budget: delegation.budget,
+        artifactDir: delegation.artifactDir,
+        origin: 'host',
+        ...seed === undefined ? {} : { seed },
+      },
+    )
+    if (outcome.status !== 'completed') {
+      this.executionAudit({
+        kind: 'execution/fallback', ...answered, label, action: 'parent',
+        reason: outcome.reason ?? 'delegation_blocked',
+      })
+      return { status: 'fallback', reason: outcome.reason ?? 'delegation_blocked', decisionId, label }
+    }
+    const settlement = outcome.settlement
+    const tools = pending === undefined
+      ? ''
+      : [...new Set(pending.calls.map(call => call.tool))].join('、')
+    const scope = pending === undefined
+      ? ''
+      : [...new Set(pending.calls.flatMap(call => call.paths))].join(', ')
+    const handoff = pending === undefined
+      ? '宿主在下一次父模型生成之前接手了接下来的一段工作；这段工作没有由父模型生成。'
+      : pending.calls.length === 1
+        ? `宿主在派发前接手了这次工具调用（工具：${tools}；目标：${scope === '' ? '未声明路径' : scope}）。`
+          + '该调用本身没有执行。'
+        : `宿主在派发前接手了这一批 ${String(pending.calls.length)} 个工具调用（工具：${tools}；目标：`
+          + `${scope === '' ? '未声明路径' : scope}）。这些调用本身都没有执行。`
+    const message = [handoff, outcome.notice ?? ''].filter(line => line !== '').join('\n')
+    this.executionAudit({
+      kind: 'execution/cheap',
+      ...answered,
+      label,
+      action: 'delegated',
+      parent: this.parentIdentity(input.agent),
+      executor: {
+        candidateId: option.candidate.id,
+        provider: option.candidate.provider,
+        model: option.candidate.model,
+        ...option.candidate.effort === undefined ? {} : { effort: option.candidate.effort },
+      },
+      ...settlement.childSessionId === undefined ? {} : { childSessionId: settlement.childSessionId },
+      settlementKind: settlement.kind,
+      stop: settlement.stop,
+      files: settlement.files,
+      delivery: {
+        answerChars: settlement.delivery.answer.length,
+        answerTruncated: settlement.delivery.answerTruncated,
+        answerSource: settlement.delivery.answerSource,
+        toolCalls: settlement.delivery.toolCalls,
+        tools: settlement.delivery.tools,
+      },
+      acceptance: settlement.acceptance,
+      ...settlement.phases === undefined ? {} : { phases: settlement.phases },
+      ...settlement.wrapUp === undefined ? {} : { wrapUp: settlement.wrapUp },
+      ...settlement.context === undefined ? {} : { context: settlement.context },
+      ...settlement.failureType === undefined ? {} : { failureType: settlement.failureType },
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+    })
+    return {
+      status: 'cheap',
+      decisionId,
+      // This branch is reachable only for a valid `cheap` answer.
+      label: CHEAP_LABEL,
+      message,
+      settlement,
+      ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+    }
+  }
+
+  /**
+   * Read this task run's execution-routing state, starting a fresh one when the
+   * turn changed. A task run is one turn, matching the loop stage's task-run id.
+   */
+  private executionRun(session: Session, turn: number): ExecutionRun {
+    const existing = this.executionRuns.get(session)
+    if (existing !== undefined && existing.turn === turn) return existing
+    const created: ExecutionRun = { turn, decisions: 0, last: undefined }
+    this.executionRuns.set(session, created)
+    return created
+  }
+
+  /**
+   * Read one parent model response's judgment boundary, creating it on the first
+   * call of the response. The boundary makes one native call per batch and lets
+   * every later call of the same batch share its outcome.
+   * @param session - Session whose batch boundary is read.
+   * @param turn - turn that owns the batch.
+   * @param step - step that owns the batch.
+   * @returns the shared boundary.
+   */
+  private executionBoundary(session: Session, turn: number, step: number): ExecutionBoundary {
+    const existing = this.executionBoundaries.get(session)
+    if (existing !== undefined && existing.turn === turn && existing.step === step) return existing
+    const created: ExecutionBoundary = { turn, step, asked: new Set() }
+    this.executionBoundaries.set(session, created)
+    return created
+  }
+
+  /** Report why the host must not submit another judgment, or undefined. */
+  private executionSuppression(
+    input: { readonly turn: number; readonly step: number },
+    run: ExecutionRun,
+  ): string | undefined {
+    const execution = this.config.execution
+    if (execution === undefined) return 'execution_disabled'
+    if (run.decisions >= execution.maxDecisionsPerTask) return 'decision_budget_exhausted'
+    if (execution.cooldownSteps > 0 && run.last !== undefined && run.last.turn === input.turn
+      && input.step - run.last.step <= execution.cooldownSteps) {
+      return 'cooldown'
+    }
+    return undefined
+  }
+
+  /** Audit fields that name the trigger, the caller, and the pending batch. */
+  private executionPosition(input: BoundaryInput, pending: PendingBatch): Record<string, unknown> {
+    return {
+      trigger: 'host',
+      boundary: 'tool_batch',
+      agentId: String(input.agent.id),
+      sessionId: String(input.agent.session.id),
+      turn: input.turn,
+      step: input.step,
+      ...input.callId === undefined ? {} : { callId: input.callId },
+      pendingOperation: {
+        complete: pending.complete,
+        calls: pending.calls.map(call => ({
+          callId: call.callId,
+          tool: call.tool,
+          paths: call.paths,
+          argumentsBytes: call.argumentsBytes,
+          argumentsDigest: call.argumentsDigest,
+          truncated: call.truncated,
+        })),
+      },
+    }
+  }
+
+  /** Audit fields for the current decision and segment budgets. */
+  private executionBudget(run: ExecutionRun): Record<string, unknown> {
+    const execution = this.config.execution
+    return {
+      decisions: run.decisions,
+      ...execution === undefined ? {} : { maxDecisionsPerTask: execution.maxDecisionsPerTask },
+    }
+  }
+
+  /** Real parent selection recorded only in the host execution audit. */
+  private parentIdentity(agent: Agent): Readonly<Record<string, unknown>> {
+    const selection = agent.model.current()
+    if (selection === undefined) return {}
+    return {
+      provider: selection.provider,
+      model: selection.model,
+      ...selection.reasoningEffort === undefined ? {} : { effort: String(selection.reasoningEffort) },
+    }
+  }
+
+  /**
+   * Known executor identities that free text must not carry into the Decision
+   * state. Provider, model, and candidate ids are replaced; an effort value is
+   * never serialized as a field, and is not text-replaced because effort ids are
+   * ordinary words that also appear in unrelated prose.
+   */
+  private executionIdentities(agent: Agent): readonly string[] {
+    const identities = new Set<string>()
+    const add = (value: string | undefined): void => {
+      const token = value?.trim()
+      if (token !== undefined && token !== '') identities.add(token)
+    }
+    const selection = agent.model.current()
+    if (selection !== undefined) {
+      add(selection.provider)
+      add(selection.model)
+    }
+    for (const candidate of [...this.config.candidates, ...(this.config.delegation?.candidates ?? [])]) {
+      add(candidate.id)
+      add(`delegate:${candidate.id}`)
+      add(candidate.provider)
+      add(candidate.model)
+    }
+    // Longest first, so one identity that contains another is replaced whole.
+    return [...identities].sort((left, right) => right.length - left.length)
+  }
+
+  /** Append one host execution audit line; auditing never changes execution. */
+  private executionAudit(record: Readonly<Record<string, unknown>>): void {
+    const path = this.config.execution?.auditPath
+    if (path === undefined) return
+    try {
+      appendFileSync(path, `${JSON.stringify({ time: Date.now(), ...record })}\n`)
+    } catch {
+      // Audit does not change execution.
     }
   }
 
@@ -1774,11 +2493,6 @@ function suggestionDiagnostics(
       : { check: suggestion.check, status: 'unavailable', reason: suggestion.reason })
 }
 
-/** Extract model-facing text from one message's content blocks. */
-function messageText(message: { readonly content: readonly ContentBlock[] }): string {
-  return message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-}
-
 /**
  * Whether any message carries an image occurrence the request would send as
  * image bytes. An offloaded image already travels as placeholder text on every
@@ -1789,25 +2503,6 @@ function messageText(message: { readonly content: readonly ContentBlock[] }): st
 function messagesNeedImage(messages: readonly { readonly content: readonly ContentBlock[] }[]): boolean {
   return messages.some(message =>
     message.content.some(block => block.type === 'image' && block.offloaded !== true))
-}
-
-/**
- * Read the task that owns the current step. A claimed user input for this step
- * wins; a tool-continuation step has none, so its turn's most recent accepted
- * user text is used. Injected user-role messages never count as the task.
- */
-function currentTask(session: Session, messages: readonly UserMessage[]): string {
-  for (const message of messages) {
-    if (message.source.kind !== 'user') continue
-    const text = messageText(message)
-    if (text !== '') return text
-  }
-  for (const message of session.deriveMessages().reverse()) {
-    if (message.role !== 'user' || message.source.kind !== 'user') continue
-    const text = messageText(message)
-    if (text !== '') return text
-  }
-  return ''
 }
 
 /** UTF-8 byte length of one string. */
@@ -1964,26 +2659,89 @@ function buildQuestions(
   // Delegation judges the intent declared in the current state, so it needs
   // the evidence state that carries `progress.lastAssistantClaim`.
   if (delegationOptions.length > 0 && config.evidence) {
-    const criteria: Record<string, string> = {
-      [CONTINUE_PARENT]: 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
-        + 'or cannot be verified and delivered as one bounded work segment.',
-    }
-    for (const option of delegationOptions) {
-      criteria[option.optionKey] = `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
-        + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
-        + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
-        + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
-    }
-    questions[HANDOFF_QUESTION] = {
-      type: 'choice',
-      instructions: 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
-        + 'The candidate receives that statement and repository access, not the parent conversation. '
-        + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
-        + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.',
-      criteria,
-    } satisfies NativeChoiceQuestion
+    questions[HANDOFF_QUESTION] = handoffQuestion(delegationOptions)
   }
   return questions
+}
+
+/**
+ * Build the native handoff question for the candidates one step may use.
+ * The explicit segment tool reuses the same choices, but states its own
+ * evidence rule: that declaration has not been started, so the loop's
+ * "the statement preceded the observed tool results" warning does not apply.
+ * @param delegationOptions - candidates the host is willing to start.
+ * @param source - whether the segment arrives from the loop offer or the tool.
+ * @returns the Choice question submitted under `handoff`.
+ */
+function handoffQuestion(
+  delegationOptions: readonly DelegationOption[],
+  source: 'loop' | 'request' = 'loop',
+): NativeChoiceQuestion {
+  const criteria: Record<string, string> = {
+    [CONTINUE_PARENT]: 'Keep the parent Agent on that intent; it is unclear, needs parent-only context, '
+      + 'or cannot be verified and delivered as one bounded work segment.',
+  }
+  for (const option of delegationOptions) {
+    criteria[option.optionKey] = `Suspend the parent request and let ${option.candidate.provider}/${option.candidate.model} execute exactly the declared intent segment in the shared repository, `
+      + 'only when the intent is clear, its inputs are present, its acceptance command is explicit, and the result can be verified before the parent resumes.'
+      + (option.candidate.effort === undefined ? '' : ` Reasoning effort: ${option.candidate.effort}.`)
+      + (option.candidate.description === undefined ? '' : ` ${option.candidate.description}`)
+  }
+  const instructions = source === 'request'
+    ? 'Can one listed candidate execute the declared segment while the parent waits? '
+      + 'The candidate receives that package and repository access, not the parent conversation. '
+      + 'The parent declared this segment and called the host before starting it, so it is not complete yet. '
+      + 'The host keeps a scoped change even when the segment stops early or the check still fails, and returns it to the parent for review; '
+      + 'it rolls back only a change outside the declared paths or a run with an unsettled tool call. '
+      + 'Choose continue only when the segment needs the parent conversation, cannot be verified by its acceptance command, or is not a bounded piece of work.'
+    : 'Can one listed candidate execute the next-work intent declared in progress.lastAssistantClaim as a bounded segment while the parent request is suspended? '
+      + 'The candidate receives that statement and repository access, not the parent conversation. '
+      + 'The statement preceded the observed tool results; choose continue if the segment is already complete or its remaining scope is unclear. '
+      + 'Judge only that segment, and require a clear scope, complete inputs, and a concrete acceptance command.'
+  return { type: 'choice', instructions, criteria }
+}
+
+/**
+ * Compose the canonical work-intent line for one explicit segment request, in
+ * the exact form the host's parser accepts.
+ * @param request - the model-supplied segment fields.
+ * @returns one line the parser maps back to its intent and acceptance.
+ */
+function segmentIntentLine(request: DecisionSegmentRequest): string {
+  return `Work intent: goal ${oneLine(request.goal)}; scope ${oneLine(request.scope)}; `
+    + `facts ${oneLine(request.facts)}; direction ${oneLine(request.direction)}; `
+    + `stop ${oneLine(request.stopIf)}; acceptance ${oneLine(request.acceptance)}`
+}
+
+/**
+ * Collapse one package field to a single line.
+ *
+ * The intent line is a one-line form, so a newline inside `facts` or `direction`
+ * would hide the trailing acceptance field and make an otherwise valid package
+ * fail validation.
+ * @param value - model-supplied field text.
+ * @returns the same text with runs of whitespace collapsed.
+ */
+function oneLine(value: string): string {
+  return value.replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Bounded whitelisted facts for the newest tool outcomes, in the same shape the
+ * loop state carries. An explicit segment request includes them so the Decision
+ * can judge whether the segment's inputs are already observed.
+ * @param signals - the calling Session's tracked facts.
+ * @returns at most six outcome records, newest last.
+ */
+function recentToolFacts(signals: SessionSignals): readonly Readonly<Record<string, unknown>>[] {
+  return signals.batches.flatMap(batch => batch.outcomes).slice(-6).map(outcome => ({
+    tool: outcome.tool,
+    status: outcome.ok ? 'ok' : 'error',
+    ...outcome.errorCode === undefined ? {} : { errorCode: outcome.errorCode },
+    ...outcome.commandClass === undefined ? {} : { commandClass: outcome.commandClass },
+    ...outcome.path === undefined ? {} : { path: outcome.path },
+    ...outcome.tests === undefined ? {} : { tests: outcome.tests },
+  }))
 }
 
 /** Build an outcome that performs no native call. */

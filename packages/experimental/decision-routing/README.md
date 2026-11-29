@@ -14,6 +14,7 @@ The plugin asks Alibaba `decision-model-preview` for a native System One decisio
 ## Table of Contents
 
 - [Use this package](#use-this-package)
+- [Execution labels](#execution-labels)
 - [Work intent declaration](#work-intent-declaration)
 - [Understand the implementation](#understand-the-implementation)
 - [Further Exploration](#further-exploration)
@@ -64,6 +65,19 @@ Mount the function plugin on the same Loader context as the `llm` service and, f
       offerAfterToolBatches: 1
       timeoutMs: 300000
       acceptanceTimeoutMs: 120000
+      maxRequests: 24
+      maxTokens: 600000
+      maxRequestsPerTask: 60
+      maxTokensPerTask: 1200000
+      wrapUp:
+        reserveRequests: 1
+        reserveTokens: 60000
+        reserveMs: 60000
+      handoff:
+        maxChars: 16000
+        perToolChars: 1500
+        maxTools: 12
+        perAnswerChars: 2000
       candidates:
         - id: small
           provider: deepseek-official
@@ -72,6 +86,60 @@ Mount the function plugin on the same Loader context as the `llm` service and, f
     maxStateBytes: 4096
     maxToolSummaryBytes: 512
 ```
+
+### Execution labels
+
+Host execution routing asks the Decision which executor should carry out the parent's next segment of work. By default it asks before the next parent model request (`trigger: pre_generation`), so the work has not been generated; the legacy `trigger: tool_batch` asks before an already generated tool batch dispatches. It replaces the identity-bearing judgments above, so the two cannot be enabled together:
+
+```yaml
+execution:
+  mode: apply            # off (default) | shadow | apply
+  trigger: pre_generation # pre_generation (default) | tool_batch
+  maxDecisionsPerTask: 2 # required whenever the mode is not off
+  cooldownSteps: 0
+  labels:                # natural-language criteria for the two labels
+    strong: Suited to complex reasoning, cross-module design, and uncertain work; the higher-cost executor.
+    cheap: The lower-cost executor; suited to work with a clear goal, sufficient context, and a bounded scope.
+  auditPath: .artifacts/decision-routing/execution.jsonl
+```
+
+The surrounding policy must set `enabled: true`, a global `mode` other than `off`, `stages.taskStart: false`, `stages.agentLoop: false`, `effortSelection: off`, `modelSwitch: off`, exactly one `delegation` candidate, `maxStateBytes`, and `maxToolSummaryBytes`. Load fails instead of silently skipping a configured stage, and the parent's `request_delegation` tool is not mounted, so one piece of work is never routed twice.
+
+Exactly one trigger listener is mounted. With `pre_generation` the host asks from its `agent/pre-step` listener, after the previous tool batch settled and before the step's tools, prompt, and request are fixed: nothing the parent would generate for that step exists yet, so a `cheap` answer runs the executor on the current task state and then hands back one settlement as the step's own message. With `tool_batch` the host asks from `tools/pre-execute`, after the parent's `tool/call` is durable and before any tool of the judged batch can dispatch. The two boundaries never both ask about the same step.
+
+The host never decides whether the work is worth delegating. The state carries only what the Decision needs to judge that itself: the label of the executor running at the boundary, the reasoning text of the latest completed parent response, and the metadata of the most recently settled tool batch beside any calls that are genuinely waiting to run. At a generation boundary the waiting list is empty. An empty reasoning, a tool that names no path, an unknown tool, and a read-only call are facts, not trigger rules.
+
+- `strong` keeps the step: the parent generates and runs its own work unchanged.
+- `cheap` suspends the parent and runs the configured executor on the current task state in the shared workspace. At a generation boundary no parent request is sent for that step; the executor's settlement is the step's only new input and the parent resumes in the same Agent and Session. At a tool boundary no call of the batch is dispatched and the settlement answers every call, so no success is fabricated.
+- The executor does not restart the investigation. Its package carries a deterministic handoff built from the parent Session: the original task and host constraints, the parent's own latest reasoning and assistant text, the executed context of this task run, and the answers earlier segments delivered. See [Execution context handoff](#execution-context-handoff).
+- The executor's limits already include its final report. Reaching the work allowance ends the work phase after the current tool batch settles, hides every tool, and asks the child once for a bounded report from its own history. See [Budget wrap-up](#budget-wrap-up).
+- Only objective execution constraints suppress a judgment: a disabled or absent route, a delegated child Session, the configured per-run decision budget, the configured cooldown, a duplicate delivery at a boundary that already judged it, a spent segment budget, and a task-run ledger that can no longer fund one work request beside the report reserve. A spent budget is a resource limit, not a `strong` answer: the host records it separately and does not ask a question whose answer it could not carry out. Identical evidence at a later step is a new boundary and is judged again.
+- Every failure, timeout, malformed answer, unknown label, or unavailable cheap execution keeps the parent on its own work, and the record distinguishes that fault from a valid `strong` answer. A `cheap` answer that cannot be executed keeps its label in the record instead of being rewritten as `strong`.
+
+The Decision never receives a provider, model, effort, or credential. Its state carries exactly `current_executor` (`strong` or `cheap`), `recent_reasoning` (the latest completed response's own reasoning text, `null` when it stated none, deterministically truncated at both ends with one marker that states how many characters it shows), and `tools.recent` / `tools.pending`. Each tool entry carries only the tool name, its declared path (`path` for one, `paths` for several, absent when none), its structured subcommand when the tool declared one, and its status (`completed`, `failed`, or `pending`). Arguments, patches, file bodies, shell scripts, command text, call ids, digests, results, task packages, objectives, scopes, acceptance entries, budgets, and host judgments are never serialized. The fixed question is separate from the dynamic state and asks which executor should carry out the next segment of work at the lower total cost at held quality; it prefers neither label and states that nothing was measured. A known provider, model, or candidate identifier inside the reasoning or a path is replaced with `[executor]`; the mapping from label to real executor stays in the host audit. Two independent records share one `decisionId`: the native audit holds the anonymized request, the native answer, and the mapped label, and the execution audit holds the boundary, the state digest, the action, the fault, the real parent and executor identities, the child Session, the settlement kind and stop, the delivered answer size and source, the settled tool facts, the acceptance result, the handoff statistics, and the split work/report usage.
+
+### Execution context handoff
+
+The Decision state stays minimal; the executor's input does not. Before a cheap segment starts, the host builds one bounded handoff from what it already recorded, without calling any model for a summary:
+
+- the original task and host constraints, the parent's latest completed reasoning, and its latest assistant text;
+- the parent's settled tool results from this task run, newest first, paired with the call's tool name, repository-relative path, and declared line range or bounded command;
+- the answers earlier cheap segments delivered, including each segment's settlement kind, stop class, and changed files;
+- the paths already changed in the workspace.
+
+Selection is deterministic and bounded by `handoff.maxChars`: an identical (tool, target, text) result keeps only its newest occurrence, one target contributes at most two reads, at most `maxTools` results are carried, every body over `perToolChars` is shortened at both ends with a marker that states the original and shown sizes, and the header states how many results were omitted. Earlier answers are bounded by `perAnswerChars` and only the two newest are carried. Each entry keeps its tool name and target, so a value is never presented as the parent's own message or as a conclusion the host inferred. The exact text and its statistics are written to `context.md` and `context.json` in the segment artifact, and the settlement reports the delivered size, entry counts, and whether anything was truncated.
+
+A read-only earlier segment therefore contributes its delivered answer to the next segment, and the parent's own reads, searches, and command output are carried as content rather than as a list of file names. Nothing is copied from another provider's replay state, signatures, or native response structures: the handoff is plain text built from the Session's own records.
+
+### Budget wrap-up
+
+The configured limits are split, never extended. `wrapUp.reserveRequests` (default 1) is part of `maxRequests` and `maxRequestsPerTask`; `reserveTokens` and `reserveMs` are part of the token and wall-clock limits. A segment therefore has at most `maxRequests - reserveRequests` work requests, and the host refuses to start a segment whose remaining task-run budget cannot fund one work request beside the reserve.
+
+When the work allowance is reached — after the current step's tool batch settled, never while a call is in flight — the host ends the work phase, hides every tool the child can currently see, and injects one report request into the child's next step. The request states the real remaining requests, tokens, and seconds, asks only for verified facts (paths, symbols, line positions), the changes made, the checks run and their results, what remains undone, and the recommended next step, and says the tools are gone. The report is the activation's final answer; a completed report is delivered as `answerSource: 'wrap-up'`, while a run that stopped without answering the request keeps its earlier text as `answerSource: 'last-message'`.
+
+A user cancellation, an aborted turn, or a hard host deadline is never extended to obtain a report: the host stops the child and settles the facts it has. When no final answer arrived, the settlement labels the last assistant text as the last visible text with no final conclusion, and an empty answer no longer claims the investigation was delivered. Work, report, and total usage are recorded separately; an in-flight response can still overshoot a token limit, and the record states the overshoot rather than presenting the limit as a hard guarantee.
+
+`delegation.continuation: shared_workspace` selects the alternative settlement; `legacy` (the default) keeps the reserved report above. The alternative reserves no report request, hides no tool, requires no acceptance command, classifies no outcome, and restores no file: the executor stops at its request, token, or wall-clock limit (or on its own), the host disposes it and confirms it is quiescent, and the parent receives the stop, the changed paths with a measured diff and an exported patch, the executor's bounded tool calls with their results, its answer when it left one, and whether the child was quiesced. That handoff also carries the parent's own conversation — the task, follow-up user messages, and assistant text — bounded by `handoff.maxConversation` and `handoff.perConversationChars`. The mode runs only at the pre-generation boundary, and a configured `wrapUp` or the `tool_batch` trigger fails at load.
 
 ### Work intent declaration
 
@@ -88,9 +156,9 @@ This is a soft constraint. The host neither verifies that the statement is true 
 ### Delegation rules
 
 - A handoff judgment classifies only the next-work intent in `progress.lastAssistantClaim`, not the whole task. It requires `evidence: true`; the Decision sees the intent and candidate models, while the host requires a concrete acceptance command in the declaration before offering a handoff.
-- `mode` gates execution: `shadow` records a suggestion, while `apply` re-confirms the parent selection before starting the selected candidate. `maxPerTask` bounds executions per task run and omitted means no cap, `offerAfterToolBatches` sets the minimum completed batches, `timeoutMs` bounds child execution, and `acceptanceTimeoutMs` bounds host verification.
+- `mode` gates execution: `shadow` records a suggestion, while `apply` runs the selected candidate. `maxPerTask` bounds executions per task run and omitted means no cap, `offerAfterToolBatches` sets the minimum completed batches, `timeoutMs` bounds child execution, `maxRequests` / `maxTokens` bound one segment, `maxRequestsPerTask` / `maxTokensPerTask` bound every segment of one task run, `wrapUp` reserves the final report inside those limits, `handoff` bounds the execution context passed to the child, and `acceptanceTimeoutMs` bounds host verification. Every provider request counts against the request limit, including a failed or aborted attempt, whose reported usage is read from its settlement stream.
 - The parent request remains suspended until the candidate finishes, the host computes the changed-file set, and the acceptance command passes or fails. The child works directly in the parent's workspace and receives only the intent, repository path, already changed paths, and acceptance command; it receives no parent history.
-- A passing acceptance keeps the changes. A failed, errored, cancelled, or timed-out execution rolls back only files changed during this segment and returns one developer message with the file list, acceptance output, and takeover instruction. The parent then completes the segment itself. The message warns that earlier reads of changed files are stale.
+- An Agent Loop handoff keeps the changes only when acceptance passes. A failed, errored, cancelled, or timed-out loop execution rolls back only files changed during this segment and returns one developer message with the file list, acceptance output, and takeover instruction. The explicit `request_delegation` tool and the host execution trigger settle what the workspace contains as separate facts: the executor's stop (`completed`, `budget`, `timeout`, `cancelled`, or `error` plus the exact reason), its file changes, its delivered answer and answer source, its settled tool calls with their targets, the work/report usage split, and the acceptance result. `verified` keeps a scoped change that passed acceptance, `partial_unverified` keeps a scoped change that stopped early or failed its check so the parent can read the actual diff and repair it, `read_only_completed` reports a run that produced a real conclusion — including a reserved wrap-up report after a budget cut — and delivers it, `no_change` reports a run that left no file change and produced no final conclusion, and `unsafe_or_unknown` (an out-of-scope file or an unsettled tool call) is archived and rolled back. No file change alone never means "no progress", and a self-report never counts as verification. Request and token budgets stop the child after its response, and one settlement record carries the stop, the delivered answer and its source, the tool evidence, the files, the check result, the handoff statistics, the failure type, and the artifact path. The parent then resumes from that delivery; the artifact tree is an audit attachment, not required reading, and a message about changed files warns that earlier reads are stale.
 - The child is caller-owned and private to the host. It is omitted from `list_agents`; `send_message` and ancestor interruption reject its Session id. The parent receives no start notice, handle, or child identity, and only sees the single completion message when its request resumes.
 - Delegated child Sessions are marked `origin: 'subagent'` and this plugin performs no routing inside them, so delegation depth is one and cannot recurse. A handoff takes priority over an in-place switch for that step; the parent keeps its own model.
 - `auditPath` records the Decision id, run id, candidate, duration, changed paths, and verification result without exposing a child handle. The native `decision.auditPath` record carries `mapped.intent` beside the raw `intent` answer.
@@ -104,6 +172,7 @@ This is a soft constraint. The host neither verifies that the statement is true 
 - `maxStateBytes` is required when routing is enabled and bounds the complete native `state` value. The task text is truncated to fit; the other state facts must fit as declared.
 - `maxToolSummaryBytes` is required when `stages.agentLoop` is enabled and must be smaller than `maxStateBytes`. It bounds the recent tool-result summary carried in the loop `state`; the newest results are kept.
 - `candidates` is the complete allowlist. A candidate is submitted only when its provider route is registered, the provider's advertised model catalog lists its exact `provider`/`model`, its declared input modalities accept `text`, and its configured `effort`, when present, is one the target model declares. Exact-route metadata alone is not evidence of existence: an adapter may answer an unknown id with generic metadata. A candidate outside the list, or one that fails these checks, is never offered.
+- `delegation.continuation` selects the settlement: `legacy` (default) reserves a final report and classifies the result; `shared_workspace` reserves nothing and hands the workspace back as recorded facts. The shared mode requires the pre-generation trigger and rejects a configured `wrapUp` at load.
 - `effortSelection` and `modelSwitch` default to `shadow` and independently gate their judgment. `off` omits that native question. The global `mode` must also be `apply` for either feature to change the selection.
 - `modelSwitchLimits` bounds automatic loop route switches. `maxPerTask` (default 1) is the switch budget for one task run, and a zero budget blocks the first attempt; a switch counts only once its step opens, so a rejected, emptied, or cancelled step never spends budget or starts the cooldown. `cooldownSteps` (default 0) is the number of completed steps that must pass after a counted switch. `reserveTokens` (default 2048) is the system-prompt and output budget added to the target-route estimate when the target window is checked. `oneStep` (default false) makes a candidate selection apply to one step: the next step is reasoned and reported from the Session's first non-candidate baseline, and re-selecting the same candidate while the step already runs on it continues the same episode without spending quota. `escalateOnFailure` (default true, ignored unless `oneStep`) takes a candidate step whose tool batch produced a failed call or a failing test back to that baseline without a native call, recorded as `abstained` with `auto_escalated`.
 - `routeFitThreshold`, when configured, adds the companion Noul question and treats probabilities below the threshold as an abstention. Omitting it omits the question; the threshold remains an explicit policy decision rather than an interface fact.
@@ -127,11 +196,16 @@ The plugin always submits the native `model`, `state`, and `questions` fields an
 | `handoff` selects `continue` | Abstain; the parent keeps the declared segment |
 | `handoff` selects a submitted `delegate:<candidate>` option | Suspend the parent and execute the declared segment in the shared workspace when both modes are `apply` and the child runtime is available |
 | `handoff` names an option the host no longer offers | Unavailable; record the reason and keep the parent on its own work |
+| `execution` selects `strong` | Keep the work with the parent: it generates and runs the next step normally, or executes the pending batch at a tool boundary |
+| `execution` selects `cheap` | Suspend the parent and run the configured executor on the current task state; at a generation boundary no parent request is sent for that step, and one host settlement becomes the step's only new input |
+| `execution` names a label the host did not submit, or the answer is missing or malformed | Fault fallback; the parent keeps its work. The record distinguishes this from a valid `strong` answer |
 | Missing answer, wrong type, unsubmitted choice, extra or unknown candidate | That judgment is unavailable and is not applied |
 | HTTP error, timeout, missing credential, oversized fixed state | Unavailable; keep the baseline |
 | External cancellation | Reject the task-start flow; no Agent and no first main-model request |
 
 A route switch discards an effort answer that described the previous route. The target uses its own configured effort or the adapter default; the baseline effort is never carried across.
+
+The `execution` judgment answers one question over exactly two criteria, `strong` and `cheap`. The native choice is the only accepted answer: the host reads no probability, applies no threshold, and never overrides the answer with one. The question asks which executor is expected to hold quality at lower total cost under the supplied evidence, names the complexity, context, handoff, verification, and redo costs to weigh, states that a null or unknown field is a fact the host could not observe, and states that neither executor was measured.
 
 During the Agent Loop, the same answer mapping applies with two differences: an effort is applied only to the step's current provider and model, and only when both the global mode and `effortSelection` are `apply` and the chosen effort is one that model declares. A `route` answer applies only when both the global mode and `modelSwitch` are `apply`, the suggestion names a submitted same-provider candidate, and every switch check below passes. A blocked or cross-provider suggestion remains a diagnostic suggestion or an unavailable reason in the telemetry record. The loop record also carries its `step` and a structured `diagnostics` list: each enabled judgment contributes a suggested option id, an abstention, or a rejection reason such as `unknown_candidate`. A blocked route records its reason (`cross_provider_shadow`, `modality_unknown`, `modality_incompatible`, `input_modality_incompatible`, `context_unknown`, `context_insufficient`, `tools_incompatible`, `tools_incomplete`, `switch_quota_exhausted`, `switch_cooldown`, `timeout`, or `target_prepare_failed`) on the route diagnostic. This keeps an applied effort and a simultaneous route suggestion separately queryable without persisting the raw native answer.
 
@@ -175,15 +249,19 @@ The plugin is a function plugin that creates one `DecisionRoutingService`. Routi
 | [`src/config.ts`](src/config.ts) | Schemastery config, cross-field validation, explicit resource budgets |
 | [`src/alibaba.ts`](src/alibaba.ts) | Native request types, response schemas, HTTP deadline handling, state bounding |
 | [`src/catalog.ts`](src/catalog.ts) | Exact-route capability lookup and candidate filtering |
-| [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions |
+| [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions, host execution routing at both triggers |
+| [`src/execution.ts`](src/execution.ts) | Execution labels, the three-part Decision state, identity anonymization and redaction, the fixed two-label question, answer mapping, the cheap package, and the state digest |
+| [`src/handoff.ts`](src/handoff.ts) | Deterministic, bounded execution-context handoff from the parent Session and earlier cheap answers |
+| [`src/pre-step.ts`](src/pre-step.ts) | The `agent/pre-step` listener that asks before the parent's next request and hands one settlement to the resumed step |
+| [`src/auto.ts`](src/auto.ts) | The optional legacy `tools/pre-execute` listener that turns one parent response into one judged batch, and the handoff denial |
 | [`src/prompt.ts`](src/prompt.ts) | Parent-only work-intent system-prompt section and its allocated order |
-| [`tests/`](tests/) | Native decoding, routing policy, headless unit integration, real Loader composition |
+| [`tests/`](tests/) | Native decoding, routing policy, headless unit integration, real Loader composition, real Agent Loop execution routing |
 
 The client combines the caller's lifecycle signal with one plugin-owned deadline whose timer is deliberately referenced. That timer keeps a headless process alive while capability lookups, the native request, and its response body share the configured budget, and it is cleared on success, fallback, failure, and cancellation. Baseline and candidate capability lookups and provider listings are raced against that signal, so an adapter that ignores it cannot stall the decision; an abandoned lookup that settles later cannot change the returned outcome or surface an unhandled rejection. External cancellation is checked before the deadline, so a host cancellation is never reported as a timeout. HTTP failures retain the status, service code, message, and request id where the service supplied them; the request body and credential are never copied into an error.
 
 The service maps answers per judgment. `route_fit` is a companion gate, not an independent judgment: an unusable Noul answer makes the route judgment unavailable, while an unusable effort answer does not discard a route answer. `intent` is a separate observation: a usable answer becomes `clear` or `unclear` on the outcome and in the native audit's `mapped` record, while a missing, malformed, or unsubmitted answer becomes `unavailable` and the record uses `intent_unavailable` when no other check supplies a rejection code; it never becomes a suggestion or an applied action. Mode policy is applied after mapping: the global mode and the feature mode must both be `apply`, and a route switch suppresses the baseline effort answer.
 
-`boundedState` truncates only the task text until the serialized state fits `maxStateBytes`; it returns no state when the fixed facts alone exceed the budget, and the outcome becomes a fallback without a native call. `DecisionTelemetryRecord`s are built by the service but appended only after the owning Session exists; the headless runner owns that append through `recordTaskStart()` and `recordDecisionTelemetry()`. The service retains the outcome in a private `WeakMap` keyed by Agent, and `claimTaskStart()` deletes it so the first loop step consumes it once.
+`boundedState` truncates only the task text until the serialized state fits `maxStateBytes`; for the task-start and loop states it returns no state when the fixed facts alone exceed the budget, and the outcome becomes a fallback without a native call. The execution state has its own builder: it bounds the reasoning text first and only then reduces per-entry path detail, so an execution judgment is never cancelled for size. `DecisionTelemetryRecord`s are built by the service but appended only after the owning Session exists; the headless runner owns that append through `recordTaskStart()` and `recordDecisionTelemetry()`. The service retains the outcome in a private `WeakMap` keyed by Agent, and `claimTaskStart()` deletes it so the first loop step consumes it once.
 
 Loop records are staged until the step's outcome is known. The service observes `step/start` and `turn/end`, and appends the staged `decision/telemetry` record on the next microtask because Session events publish synchronously. A rejected or emptied step records an unavailable result; a committed step keeps the computed applied, shadow, abstained, or unavailable outcome. The service never appends during the Session publication that triggered it.
 
@@ -230,19 +308,33 @@ No added prompt or output tokens from routing itself. A switched route or effort
 
 A switched model or effort may miss the previous route's cache; the Session log and prompt prefix are unchanged. A shadow decision changes neither.
 
+### Execution-label decision
+
+#### What the model sees
+
+The Decision reads three facts and one fixed question. The facts are the running executor label (`strong` or `cheap`), the reasoning text of the latest completed parent response (`null` when that response stated none, cut deterministically at both ends with one marker that states how many characters it shows), and the tool metadata: the most recently settled batch and any calls genuinely waiting to run (empty at a generation boundary), each entry carrying only its tool name, declared path (`path` for one, `paths` for several, absent when none), declared structured subcommand, and status. Arguments, patches, file bodies, shell scripts, command text, call ids, digests, results, task packages, objectives, scopes, acceptance entries, and budgets never enter the state. The question is separate and fixed: it asks which executor should carry out the next segment of work at the lower total cost at held quality, names the handoff, verification, and rework it must weigh, treats a missing field as information the request does not have, prefers neither label, and states that nothing was measured. Every known provider, model, and candidate identifier inside the reasoning or a path is replaced with `[executor]`, and no selection, credential, endpoint, host configuration object, or raw routing log is serialized. An identity that is itself ordinary prose is the limit of this replacement, not a claim that wording cannot reveal capability. The parent model sees no routing rule in this mode: the automatic trigger adds no system-prompt section and no tool. At a generation boundary its only new model-visible input is the settlement handed to the resumed step; at a tool boundary it is the settlement returned as each call's result.
+
+#### Token effect
+
+One native call per judged segment, bounded by `execution.maxDecisionsPerTask`; the native service reports only `usage.input_tokens`. A `cheap` segment bills its own child Session and is not part of the parent's context.
+
+#### KV Cache effect
+
+None on the parent prefix from the judgment itself. A `cheap` settlement changes what the following request carries, so that request diverges there: at a generation boundary the settlement is one added user message claimed for the step, and at a tool boundary it replaces the pending calls' results.
+
 ### Delegated child request
 
 #### What the model sees
 
-The child receives only the declared intent, repository path, already changed paths, and acceptance command. It does not see the parent's task text, history, tool results, plan, or parent-only work-intent rule. The parent receives no child identity or progress notice.
+The child receives the bounded execution context described above: the task and host constraints, the parent's latest reasoning and assistant text, selected settled tool results with their targets, earlier cheap answers, and the changed paths. It does not see the parent's hidden system prompt, another provider's replay state, or the parent-only work-intent rule. The loop-offer handoff keeps its narrower package (intent, repository path, changed paths, acceptance command). The parent receives no child identity or progress notice.
 
 #### Token effect
 
-The child pays for its own Session. Its tokens are billed under the candidate model and are not part of the parent's context. A completion notice appends the child's final answer to the parent.
+The child pays for its own Session, including the handoff text bounded by `delegation.handoff.maxChars` and the reserved report request. Its tokens are billed under the candidate model and are not part of the parent's context. A completion notice appends the child's delivered answer to the parent.
 
 #### KV Cache effect
 
-The child starts with no parent prefix, so it cannot reuse the parent's cache. The parent's prefix gains one completion result message.
+The child starts with no parent prefix, so it cannot reuse the parent's cache. The parent's prefix gains one settlement message.
 
 ## Known Limitations and Deferred Work
 
@@ -261,7 +353,17 @@ The child starts with no parent prefix, so it cannot reuse the parent's cache. T
 - **Candidate context and tool compatibility are not fully checked at task start.** The catalog checks advertised provider/model membership, declared text modalities, and the configured target effort. Tools and prompt assembly are resolved after the selection, so a route that later fails those checks remains a task-start risk; cross-provider switching therefore stays a later evaluation item.
 - **The complete native answer is not persisted.** Only the outcome, rejection code, usage status, timing, Agent Loop step, and structured per-check diagnostics (option id, status, or reason) reach the Session. Raw answers, tool arguments, and tool output bodies are deliberately excluded.
 - **Endpoint composition is operator-owned.** The plugin requires the complete workspace-scoped URL and does not infer a region or workspace from a key.
-- **Tool evidence is bounded metadata.** The native state includes at most six recent observed tool outcomes within `maxToolSummaryBytes`; output text is excluded. Missing command categories or test counts mean they were not recognized, not that no command or test ran.
+- **Tool evidence is metadata only.** The execution state carries the running label, the producing response's reasoning, and per-call name, path, operation, and status; observed outcomes, their text, and the task itself stay in the host audit and the executor's package. A recorded status describes what the host observed, not what the work achieved.
+- **The handoff is selected, not summarized.** The host copies and bounds existing Session facts; it never asks a model for a package, conclusion, or subtask. A consequence is that the selection can include a result the segment did not need and can omit one it did: only the newest entries that fit `handoff.maxChars` are carried, the omitted count is stated, and the executor is told the text may be incomplete. It is not a substitute for the executor's own reading when a check depends on exact current content.
+- **The report request is a real model request.** `wrapUp.reserveRequests` is taken out of the segment's own `maxRequests`, so a normal segment has one fewer work request than the configured total. The report also bills tokens and wall clock. The reserve is not free capacity, and a model that ignores the instruction to stop spends the reserve without producing a conclusion.
+- **The tools are hidden by a scope restriction, not by the request schema alone.** The host denies the child every globally registered tool for the report step, so a later `read`, `edit`, or background job cannot start. A tool registered in the child's own scope would remain visible to that child; shipped compositions do not do this.
+- **Work is never extended for a report.** A cancellation, an aborted turn, or the hard deadline settles immediately. The report reserve is only available while the run is still healthy.
+- **The automatic trigger judges once per boundary.** With the default `pre_generation` trigger the host asks from `agent/pre-step` once per Agent Loop step, before that step's tools, prompt, and request are fixed, so it judges work the parent has not generated yet. With the legacy `tool_batch` trigger it asks when a parent response's declared batch first dispatches, and that one judgment covers the whole batch the response declared. A nested dispatch and a delegated child Session keep their own call/result pairing and are never routed.
+- **An automatic segment has no acceptance unless the parent stated one.** The host reuses an acceptance command only when the parent's own visible text declared one. Otherwise the settlement can be at most `partial_unverified`, because the host can verify only that changes stayed inside the allowed paths and that every tool call settled.
+- **Oversized pending arguments never enter the Decision state.** Arguments stay in the host: the cheap package carries a deterministic head-and-tail excerpt that states how many bytes it omitted, the complete byte length, and a digest of the complete arguments. The state itself carries only name, path, operation, and status, so a large body cannot crowd out the metadata. The cheap package labels a truncated operation as an excerpt and tells the executor to read the target before writing, so an excerpt is never presented as a complete patch or command.
+- **A batch that names no repository path keeps the whole repository in scope.** The host does not invent a narrower scope for the executor, and the settlement still refuses paths outside the repository root.
+- **Anonymization is structural and textual, not stylistic.** Provider, model, and candidate identifiers are replaced in every state string, and no selection field is serialized. A bare effort value such as `high` is left in prose because it is an ordinary word, and wording, style, or capability clues in the evidence remain a signal the host does not remove.
+- **The automatic trigger is not yet measured.** These tests use scripted models and the real Agent Loop only; no token, cost, latency, or quality saving is established for this mode.
 
 <a id="dev-note"></a>
 ### Dev Note
