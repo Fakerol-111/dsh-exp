@@ -2079,7 +2079,7 @@ describe('tool-call recovery', () => {
     const events = agent.session.snapshotEvents()
     const attempt = events.find(event => event.type === 'assistant/attempt')
     const attemptChunks: readonly unknown[] = attempt?.type === 'assistant/attempt'
-      ? attempt.data.stream.map((member): unknown => member.chunk)
+      ? expandAssistantStream(attempt.data.stream).map((member): unknown => member.chunk)
       : []
     expect(attemptChunks).toContainEqual({ type: 'usage', usage: { inputTokens: 7, outputTokens: 3 } })
     const settled = events.filter(event => event.type === 'assistant/message')

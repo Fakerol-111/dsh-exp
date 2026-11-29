@@ -1,5 +1,5 @@
 import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm/assistant-stream'
-import { MODEL_REQUEST_RECOVERY_SOURCE } from '@deepseek-ai/dsh-llm'
+import { MODEL_REQUEST_RECOVERY_SOURCE } from '@deepseek-ai/dsh-llm/message'
 import type { AssistantMessage, TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {} from '@deepseek-ai/dsh-llm-retry/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
