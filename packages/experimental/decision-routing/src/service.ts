@@ -64,6 +64,11 @@ import {
   type PendingBatchRequest,
 } from './execution.ts'
 import { SessionSignalTracker, type SessionSignals } from './signals.ts'
+import {
+  handoffSummaryTaskContext,
+  requestHandoffSummary,
+  type HandoffSummaryReport,
+} from './handoff-summary.ts'
 import type {
   DecisionAgentLoopInput,
   DecisionAgentLoopOutcome,
@@ -155,6 +160,12 @@ interface ExecutionRun {
   decisions: number
   /** Step of the newest judgment, used by the configured cooldown rule. */
   last: { readonly turn: number; readonly step: number } | undefined
+  /** Handoff-summary requests this run already made. */
+  summaryRequests: number
+  /** Tokens those requests reported; an unknown request adds nothing here. */
+  summaryTokens: number
+  /** Summary requests that reported no usage; unknown is never counted as zero. */
+  summaryUnknownUsage: number
 }
 
 /** One execution-label judgment per parent model response, shared by its calls. */
@@ -1020,6 +1031,60 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
+    let handoffSummaryReport: HandoffSummaryReport | undefined
+    let handoffSummaryDelivery: { text: string; task: string; followUps: readonly string[] } | undefined
+    if (delegation.handoffSummary.enabled) {
+      const taskContext = handoffSummaryTaskContext(session, input.messages ?? [], delegation.handoff)
+      const summary = await requestHandoffSummary({
+        llm: this.ctx.llm,
+        provider: option.candidate.provider,
+        model: option.candidate.model,
+        ...option.candidate.effort === undefined ? {} : { effort: option.candidate.effort },
+        input: { ...taskContext, state: built.state },
+        timeoutMs: delegation.handoffSummary.timeoutMs,
+        requestSignal: input.signal,
+      })
+      handoffSummaryReport = summary
+      run.summaryRequests += 1
+      if (summary.usageStatus === 'reported') run.summaryTokens += summary.tokens ?? 0
+      else run.summaryUnknownUsage += 1
+      this.executionAudit({
+        kind: 'execution/handoff-summary',
+        ...position,
+        stateDigest: stateFacts.stateDigest,
+        stateBytes: stateFacts.stateBytes,
+        decisionId,
+        label,
+        provider: option.candidate.provider,
+        model: option.candidate.model,
+        ...option.candidate.effort === undefined ? {} : { effort: option.candidate.effort },
+        startedAt: summary.startedAt,
+        durationMs: summary.durationMs,
+        input: summary.input,
+        ...summary.text === undefined ? {} : { output: summary.text },
+        usageStatus: summary.usageStatus,
+        ...summary.usage === undefined ? {} : { usage: summary.usage },
+        ...summary.tokens === undefined ? {} : { tokens: summary.tokens },
+        stopReason: summary.stopReason,
+        ...summary.failure === undefined ? {} : { failure: summary.failure },
+        taskSource: taskContext.source,
+        inputTaskChars: taskContext.task.length,
+        followUps: taskContext.followUps.length,
+      })
+      if (summary.failure !== undefined || summary.text === undefined) {
+        const reason = `handoff_summary_${summary.failure ?? 'empty_output'}`
+        this.executionAudit({
+          kind: 'execution/fallback', ...answered, label, reason, action: 'parent',
+          ...this.executionBudget(run),
+        })
+        return { status: 'fallback', reason, decisionId, label }
+      }
+      handoffSummaryDelivery = {
+        text: summary.text,
+        task: taskContext.task,
+        followUps: taskContext.followUps,
+      }
+    }
     const packageForChild = delegation.continuation === 'shared_workspace'
       ? continuationPackage({ step: input.step })
       : pending === undefined
@@ -1048,6 +1113,7 @@ export class DecisionRoutingService extends Service {
         artifactDir: delegation.artifactDir,
         origin: 'host',
         ...seed === undefined ? {} : { seed },
+        ...handoffSummaryDelivery === undefined ? {} : { handoffSummary: handoffSummaryDelivery },
       },
     )
     if (outcome.status !== 'completed') {
@@ -1072,9 +1138,13 @@ export class DecisionRoutingService extends Service {
         : `宿主在派发前接手了这一批 ${String(pending.calls.length)} 个工具调用（工具：${tools}；目标：`
           + `${scope === '' ? '未声明路径' : scope}）。这些调用本身都没有执行。`
     const message = [handoff, outcome.notice ?? ''].filter(line => line !== '').join('\n')
+    const summaryUnknown = handoffSummaryReport?.usageStatus === 'missing' ? 1 : 0
+    const executorUnknown = settlement.unknownUsageRequests
+    const usageComplete = summaryUnknown === 0 && executorUnknown === 0
     this.executionAudit({
       kind: 'execution/cheap',
       ...answered,
+      ...this.executionBudget(run),
       label,
       action: 'delegated',
       parent: this.parentIdentity(input.agent),
@@ -1101,6 +1171,43 @@ export class DecisionRoutingService extends Service {
       ...settlement.context === undefined ? {} : { context: settlement.context },
       ...settlement.failureType === undefined ? {} : { failureType: settlement.failureType },
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
+      ...handoffSummaryReport === undefined || handoffSummaryDelivery === undefined ? {} : {
+        handoffSummary: {
+          provider: handoffSummaryReport.provider,
+          model: handoffSummaryReport.model,
+          ...handoffSummaryReport.effort === undefined ? {} : { effort: handoffSummaryReport.effort },
+          delivered: handoffSummaryDelivery.text,
+          outputChars: handoffSummaryDelivery.text.length,
+          taskChars: handoffSummaryDelivery.task.length,
+          followUps: handoffSummaryDelivery.followUps.length,
+          durationMs: handoffSummaryReport.durationMs,
+          usageStatus: handoffSummaryReport.usageStatus,
+          ...handoffSummaryReport.usage === undefined ? {} : { usage: handoffSummaryReport.usage },
+          ...handoffSummaryReport.tokens === undefined ? {} : { tokens: handoffSummaryReport.tokens },
+          stopReason: handoffSummaryReport.stopReason,
+        },
+        usageAccount: {
+          handoffSummary: {
+            requests: 1,
+            ...handoffSummaryReport.tokens === undefined ? {} : { tokens: handoffSummaryReport.tokens },
+            usageStatus: handoffSummaryReport.usageStatus,
+            unknownUsageRequests: summaryUnknown,
+          },
+          executor: {
+            requests: settlement.requests,
+            tokens: settlement.tokens,
+            unknownUsageRequests: executorUnknown,
+          },
+          combined: {
+            requests: settlement.requests + 1,
+            ...usageComplete
+              ? { tokens: (handoffSummaryReport.tokens ?? 0) + settlement.tokens }
+              : {},
+            unknownUsageRequests: summaryUnknown + executorUnknown,
+          },
+          tokensComplete: usageComplete,
+        },
+      },
     })
     return {
       status: 'cheap',
@@ -1120,7 +1227,14 @@ export class DecisionRoutingService extends Service {
   private executionRun(session: Session, turn: number): ExecutionRun {
     const existing = this.executionRuns.get(session)
     if (existing !== undefined && existing.turn === turn) return existing
-    const created: ExecutionRun = { turn, decisions: 0, last: undefined }
+    const created: ExecutionRun = {
+      turn,
+      decisions: 0,
+      last: undefined,
+      summaryRequests: 0,
+      summaryTokens: 0,
+      summaryUnknownUsage: 0,
+    }
     this.executionRuns.set(session, created)
     return created
   }
@@ -1186,6 +1300,9 @@ export class DecisionRoutingService extends Service {
     const execution = this.config.execution
     return {
       decisions: run.decisions,
+      summaryRequests: run.summaryRequests,
+      summaryTokens: run.summaryTokens,
+      summaryUnknownUsage: run.summaryUnknownUsage,
       ...execution === undefined ? {} : { maxDecisionsPerTask: execution.maxDecisionsPerTask },
     }
   }

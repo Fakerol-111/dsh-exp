@@ -19,6 +19,7 @@ import type {
   DecisionDelegationConfig,
   DecisionExecutionConfig,
   DecisionHandoffConfig,
+  DecisionHandoffSummaryConfig,
   DecisionMode,
   DecisionWrapUpConfig,
   ExecutionLabels,
@@ -202,6 +203,10 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       maxConversation: z.number().step(1).min(1),
       perConversationChars: z.number().step(1).min(1),
     }),
+    handoffSummary: z.object({
+      enabled: z.boolean(),
+      timeoutMs: z.number().step(1).min(1),
+    }),
     artifactDir: z.string(),
     candidates: z.array(z.object({
       id: z.string(),
@@ -266,9 +271,19 @@ export interface ResolvedDelegationConfig {
   readonly wrapUp: ResolvedWrapUpConfig | undefined
   /** Explicit handoff text limits. */
   readonly handoff: HandoffLimits
+  /** Optional one-shot handoff note produced by the configured cheap model. */
+  readonly handoffSummary: ResolvedHandoffSummaryConfig
   readonly artifactDir: string | undefined
   readonly candidates: readonly DecisionCandidateConfig[]
   readonly auditPath: string | undefined
+}
+
+/** Validated optional handoff-note policy. */
+export interface ResolvedHandoffSummaryConfig {
+  /** Whether the host asks for one note before a cheap segment. */
+  readonly enabled: boolean
+  /** Complete deadline for that one request, in milliseconds. */
+  readonly timeoutMs: number
 }
 
 /** Validated executor budget for one delegated segment and the whole task run. */
@@ -457,6 +472,7 @@ function resolveDelegation(
   }
   const wrapUp = continuation === 'shared_workspace' ? undefined : resolveWrapUp(config.wrapUp, budget, timeoutMs)
   const handoff = resolveHandoff(config.handoff)
+  const handoffSummary = resolveHandoffSummary(config.handoffSummary, continuation)
   return {
     mode,
     continuation,
@@ -468,6 +484,7 @@ function resolveDelegation(
     budget,
     wrapUp,
     handoff,
+    handoffSummary,
     artifactDir: config.artifactDir?.trim() || undefined,
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
@@ -543,6 +560,33 @@ function resolveHandoff(config: DecisionHandoffConfig | undefined): HandoffLimit
       + 'delegation.handoff.maxChars')
   }
   return { maxChars, perToolChars, maxTools, perAnswerChars, maxConversation, perConversationChars }
+}
+
+/**
+ * Resolve the optional one-shot handoff note.
+ *
+ * The note is a shared-workspace continuation feature: it supplies the current
+ * work the executor's initial message otherwise states only as "continue the
+ * original task". Enabling it under the legacy settlement would leave the
+ * declared-segment package unchanged, so the configuration fails instead.
+ * @param config - configured note policy, or undefined for the default off.
+ * @param continuation - resolved settlement mode.
+ * @returns the validated note policy.
+ * @throws when the deadline is invalid or the mode cannot carry the note.
+ */
+function resolveHandoffSummary(
+  config: DecisionHandoffSummaryConfig | undefined,
+  continuation: DecisionContinuationMode,
+): ResolvedHandoffSummaryConfig {
+  const enabled = config?.enabled ?? false
+  const timeoutMs = config?.timeoutMs ?? 60_000
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('decision-routing: delegation.handoffSummary.timeoutMs must be a positive integer')
+  }
+  if (enabled && continuation !== 'shared_workspace') {
+    throw new Error('decision-routing: delegation.handoffSummary requires delegation.continuation: shared_workspace')
+  }
+  return { enabled, timeoutMs }
 }
 
 /**
@@ -658,6 +702,9 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
   const modelSwitchLimits = resolveSwitchLimits(config.modelSwitchLimits)
   const delegation = resolveDelegation(config.delegation)
+  if (config.delegation?.handoffSummary?.enabled === true && delegation === undefined) {
+    throw new Error('decision-routing: delegation.handoffSummary requires an enabled delegation policy')
+  }
   // The four editable switches stay live references, so the Plugins page can
   // turn routing on or off without reloading the profile.
   const liveSwitches = {

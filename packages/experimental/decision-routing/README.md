@@ -9,12 +9,13 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-The plugin asks Alibaba `decision-model-preview` for a native System One decision before a headless task creates its Agent and once per later Agent Loop step after tool work. It can change reasoning effort, switch in place to an allowlisted same-provider model that passes every check, or delegate the parent's declared work-intent segment to an allowlisted candidate in private execution. With the loop stage enabled, the parent prompt asks for a short work-intent line before related tool calls, and the Decision classifies its clarity. Routing is off by default; `shadow` records suggestions, `apply` changes a request only for a declared capability.
+The plugin asks Alibaba `decision-model-preview` before a headless task's Agent exists and once per later Agent Loop step after tool work. It can change effort, switch to an allowlisted same-provider model, or delegate a declared work segment to an allowlisted candidate in private execution. The loop stage also asks the parent for a short work-intent line and classifies its clarity. Routing is off by default; `shadow` records suggestions, while `apply` changes a request only for a declared capability. The optional handoff note asks the configured cheap model once, without tools, for a short current-work description before a shared-workspace cheap segment.
 
 ## Table of Contents
 
 - [Use this package](#use-this-package)
 - [Execution labels](#execution-labels)
+- [Handoff note](#handoff-note)
 - [Work intent declaration](#work-intent-declaration)
 - [Understand the implementation](#understand-the-implementation)
 - [Further Exploration](#further-exploration)
@@ -78,6 +79,9 @@ Mount the function plugin on the same Loader context as the `llm` service and, f
         perToolChars: 1500
         maxTools: 12
         perAnswerChars: 2000
+      handoffSummary:
+        enabled: false
+        timeoutMs: 60000
       candidates:
         - id: small
           provider: deepseek-official
@@ -131,6 +135,17 @@ Selection is deterministic and bounded by `handoff.maxChars`: an identical (tool
 
 A read-only earlier segment therefore contributes its delivered answer to the next segment, and the parent's own reads, searches, and command output are carried as content rather than as a list of file names. Nothing is copied from another provider's replay state, signatures, or native response structures: the handoff is plain text built from the Session's own records.
 
+<a id="handoff-note"></a>
+### Handoff note
+The deterministic handoff names the original task but cannot say which piece of it the next segment should advance. `delegation.handoffSummary.enabled` (default `false`) adds one tool-less model request before a shared-workspace cheap segment and delivers its text as the executor's first section:
+
+- The request targets the configured cheap candidate's exact provider, model, effort, and credentials through `ctx.llm.stream()`, with one user message and `tools: []`. It is not an Agent activation: it has no tools, goal, child Session, `send_message`, or second candidate.
+- The input is the original user task, the user's later corrections, and the exact state submitted with that boundary's Decision. The task is read from the claimed step messages at the first boundary and from the published Session afterwards; host settlements and developer notices are never treated as the task. No system prompt, tool argument, tool result, source tree, or report is added.
+- The instruction asks for a short natural-language handoff note about one current piece of work, permits investigation, editing, and verification, and forbids planning the whole task, inventing code, roots, fixes, or test results, mentioning executor labels or Agent identity, and structured output. The response is delivered verbatim; the host neither parses it nor certifies it as fact.
+- A missing task, API failure, timeout, cancellation, empty output, truncation, or an unexpected tool call starts no executor. The boundary records `handoff_summary_<reason>` and keeps the parent on its own work; the next boundary is judged independently. A non-empty `stop` output is the only accepted result, and exactly one request is made per cheap segment with no host retry.
+- The note request's usage is recorded in `execution/handoff-summary` and in the cheap record's `usageAccount`, separately from the executor's work. Unknown usage is recorded as unknown, and the process/cheap settlement reports no combined token total when either side is incomplete.
+- The first cheap section of the executor's message is `本次接续工作` (the note, followed by one line stating that the note is model-generated and unverified), then `原始任务背景与约束` (the task and corrections) and `已有执行上下文` (the existing handoff and changed paths). The generic "continue the original task" goal is not repeated, and the message says to advance only the named work rather than replan the whole task.
+
 ### Budget wrap-up
 
 The configured limits are split, never extended. `wrapUp.reserveRequests` (default 1) is part of `maxRequests` and `maxRequestsPerTask`; `reserveTokens` and `reserveMs` are part of the token and wall-clock limits. A segment therefore has at most `maxRequests - reserveRequests` work requests, and the host refuses to start a segment whose remaining task-run budget cannot fund one work request beside the reserve.
@@ -173,6 +188,7 @@ This is a soft constraint. The host neither verifies that the statement is true 
 - `maxToolSummaryBytes` is required when `stages.agentLoop` is enabled and must be smaller than `maxStateBytes`. It bounds the recent tool-result summary carried in the loop `state`; the newest results are kept.
 - `candidates` is the complete allowlist. A candidate is submitted only when its provider route is registered, the provider's advertised model catalog lists its exact `provider`/`model`, its declared input modalities accept `text`, and its configured `effort`, when present, is one the target model declares. Exact-route metadata alone is not evidence of existence: an adapter may answer an unknown id with generic metadata. A candidate outside the list, or one that fails these checks, is never offered.
 - `delegation.continuation` selects the settlement: `legacy` (default) reserves a final report and classifies the result; `shared_workspace` reserves nothing and hands the workspace back as recorded facts. The shared mode requires the pre-generation trigger and rejects a configured `wrapUp` at load.
+- `delegation.handoffSummary.enabled` defaults to `false` and `timeoutMs` defaults to 60000. The note is available only with `shared_workspace`; enabling it under `legacy` fails at load instead of silently changing nothing. The timeout is one client deadline for the one request and does not extend the executor's limits.
 - `effortSelection` and `modelSwitch` default to `shadow` and independently gate their judgment. `off` omits that native question. The global `mode` must also be `apply` for either feature to change the selection.
 - `modelSwitchLimits` bounds automatic loop route switches. `maxPerTask` (default 1) is the switch budget for one task run, and a zero budget blocks the first attempt; a switch counts only once its step opens, so a rejected, emptied, or cancelled step never spends budget or starts the cooldown. `cooldownSteps` (default 0) is the number of completed steps that must pass after a counted switch. `reserveTokens` (default 2048) is the system-prompt and output budget added to the target-route estimate when the target window is checked. `oneStep` (default false) makes a candidate selection apply to one step: the next step is reasoned and reported from the Session's first non-candidate baseline, and re-selecting the same candidate while the step already runs on it continues the same episode without spending quota. `escalateOnFailure` (default true, ignored unless `oneStep`) takes a candidate step whose tool batch produced a failed call or a failing test back to that baseline without a native call, recorded as `abstained` with `auto_escalated`.
 - `routeFitThreshold`, when configured, adds the companion Noul question and treats probabilities below the threshold as an abstention. Omitting it omits the question; the threshold remains an explicit policy decision rather than an interface fact.
@@ -252,6 +268,7 @@ The plugin is a function plugin that creates one `DecisionRoutingService`. Routi
 | [`src/service.ts`](src/service.ts) | Mode policy, answer mapping, telemetry, one-shot task-start binding, loop-step decisions, host execution routing at both triggers |
 | [`src/execution.ts`](src/execution.ts) | Execution labels, the three-part Decision state, identity anonymization and redaction, the fixed two-label question, answer mapping, the cheap package, and the state digest |
 | [`src/handoff.ts`](src/handoff.ts) | Deterministic, bounded execution-context handoff from the parent Session and earlier cheap answers |
+| [`src/handoff-summary.ts`](src/handoff-summary.ts) | Optional one-shot, tool-less handoff note through the configured cheap route |
 | [`src/pre-step.ts`](src/pre-step.ts) | The `agent/pre-step` listener that asks before the parent's next request and hands one settlement to the resumed step |
 | [`src/auto.ts`](src/auto.ts) | The optional legacy `tools/pre-execute` listener that turns one parent response into one judged batch, and the handoff denial |
 | [`src/prompt.ts`](src/prompt.ts) | Parent-only work-intent system-prompt section and its allocated order |
@@ -326,11 +343,11 @@ None on the parent prefix from the judgment itself. A `cheap` settlement changes
 
 #### What the model sees
 
-The child receives the bounded execution context described above: the task and host constraints, the parent's latest reasoning and assistant text, selected settled tool results with their targets, earlier cheap answers, and the changed paths. It does not see the parent's hidden system prompt, another provider's replay state, or the parent-only work-intent rule. The loop-offer handoff keeps its narrower package (intent, repository path, changed paths, acceptance command). The parent receives no child identity or progress notice.
+The child receives the bounded execution context described above: the task and host constraints, the parent's latest reasoning and assistant text, selected settled tool results with their targets, earlier cheap answers, and the changed paths. When the handoff note is enabled, the child's first section is the note's verbatim text, followed by the original task and corrections; the deterministic handoff then carries the remaining context without repeating the user conversation. The child does not see the parent's hidden system prompt, another provider's replay state, or the parent-only work-intent rule. The loop-offer handoff keeps its narrower package (intent, repository path, changed paths, acceptance command). The parent receives no child identity or progress notice.
 
 #### Token effect
 
-The child pays for its own Session, including the handoff text bounded by `delegation.handoff.maxChars` and the reserved report request. Its tokens are billed under the candidate model and are not part of the parent's context. A completion notice appends the child's delivered answer to the parent.
+The child pays for its own Session, including the handoff text bounded by `delegation.handoff.maxChars` and the reserved report request. With the handoff note enabled, the configured cheap route also pays one additional bounded request whose output becomes part of the child's first user message; that request's usage is recorded separately and is not counted as executor work. The child's tokens are billed under the candidate model and are not part of the parent's context. A completion notice appends the child's delivered answer to the parent.
 
 #### KV Cache effect
 
@@ -354,7 +371,8 @@ The child starts with no parent prefix, so it cannot reuse the parent's cache. T
 - **The complete native answer is not persisted.** Only the outcome, rejection code, usage status, timing, Agent Loop step, and structured per-check diagnostics (option id, status, or reason) reach the Session. Raw answers, tool arguments, and tool output bodies are deliberately excluded.
 - **Endpoint composition is operator-owned.** The plugin requires the complete workspace-scoped URL and does not infer a region or workspace from a key.
 - **Tool evidence is metadata only.** The execution state carries the running label, the producing response's reasoning, and per-call name, path, operation, and status; observed outcomes, their text, and the task itself stay in the host audit and the executor's package. A recorded status describes what the host observed, not what the work achieved.
-- **The handoff is selected, not summarized.** The host copies and bounds existing Session facts; it never asks a model for a package, conclusion, or subtask. A consequence is that the selection can include a result the segment did not need and can omit one it did: only the newest entries that fit `handoff.maxChars` are carried, the omitted count is stated, and the executor is told the text may be incomplete. It is not a substitute for the executor's own reading when a check depends on exact current content.
+- **The handoff is selected, not summarized.** The host copies and bounds existing Session facts; it never asks a model for a package, conclusion, or subtask. A consequence is that the selection can include a result the segment did not need and can omit one it did: only the newest entries that fit `handoff.maxChars` are carried, the omitted count is stated, and the executor is told the text may be incomplete. It is not a substitute for the executor's own reading when a check depends on exact current content. The optional handoff note is the one model-written addition; it describes work from the supplied evidence and can be incomplete, wrong, or over-specific, and the host neither verifies it nor retries it.
+- **The handoff note is one unverified model call.** Enabling it adds one request before each shared-workspace cheap segment and makes that segment depend on the response arriving non-empty. A failed, empty, timed-out, or cancelled note falls back to the parent for that boundary; it is not a package-generation guarantee, and one successful note proves nothing about the quality of the resulting work. The note sees only the original task, user corrections, and the Decision state, not the source tree or tool results.
 - **The report request is a real model request.** `wrapUp.reserveRequests` is taken out of the segment's own `maxRequests`, so a normal segment has one fewer work request than the configured total. The report also bills tokens and wall clock. The reserve is not free capacity, and a model that ignores the instruction to stop spends the reserve without producing a conclusion.
 - **The tools are hidden by a scope restriction, not by the request schema alone.** The host denies the child every globally registered tool for the report step, so a later `read`, `edit`, or background job cannot start. A tool registered in the child's own scope would remain visible to that child; shipped compositions do not do this.
 - **Work is never extended for a report.** A cancellation, an aborted turn, or the hard deadline settles immediately. The report reserve is only available while the run is still healthy.

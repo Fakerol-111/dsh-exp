@@ -81,12 +81,44 @@ function messageChunks(text: string, call?: { id: string; name: string; args: ob
   return chunks
 }
 
+/** A scripted response that waits for its abort signal before failing, like a stalled provider. */
+const HANG = Symbol('hang')
+
+/** One scripted entry; a function returns the chunks for that request. */
+type ScriptEntry = ((options: GenerateOptions) => StreamChunk[]) | typeof HANG
+
+/** One failed provider response with a terminal error finish. */
+function failureChunks(): StreamChunk[] {
+  return [{
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: { code: 'FIXTURE_FAILURE', message: 'fixture summary failure' },
+    },
+  }]
+}
+
+/** One successful text response without a usage chunk, so its usage stays unknown. */
+function textChunksWithoutUsage(text: string): StreamChunk[] {
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+
+/** Every handoff-summary audit line, oldest first. */
+function summaryAudits(harness: Harness): Record<string, unknown>[] {
+  return harness.executionAudit().filter(line => line['kind'] === 'execution/handoff-summary')
+}
+
 /** A scripted adapter that pops one response per request and records the order. */
 class ScriptedAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
 
   constructor(
-    private readonly script: ((options: GenerateOptions) => StreamChunk[])[],
+    private readonly script: ScriptEntry[],
     private readonly onRequest: (options: GenerateOptions) => void = () => {},
   ) {
     super()
@@ -97,6 +129,12 @@ class ScriptedAdapter extends LlmAdapter {
     this.onRequest(options)
     const entry = this.script.shift()
     if (entry === undefined) throw new Error('scripted adapter exhausted')
+    if (entry === HANG) {
+      await new Promise<void>((resolve) => {
+        options.signal?.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+      throw new Error('aborted while waiting')
+    }
     for (const chunk of entry(options)) {
       if (options.signal?.aborted === true) throw new Error('aborted')
       yield chunk
@@ -147,11 +185,13 @@ interface Harness {
 
 /** Boot the real loop with a parent adapter and a real cheap child Agent per activation. */
 async function setup(options: {
-  readonly parentScript: ((options: GenerateOptions) => StreamChunk[])[]
-  readonly childScript: ((options: GenerateOptions) => StreamChunk[])[]
+  readonly parentScript: ScriptEntry[]
+  readonly childScript: ScriptEntry[]
   readonly labels: readonly string[]
   readonly maxRequests?: number
   readonly maxTokens?: number
+  readonly maxPerTask?: number
+  readonly handoffSummary?: { readonly enabled: boolean; readonly timeoutMs: number }
 }): Promise<Harness> {
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-continuation-'))
   activeDir = workspace
@@ -290,7 +330,7 @@ async function setup(options: {
       mode: 'apply',
       continuation: 'shared_workspace',
       provider: 'spawn',
-      maxPerTask: 1,
+      maxPerTask: options.maxPerTask ?? 1,
       timeoutMs: 60_000,
       acceptanceTimeoutMs: 5_000,
       ...options.maxRequests === undefined ? {} : { maxRequests: options.maxRequests },
@@ -305,6 +345,7 @@ async function setup(options: {
         maxConversation: 6,
         perConversationChars: 2_000,
       },
+      ...options.handoffSummary === undefined ? {} : { handoffSummary: options.handoffSummary },
       artifactDir: join(auditDir, 'segments'),
       auditPath: join(auditDir, 'delegation-audit.jsonl'),
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],
@@ -562,6 +603,216 @@ describe('shared-workspace continuation', () => {
   })
 })
 
+describe('optional handoff note', () => {
+  const TASK = 'Fix the abort path in FetchBodyUtility.ts and keep the retry behavior.'
+  const SUMMARY = '接着处理 `src/fetch.ts` 的 abort 分支：先在入口补上状态判断，再运行现有检查确认不会吞掉错误。'
+
+  it('leaves the original flow unchanged when the option is off', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [() => messageChunks('continued')],
+      labels: ['cheap'],
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    expect(harness.childAdapter.requests).toHaveLength(1)
+    expect(harness.childPrompts).toHaveLength(1)
+    expect(harness.childPrompts[0]).not.toContain('本次接续工作')
+    expect(summaryAudits(harness)).toHaveLength(0)
+  })
+
+  it('does not ask for a note when the Decision selects strong', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [],
+      labels: ['strong'],
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    expect(harness.parentAdapter.requests).toHaveLength(1)
+    expect(harness.childAdapter.requests).toHaveLength(0)
+    expect(harness.activationSpecs).toHaveLength(0)
+    expect(summaryAudits(harness)).toHaveLength(0)
+  })
+
+  it('asks the configured cheap model once without tools and delivers its text verbatim', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [
+        () => messageChunks(SUMMARY),
+        () => messageChunks('continued the local work'),
+      ],
+      labels: ['cheap'],
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    // The first cheap-route request is the note; it declares no tools.
+    const noteRequest = harness.childAdapter.requests[0]!
+    expect(noteRequest.provider).toBe(CHEAP_PROVIDER)
+    expect(noteRequest.model).toBe(CHEAP_MODEL)
+    expect(noteRequest.tools ?? []).toEqual([])
+    const noteInput = requestText(noteRequest)
+    expect(noteInput).toContain(TASK)
+    const state = harness.server.requests[0]!.body['state'] as Record<string, unknown>
+    expect(noteInput).toContain(JSON.stringify(state, null, 2))
+    expect(Object.keys(state).sort()).toEqual(['current_executor', 'recent_reasoning', 'tools'])
+
+    const audit = summaryAudits(harness)[0]!
+    expect(audit['input']).toBe(noteInput)
+    expect(audit['output']).toBe(SUMMARY)
+    expect(audit['taskSource']).toBe('claimed')
+    expect(audit['followUps']).toBe(0)
+    expect(audit['usageStatus']).toBe('reported')
+    expect(audit['usage']).toEqual({ inputTokens: 10, outputTokens: 5 })
+    expect(audit['tokens']).toBe(15)
+
+    // The note is the first section, the original task is background, and the
+    // concrete context follows. The generic "continue the original task" goal is gone.
+    const brief = harness.childPrompts[0]!
+    expect(brief).toContain(SUMMARY)
+    expect(brief.indexOf('本次接续工作：')).toBeLessThan(brief.indexOf('原始任务背景与约束：'))
+    expect(brief.indexOf('原始任务背景与约束：')).toBeLessThan(brief.indexOf('已有执行上下文：'))
+    expect(brief).toContain('本次只推进“本次接续工作”中说明的一项工作')
+    expect(brief).toContain('由任务整理模型根据原始任务与当前现场生成，未经验证')
+    expect(brief).not.toContain('Continue the original task from the existing workspace state')
+    // The actual child request carries the same text, not a path to a package.
+    expect(requestText(harness.childAdapter.requests[1]!)).toContain(SUMMARY)
+
+    // The note's usage is recorded apart from the executor's work and added to the total.
+    const cheap = harness.executionAudit().find(line => line['kind'] === 'execution/cheap')!
+    const account = cheap['usageAccount'] as Record<string, Record<string, unknown>>
+    expect(account['handoffSummary']?.['tokens']).toBe(15)
+    expect(account['executor']?.['tokens']).toBe(15)
+    expect(account['combined']?.['tokens']).toBe(30)
+    expect(cheap['handoffSummary']).toMatchObject({ delivered: SUMMARY, outputChars: SUMMARY.length })
+  })
+
+  it('does not treat a later host settlement message as the original task', async () => {
+    const harness = await setup({
+      parentScript: [
+        () => messageChunks('reading the note', {
+          id: 'p1', name: 'read', args: { file_path: 'notes.txt' },
+        }),
+        () => messageChunks('done'),
+      ],
+      childScript: [
+        () => messageChunks('first note'),
+        () => messageChunks('first child done'),
+        () => messageChunks('second note'),
+        () => messageChunks('second child done'),
+      ],
+      labels: ['cheap', 'cheap'],
+      maxPerTask: 2,
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    const notes = summaryAudits(harness)
+    expect(notes).toHaveLength(2)
+    expect(notes[1]?.['taskSource']).toBe('session')
+    expect(notes[1]?.['input']).toContain(TASK)
+    expect(notes[1]?.['input']).not.toContain('执行者交回（cheap 段')
+    expect(notes[1]?.['followUps']).toBe(0)
+  })
+
+  it('keeps every later boundary routable after one note failure', async () => {
+    const harness = await setup({
+      parentScript: [
+        () => messageChunks('reading', {
+          id: 'p1', name: 'read', args: { file_path: 'notes.txt' },
+        }),
+        () => messageChunks('done'),
+      ],
+      childScript: [
+        failureChunks,
+        () => messageChunks(SUMMARY),
+        () => messageChunks('continued after the failed note'),
+      ],
+      labels: ['cheap', 'cheap'],
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    const notes = summaryAudits(harness)
+    expect(notes).toHaveLength(2)
+    expect(notes[0]?.['failure']).toBe('api_error')
+    expect(notes[1]?.['failure']).toBeUndefined()
+    expect(harness.activationSpecs).toHaveLength(1)
+    expect(harness.executionAudit().filter(line => line['kind'] === 'execution/cheap')).toHaveLength(1)
+  })
+
+  it('falls back on an API failure without starting the cheap executor', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [failureChunks],
+      labels: ['cheap'],
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    expect(harness.activationSpecs).toHaveLength(0)
+    expect(harness.childPrompts).toHaveLength(0)
+    expect(summaryAudits(harness)[0]?.['failure']).toBe('api_error')
+    const fallback = harness.executionAudit().find(line => line['kind'] === 'execution/fallback')!
+    expect(fallback['reason']).toBe('handoff_summary_api_error')
+    expect(harness.executionAudit().some(line => line['kind'] === 'execution/cheap')).toBe(false)
+    expect(harness.parentAdapter.requests).toHaveLength(1)
+  })
+
+  it.each([
+    ['empty output', () => messageChunks(''), 'empty_output', 2_000],
+    ['timeout', HANG, 'timeout', 50],
+  ] as const)('falls back on %s and keeps the parent working', async (_name, entry, reason, timeoutMs) => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [entry],
+      labels: ['cheap'],
+      handoffSummary: { enabled: true, timeoutMs },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    expect(summaryAudits(harness)[0]?.['failure']).toBe(reason)
+    expect(harness.activationSpecs).toHaveLength(0)
+    const fallback = harness.executionAudit().find(line => line['kind'] === 'execution/fallback')!
+    expect(fallback['reason']).toBe(`handoff_summary_${reason}`)
+    expect(harness.parentAdapter.requests).toHaveLength(1)
+  })
+
+  it('marks unknown note usage as unknown instead of zero', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [
+        () => textChunksWithoutUsage(SUMMARY),
+        () => messageChunks('continued'),
+      ],
+      labels: ['cheap'],
+      handoffSummary: { enabled: true, timeoutMs: 2_000 },
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    const note = summaryAudits(harness)[0]!
+    expect(note['usageStatus']).toBe('missing')
+    expect(note['usage']).toBeUndefined()
+    expect(note['tokens']).toBeUndefined()
+    const cheap = harness.executionAudit().find(line => line['kind'] === 'execution/cheap')!
+    const account = cheap['usageAccount'] as Record<string, unknown>
+    expect(account['tokensComplete']).toBe(false)
+    const summaryUsage = account['handoffSummary'] as Record<string, unknown>
+    expect(summaryUsage['unknownUsageRequests']).toBe(1)
+    expect(summaryUsage['tokens']).toBeUndefined()
+  })
+})
+
 describe('shared-workspace configuration', () => {
   /** A complete routing configuration with the shared continuation selected. */
   function baseConfig(
@@ -613,6 +864,26 @@ describe('shared-workspace configuration', () => {
   it('rejects the legacy tool-dispatch trigger for the shared continuation', () => {
     const config = baseConfig({}, { mode: 'apply', maxDecisionsPerTask: 10, trigger: 'tool_batch' })
     expect(() => resolveConfig(config)).toThrow(/runs before generation/u)
+  })
+
+  it('defaults the handoff note off', () => {
+    const resolved = resolveConfig(baseConfig())
+    expect(resolved.delegation?.handoffSummary).toEqual({ enabled: false, timeoutMs: 60_000 })
+  })
+
+  it('requires the shared continuation when the handoff note is enabled', () => {
+    const config = baseConfig({ continuation: 'legacy', handoffSummary: { enabled: true } })
+    expect(() => resolveConfig(config)).toThrow(/requires delegation.continuation: shared_workspace/u)
+  })
+
+  it('rejects a non-positive handoff-note deadline', () => {
+    const config = baseConfig({ handoffSummary: { enabled: true, timeoutMs: 0 } })
+    expect(() => resolveConfig(config)).toThrow(/handoffSummary.timeoutMs must be a positive integer/u)
+  })
+
+  it('accepts the note on the shared continuation', () => {
+    const resolved = resolveConfig(baseConfig({ handoffSummary: { enabled: true, timeoutMs: 500 } }))
+    expect(resolved.delegation?.handoffSummary).toEqual({ enabled: true, timeoutMs: 500 })
   })
 
   it('rejects a label that names the configured executor', () => {

@@ -24,6 +24,7 @@ function config(overrides: Partial<ResolvedDelegationConfig> = {}): ResolvedDele
       maxChars: 16_000, perToolChars: 1_500, maxTools: 12, perAnswerChars: 2_000,
       maxConversation: 8, perConversationChars: 4_000,
     },
+    handoffSummary: { enabled: false, timeoutMs: 60_000 },
     candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     artifactDir: undefined, auditPath: undefined, ...overrides,
   }

@@ -71,6 +71,23 @@ export type DecisionSuggestion =
     readonly reason: string
   }
 
+/**
+ * Optional one-shot handoff note before a shared-workspace cheap segment.
+ *
+ * It is off by default. When enabled, the host asks the configured cheap model
+ * once, without tools, for a short natural-language description of the current
+ * work, and delivers that text verbatim as the executor's "本次接续工作"
+ * section. The request uses the cheap route's own provider, model, effort, and
+ * credentials; it is not another Agent and it cannot call tools or message
+ * anyone.
+ */
+export interface DecisionHandoffSummaryConfig {
+  /** Whether the host asks for one handoff note before a cheap segment; defaults to false. */
+  readonly enabled?: boolean
+  /** Complete deadline for that one request, in milliseconds; defaults to 60000. */
+  readonly timeoutMs?: number
+}
+
 /** One candidate model eligible to execute a declared work-intent segment. */
 export interface DecisionDelegationConfig {
   /** Whether delegation suggestions are reported or executed. */
@@ -81,6 +98,8 @@ export interface DecisionDelegationConfig {
    * performs no quality gate.
    */
   readonly continuation?: DecisionContinuationMode
+  /** Optional one-shot handoff note produced by the configured cheap model. */
+  readonly handoffSummary?: DecisionHandoffSummaryConfig
   /** Registered subagent provider name. */
   readonly provider: string
   /** Delegations allowed per task run; defaults to unlimited. */

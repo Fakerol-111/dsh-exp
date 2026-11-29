@@ -323,6 +323,20 @@ export interface ExplicitSegment {
     readonly task: string
     readonly conversation: readonly ConversationEntry[]
   }
+  /**
+   * Non-empty handoff note produced by the configured cheap model. When
+   * present, the child's initial message names it as the work to continue and
+   * renders the original task and corrections separately from the execution
+   * context; the generic "continue the original task" goal is not repeated.
+   */
+  readonly handoffSummary?: {
+    /** Exact natural-language output, delivered verbatim. */
+    readonly text: string
+    /** Accepted original task text. */
+    readonly task: string
+    /** User-authored corrections after the original task, oldest first. */
+    readonly followUps: readonly string[]
+  }
 }
 
 /**
@@ -630,7 +644,9 @@ export class DelegationController {
       })
       return this.blocked(option, 'cheap_budget_exhausted')
     }
-    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles, shared, explicit.seed)
+    const handoff = explicit === undefined
+      ? undefined
+      : this.handoffFor(session, changedFiles, shared, explicit.seed, explicit.handoffSummary !== undefined)
     const cwd = resolve(session.header.cwd ?? process.cwd())
     const before = snapshot(cwd)
     const childController = new AbortController()
@@ -970,9 +986,14 @@ export class DelegationController {
    * The parent Session is the only source: the handoff reads what the host
    * already recorded, so no model is asked for a package and no provider-native
    * replay data is copied. A shorter budget drops the oldest evidence and says
-   * how many entries it omitted.
+   * how many entries it omitted. When a handoff note is delivered, the original
+   * task and user corrections render separately in the initial message, so the
+   * handoff carries the remaining context without duplicating them.
    * @param session - parent Session that owns the work.
    * @param changedFiles - paths already changed in this task run.
+   * @param shared - whether the shared-workspace continuation is selected.
+   * @param seed - claimed task text and messages the parent has not published.
+   * @param summaryDelivered - whether the initial message already carries the task and corrections.
    * @returns the bounded handoff and what it carries.
    */
   private handoffFor(
@@ -980,16 +1001,20 @@ export class DelegationController {
     changedFiles: readonly string[],
     shared: boolean,
     seed: ExplicitSegment['seed'],
+    summaryDelivered = false,
   ): Handoff {
     const limits = this.config.handoff
-    const recorded = shared ? conversationOf(session, limits) : []
-    const conversation = mergeConversation(recorded, seed?.conversation ?? [], limits.maxConversation)
+    const recorded = shared ? conversationOf(session, limits, !summaryDelivered) : []
+    const claimed = summaryDelivered
+      ? (seed?.conversation ?? []).filter(entry => entry.role !== 'user')
+      : seed?.conversation ?? []
+    const conversation = mergeConversation(recorded, claimed, limits.maxConversation)
     return buildHandoff({
       changedFiles,
       prior: this.deliveries.get(session) ?? [],
       events: currentTurnEvents(session.snapshotEvents()),
       ...conversation.length === 0 ? {} : { conversation },
-      ...shared && seed !== undefined && seed.task.trim() !== '' ? { task: seed.task } : {},
+      ...shared && !summaryDelivered && seed !== undefined && seed.task.trim() !== '' ? { task: seed.task } : {},
       cwd: session.header.cwd,
       limits,
     })
@@ -1646,13 +1671,15 @@ function buildPackageBrief(
  * not copied. The entry cap is the configured handoff limit.
  * @param session - parent Session whose derived messages are read.
  * @param limits - configured handoff limits.
+ * @param includeUsers - whether user-authored entries are carried; a delivered
+ *   handoff note already renders them in its own sections.
  * @returns the newest conversation entries, oldest first.
  */
-function conversationOf(session: Session, limits: HandoffLimits): readonly ConversationEntry[] {
+function conversationOf(session: Session, limits: HandoffLimits, includeUsers = true): readonly ConversationEntry[] {
   const entries: ConversationEntry[] = []
   for (const message of session.deriveMessages()) {
     if (message.role === 'user') {
-      if (message.source.kind !== 'user') continue
+      if (!includeUsers || message.source.kind !== 'user') continue
       const text = extractTextContent(message.content).trim()
       if (text !== '') entries.push({ role: 'user', text })
       continue
@@ -1701,7 +1728,10 @@ function mergeConversation(
  * It names the original task through the handed-off conversation, says that
  * investigation, editing, testing, and repair are all allowed, states that
  * partial work is kept, and says the parent continues afterwards. It neither
- * requires a formal report nor forbids re-reading a file.
+ * requires a formal report nor forbids re-reading a file. When the host
+ * produced a handoff note, the brief names that note as the work of this
+ * segment and renders the original task as background instead of repeating the
+ * generic "continue the original task" goal.
  */
 function buildContinuationBrief(
   explicit: ExplicitSegment,
@@ -1711,15 +1741,43 @@ function buildContinuationBrief(
   plan: SegmentPlan,
 ): string {
   const request = explicit.request
+  const summary = explicit.handoffSummary
+  const changed = `Already changed files: ${changedFiles.length === 0 ? 'none reported by the host' : changedFiles.join(', ')}`
+  const sections = summary === undefined
+    ? [
+      'Continue the original task from the existing workspace state. The parent model is suspended and resumes '
+        + 'after you stop; its own history, the settled tool results, and the current files are handed off below.',
+      '',
+      `Goal: ${request.goal.trim()}`,
+      `Repository path: ${cwd}`,
+      changed,
+      '',
+      handoff.text,
+    ]
+    : [
+      '本次接续工作：',
+      summary.text,
+      '（以上内容由任务整理模型根据原始任务与当前现场生成，未经验证；请以实际文件、命令和检查结果为准。）',
+      '',
+      '原始任务背景与约束：',
+      summary.task,
+      ...summary.followUps.length === 0
+        ? []
+        : ['', '用户后续修正：', ...summary.followUps.map((text, index) => `${String(index + 1)}. ${text}`)],
+      '',
+      '以上原文中的要求均为有效约束；后续修正与原文冲突时，以较新的修正为准。',
+      '',
+      '已有执行上下文：',
+      `Repository path: ${cwd}`,
+      changed,
+      '',
+      handoff.text,
+      '',
+      '本次只推进“本次接续工作”中说明的一项工作。原始任务只用于理解最终目标和约束，'
+        + '不要把它整体当作本次任务重新规划，也不要扩展任务范围。',
+    ]
   return [
-    'Continue the original task from the existing workspace state. The parent model is suspended and resumes '
-      + 'after you stop; its own history, the settled tool results, and the current files are handed off below.',
-    '',
-    `Goal: ${request.goal.trim()}`,
-    `Repository path: ${cwd}`,
-    `Already changed files: ${changedFiles.length === 0 ? 'none reported by the host' : changedFiles.join(', ')}`,
-    '',
-    handoff.text,
+    ...sections,
     '',
     'You may investigate, modify, run tests, and fix what you find. Work directly in this repository path with the '
       + 'tools you already have. Existing partial work is kept as it is; do not discard or revert it because it is '

@@ -9,12 +9,13 @@ kind: "package-bundle"
 
 ## 概述
 
-这个实验性插件在新建 headless 任务、创建 Agent 之前，向阿里云百炼 `decision-model-preview` 发起一次原生 System One 请求；此后在每个经过工具工作的 Agent Loop 步骤上再发起一次。任务起点可以保持当前思考档位、调整档位，或切换到配置白名单中的一个执行模型。loop 中，当前模型的思考档位可以生效，并且仅在对同 Provider 候选完成全部切换检查后，才允许把建议应用到执行 route；此外还可以把父 Agent 声明的下一段工作意图交给白名单候选，在私有的一次性执行中完成。loop 阶段启用时，父 Agent 提示词还会要求在开始一组相关工具调用前声明一行简短的工作意图，loop Decision 会判断该意图是否足够清晰。路由默认关闭，`shadow` 只记录建议，`apply` 只在原生回答能映射到已声明能力时改变请求。
+这个实验性插件在新建 headless 任务、创建 Agent 之前，向阿里云百炼 `decision-model-preview` 发起一次原生 System One 请求；此后在每个经过工具工作的 Agent Loop 步骤上再发起一次。任务起点可以保持当前思考档位、调整档位，或切换到配置白名单中的一个执行模型。loop 中，当前模型的思考档位可以生效，并且仅在对同 Provider 候选完成全部切换检查后，才允许把建议应用到执行 route；此外还可以把父 Agent 声明的下一段工作意图交给白名单候选，在私有的一次性执行中完成。loop 阶段启用时，父 Agent 提示词还会要求在开始一组相关工具调用前声明一行简短的工作意图，loop Decision 会判断该意图是否足够清晰。路由默认关闭，`shadow` 只记录建议，`apply` 只在原生回答能映射到已声明能力时改变请求。可选的交接说明会在共享现场 cheap 段启动前，用配置的 cheap 模型做一次无工具请求，写出当前工作的简短说明；该功能默认关闭。
 
 ## 目录
 
 - [使用本包](#use-this-package)
 - [执行标签](#execution-labels)
+- [交接说明](#handoff-note)
 - [工作意图声明](#work-intent-declaration)
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
@@ -78,6 +79,9 @@ kind: "package-bundle"
         perToolChars: 1500
         maxTools: 12
         perAnswerChars: 2000
+      handoffSummary:
+        enabled: false
+        timeoutMs: 60000
       candidates:
         - id: small
           provider: deepseek-official
@@ -133,6 +137,18 @@ Decision 的 state 保持最小，执行者的输入则不然。在 cheap 工作
 
 因此，一个只读的早期工作段会把交付的回答贡献给下一个工作段，父 Agent 自己的读取、搜索与命令输出以内容形式携带，而不是作为一串文件名。交接不会从其它 provider 的 replay state、签名或原生响应结构中复制任何内容：它是用 Session 自身记录构造的纯文本。
 
+<a id="handoff-note"></a>
+### 交接说明
+
+确定性交接会写明原始任务，但无法说明下一段应推进哪一件具体工作。`delegation.handoffSummary.enabled`（默认 `false`）在共享现场 cheap 段启动前增加一次无工具模型请求，并把返回文本作为执行者消息的第一节：
+
+- 请求通过 `ctx.llm.stream()` 使用配置的 cheap 候选的准确 provider、model、effort 与凭据，只带一条 user 消息和 `tools: []`。它不是 Agent activation：没有工具、目标、子 Session、`send_message` 或第二个候选。
+- 输入是原始用户任务、用户后续修正，以及该边界实际发给 Decision 的同一份 state。首次边界从 claimed 步骤消息读取任务，之后从已发布的 Session 读取；宿主结算消息和 developer notice 绝不会被当成任务。不加入 system prompt、工具参数、工具结果、源码或历史报告。
+- 指令要求围绕当前一件工作写简短的自然语言交接说明，允许调查、定位、修改和验证；禁止重新规划整道题、编造代码、根因、修改方案或测试结果、提执行者标签或 Agent 身份，也禁止结构化输出。返回文本原样交付，宿主既不解析它，也不把它认证为事实。
+- 缺少任务、API 失败、超时、取消、空输出、截断或意外工具调用都不会启动执行者。边界记录 `handoff_summary_<原因>`，父 Agent 继续自己的工作；下一个边界仍独立判断。只有非空的 `stop` 输出会被接受，每个 cheap 段最多一次请求，宿主不重试。
+- 说明请求的 usage 记录在 `execution/handoff-summary` 与 cheap 记录的 `usageAccount` 中，与实际执行请求分开；未知 usage 记为未知，任一侧不完整时不报告合并 token 总数。
+- 执行者消息的第一节是 `本次接续工作`（说明原文，后跟一行声明该说明由模型生成、未经验证），随后是 `原始任务背景与约束`（任务与修正）和 `已有执行上下文`（既有交接与已改动路径）。不再重复“继续原任务”的泛化目标，并明确只推进说明中的工作，不重新规划整道题。
+
 <a id="budget-wrap-up"></a>
 ### 预算收尾
 
@@ -176,6 +192,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 启用 `stages.agentLoop` 时 `maxToolSummaryBytes` 必填，且必须小于 `maxStateBytes`。它限制 loop `state` 中携带的近期工具结果摘要；较新的结果优先保留。
 - `candidates` 是完整白名单。只有 provider route 已注册、该 provider 对外提供的模型目录包含精确的 `provider`/`model`、声明的输入模态接受 `text`、且配置的 `effort`（若存在）确实由目标模型声明时，候选才会被提交。精确 route 元数据本身不构成存在性证据：适配器可能为未知 ID 返回通用元数据。白名单之外或未通过检查的候选永远不会出现在请求中。
 - `delegation.continuation` 选择结算方式：`legacy`（默认）预留最终报告并对结果分类；`shared_workspace` 不做预留，把现场作为已记录事实交回。新模式要求生成前触发，并在加载时拒绝配置 `wrapUp`。
+- `delegation.handoffSummary.enabled` 默认 `false`，`timeoutMs` 默认 60000。交接说明只适用于 `shared_workspace`；在 `legacy` 下启用会在加载时失败，而不是静默地不产生任何变化。超时是这一次请求的客户端总截止时间，不会扩展执行者的限额。
 - `effortSelection` 与 `modelSwitch` 默认为 `shadow`，分别控制各自的判断。`off` 会省略对应原生问题。两个功能要改变选择，全局 `mode` 也必须是 `apply`。
 - `modelSwitchLimits` 限制 loop 中的自动换模。`maxPerTask`（默认 1）是一个任务 run 的换模配额，配额为零时第一次切换也会被阻止；切换只有在其步骤真正开启后才计数，因此被拒绝、清空或取消的步骤既不消耗配额也不触发冷却。`cooldownSteps`（默认 0）是已计数切换之后必须经过的已完成步骤数。`reserveTokens`（默认 2048）是检查目标窗口时叠加到目标 route 估算值上的系统提示词与输出预算。 `oneStep`（默认 false）让候选模型只作用于一个步骤：下一步以 Session 的第一个非候选基线做判断与上报；若该步骤本来就运行在候选模型上，再次选择同一候选只延续同一 episode，不重复消耗配额。`escalateOnFailure`（默认 true，仅在 `oneStep` 下生效）会在候选步骤的工具批次出现失败调用或失败测试时，由宿主直接回到该基线且不发起原生调用，记为 `abstained`/`auto_escalated`。
 - 配置 `routeFitThreshold` 时会附加 companion Noul 问题，并把低于阈值的概率视为弃权。省略该字段就省略该问题；阈值仍是一个显式策略决定，而不是接口事实。
@@ -255,6 +272,7 @@ Agent Loop hook 只改变一个步骤。它从不追加 `model/selection`，因�
 | [`src/service.ts`](src/service.ts) | 模式策略、回答映射、遥测、一次性任务起点绑定、loop 步骤决策、两种触发边界上的宿主执行路由 |
 | [`src/execution.ts`](src/execution.ts) | 执行标签、三段式 Decision state、身份匿名化与就地脱敏、固定双标签问题、回答映射、cheap 任务包与 state 摘要 |
 | [`src/handoff.ts`](src/handoff.ts) | 从父 Session 与更早的 cheap 回答构造的确定性、有界执行上下文交接 |
+| [`src/handoff-summary.ts`](src/handoff-summary.ts) | 通过配置的 cheap route 执行一次可选的、无工具的交接说明请求 |
 | [`src/pre-step.ts`](src/pre-step.ts) | `agent/pre-step` 监听器：在父 Agent 的下一次请求之前提问，并把一条结算交给恢复后的步骤 |
 | [`src/auto.ts`](src/auto.ts) | 可选的旧版 `tools/pre-execute` 监听器：把一个父模型响应变成一个被判断的批次，以及接管拒绝 |
 | [`src/prompt.ts`](src/prompt.ts) | 仅面向父 Agent 的工作意图系统提示词 section 及其分配顺序 |
@@ -329,11 +347,11 @@ Decision 读取三个事实和一个固定问题。三个事实是：正在运�
 
 #### 模型看到什么
 
-子 Agent 收到上文所述的有界执行上下文：任务与宿主约束、父 Agent 最近的推理与助手文本、被选中的已结算工具结果及其目标、更早的 cheap 回答，以及已改动的路径。它看不到父 Agent 隐藏的系统提示词、其它 provider 的 replay state，以及仅面向父 Agent 的工作意图规则。loop 提供的 handoff 仍使用更窄的任务包（意图、仓库路径、已改动路径、验收命令）。父 Agent 不会收到子 Agent 身份或过程通知。
+子 Agent 收到上文所述的有界执行上下文：任务与宿主约束、父 Agent 最近的推理与助手文本、被选中的已结算工具结果及其目标、更早的 cheap 回答，以及已改动的路径。启用交接说明时，子 Agent 消息的第一节是说明原文，随后是原始任务与修正；确定性交接只携带其余上下文，不再重复用户对话。它看不到父 Agent 隐藏的系统提示词、其它 provider 的 replay state，以及仅面向父 Agent 的工作意图规则。loop 提供的 handoff 仍使用更窄的任务包（意图、仓库路径、已改动路径、验收命令）。父 Agent 不会收到子 Agent 身份或过程通知。
 
 #### Token 影响
 
-子 Agent 为自己的 Session 付费，其中包括受 `delegation.handoff.maxChars` 约束的交接文本和预留的报告请求。其 token 按候选模型计价，不进入父上下文；完成通知会把子 Agent 交付的回答追加到父 Session。
+子 Agent 为自己的 Session 付费，其中包括受 `delegation.handoff.maxChars` 约束的交接文本和预留的报告请求。启用交接说明时，配置的 cheap route 还会支付一次有界请求，其输出进入子 Agent 的首条 user 消息；这次请求的 usage 单独记录，不计作执行者的工作。子 Agent 的 token 按候选模型计价，不进入父上下文；完成通知会把子 Agent 交付的回答追加到父 Session。
 
 #### KV Cache 影响
 
@@ -357,7 +375,8 @@ Decision 读取三个事实和一个固定问题。三个事实是：正在运�
 - **不持久化完整原生回答。** 只有结果、拒绝码、用量状态、计时、Agent Loop 步骤与结构化逐项诊断（选项 id、状态或原因）进入 Session。原生回答原文、工具参数与工具输出正文被有意排除。
 - **端点由运维负责。** 插件要求完整的工作空间专属 URL，不会从密钥推断地域或工作空间。
 - **工具证据仅为元数据。** 执行 state 携带运行标签、产生该批次的响应推理，以及每个工具的名称、路径、操作与状态；观测到的工具结果、其文本和任务本身只留在宿主审计与执行者的任务包中。记录的状态只描述宿主观察到什么，不代表工作取得了什么成果。
-- **交接是选取的，不是摘要生成的。** 宿主只复制并约束 Session 中已有的事实，绝不要求模型产出任务包、结论或子任务。由此带来的后果是：选取可能包含该工作段并不需要的结果，也可能漏掉它需要的结果——只有符合 `handoff.maxChars` 的最新条目会被携带，省略条数会被说明，执行者也会被告知文本可能不完整。当某项检查依赖精确的当前内容时，它不能替代执行者自己的读取。
+- **交接是选取的，不是摘要生成的。** 宿主只复制并约束 Session 中已有的事实，绝不要求模型产出任务包、结论或子任务。由此带来的后果是：选取可能包含该工作段并不需要的结果，也可能漏掉它需要的结果——只有符合 `handoff.maxChars` 的最新条目会被携带，省略条数会被说明，执行者也会被告知文本可能不完整。当某项检查依赖精确的当前内容时，它不能替代执行者自己的读取。可选的交接说明是唯一由模型写入的附加内容；它依据提供的材料描述工作，可能不完整、错误或过于具体，宿主既不验证也不重试。
+- **交接说明是一次未经验证的模型调用。** 启用后，每个共享现场 cheap 段前多一次请求，并且该段依赖这次请求返回非空文本。失败、空输出、超时或取消时，该边界回退给父 Agent；它不是任务包生成保证，一次成功也不能证明后续工作质量。说明只能看到原始任务、用户修正和 Decision state，看不到源码或工具结果。
 - **报告请求是一次真实的模型请求。** `wrapUp.reserveRequests` 从工作段自身的 `maxRequests` 中扣除，因此正常工作段的工作请求比配置总数少一次。报告同样消耗 token 与墙钟时间。预留不是免费容量；忽略停止指令的模型会消耗预留，却不产出结论。
 - **工具是通过作用域限制隐藏的，而不只是靠请求 schema。** 宿主在报告步骤对子 Agent 拒绝所有全局注册的工具，因此后续的 `read`、`edit` 或后台任务都无法启动。注册在子 Agent 自身作用域中的工具仍会对其可见；随附组合没有这样做。
 - **绝不会为了报告延长工作。** 取消、轮次中止或硬截止时间到来时立即结算。只有在运行仍然健康时才能使用报告预留。
