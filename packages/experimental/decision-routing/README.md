@@ -80,7 +80,7 @@ Mount the function plugin on the same Loader context as the `llm` service and, f
         maxTools: 12
         perAnswerChars: 2000
       handoffSummary:
-        enabled: false
+        enabled: true
         timeoutMs: 60000
       candidates:
         - id: small
@@ -137,7 +137,7 @@ A read-only earlier segment therefore contributes its delivered answer to the ne
 
 <a id="handoff-note"></a>
 ### Handoff note
-The deterministic handoff names the original task but cannot say which piece of it the next segment should advance. `delegation.handoffSummary.enabled` (default `false`) adds one tool-less model request before a shared-workspace cheap segment and delivers its text as the executor's first section:
+The deterministic handoff names the original task but cannot say which piece of it the next segment should advance. `delegation.handoffSummary.enabled` defaults to `true` for `shared_workspace` and `false` for `legacy`; when on, it adds one tool-less model request before a shared-workspace cheap segment and delivers its text as the executor's first section:
 
 - The request targets the configured cheap candidate's exact provider, model, effort, and credentials through `ctx.llm.stream()`, with one user message and `tools: []`. It is not an Agent activation: it has no tools, goal, child Session, `send_message`, or second candidate.
 - The input is the original user task, the user's later corrections, and the exact state submitted with that boundary's Decision. The task is read from the claimed step messages at the first boundary and from the published Session afterwards; host settlements and developer notices are never treated as the task. No system prompt, tool argument, tool result, source tree, or report is added.
@@ -188,7 +188,7 @@ This is a soft constraint. The host neither verifies that the statement is true 
 - `maxToolSummaryBytes` is required when `stages.agentLoop` is enabled and must be smaller than `maxStateBytes`. It bounds the recent tool-result summary carried in the loop `state`; the newest results are kept.
 - `candidates` is the complete allowlist. A candidate is submitted only when its provider route is registered, the provider's advertised model catalog lists its exact `provider`/`model`, its declared input modalities accept `text`, and its configured `effort`, when present, is one the target model declares. Exact-route metadata alone is not evidence of existence: an adapter may answer an unknown id with generic metadata. A candidate outside the list, or one that fails these checks, is never offered.
 - `delegation.continuation` selects the settlement: `legacy` (default) reserves a final report and classifies the result; `shared_workspace` reserves nothing and hands the workspace back as recorded facts. The shared mode requires the pre-generation trigger and rejects a configured `wrapUp` at load.
-- `delegation.handoffSummary.enabled` defaults to `false` and `timeoutMs` defaults to 60000. The note is available only with `shared_workspace`; enabling it under `legacy` fails at load instead of silently changing nothing. The timeout is one client deadline for the one request and does not extend the executor's limits.
+- `delegation.handoffSummary.enabled` defaults to `true` for `shared_workspace` and `false` for `legacy`; `timeoutMs` defaults to 60000. The note is available only with `shared_workspace`; explicitly enabling it under `legacy` fails at load instead of silently changing nothing. The timeout is one client deadline for the one request and does not extend the executor's limits.
 - `effortSelection` and `modelSwitch` default to `shadow` and independently gate their judgment. `off` omits that native question. The global `mode` must also be `apply` for either feature to change the selection.
 - `modelSwitchLimits` bounds automatic loop route switches. `maxPerTask` (default 1) is the switch budget for one task run, and a zero budget blocks the first attempt; a switch counts only once its step opens, so a rejected, emptied, or cancelled step never spends budget or starts the cooldown. `cooldownSteps` (default 0) is the number of completed steps that must pass after a counted switch. `reserveTokens` (default 2048) is the system-prompt and output budget added to the target-route estimate when the target window is checked. `oneStep` (default false) makes a candidate selection apply to one step: the next step is reasoned and reported from the Session's first non-candidate baseline, and re-selecting the same candidate while the step already runs on it continues the same episode without spending quota. `escalateOnFailure` (default true, ignored unless `oneStep`) takes a candidate step whose tool batch produced a failed call or a failing test back to that baseline without a native call, recorded as `abstained` with `auto_escalated`.
 - `routeFitThreshold`, when configured, adds the companion Noul question and treats probabilities below the threshold as an abstention. Omitting it omits the question; the threshold remains an explicit policy decision rather than an interface fact.

@@ -311,6 +311,7 @@ async function setup(options: {
         maxConversation: 6,
         perConversationChars: 2_000,
       },
+      handoffSummary: { enabled: false, timeoutMs: 2_000 },
       artifactDir: join(auditDir, 'segments'),
       auditPath: delegationAuditPath,
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],

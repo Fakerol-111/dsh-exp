@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-这个实验性插件在新建 headless 任务、创建 Agent 之前，向阿里云百炼 `decision-model-preview` 发起一次原生 System One 请求；此后在每个经过工具工作的 Agent Loop 步骤上再发起一次。任务起点可以保持当前思考档位、调整档位，或切换到配置白名单中的一个执行模型。loop 中，当前模型的思考档位可以生效，并且仅在对同 Provider 候选完成全部切换检查后，才允许把建议应用到执行 route；此外还可以把父 Agent 声明的下一段工作意图交给白名单候选，在私有的一次性执行中完成。loop 阶段启用时，父 Agent 提示词还会要求在开始一组相关工具调用前声明一行简短的工作意图，loop Decision 会判断该意图是否足够清晰。路由默认关闭，`shadow` 只记录建议，`apply` 只在原生回答能映射到已声明能力时改变请求。可选的交接说明会在共享现场 cheap 段启动前，用配置的 cheap 模型做一次无工具请求，写出当前工作的简短说明；该功能默认关闭。
+这个实验性插件在新建 headless 任务、创建 Agent 之前，向阿里云百炼 `decision-model-preview` 发起一次原生 System One 请求；此后在每个经过工具工作的 Agent Loop 步骤上再发起一次。任务起点可以保持当前思考档位、调整档位，或切换到配置白名单中的一个执行模型。loop 中，当前模型的思考档位可以生效，并且仅在对同 Provider 候选完成全部切换检查后，才允许把建议应用到执行 route；此外还可以把父 Agent 声明的下一段工作意图交给白名单候选，在私有的一次性执行中完成。loop 阶段启用时，父 Agent 提示词还会要求在开始一组相关工具调用前声明一行简短的工作意图，loop Decision 会判断该意图是否足够清晰。路由默认关闭，`shadow` 只记录建议，`apply` 只在原生回答能映射到已声明能力时改变请求。交接说明在共享现场 cheap 段启动前，用配置的 cheap 模型做一次无工具请求，写出当前工作的简短说明；它在共享现场下默认开启，在 legacy 结算下不可用。
 
 ## 目录
 
@@ -80,7 +80,7 @@ kind: "package-bundle"
         maxTools: 12
         perAnswerChars: 2000
       handoffSummary:
-        enabled: false
+        enabled: true
         timeoutMs: 60000
       candidates:
         - id: small
@@ -140,7 +140,7 @@ Decision 的 state 保持最小，执行者的输入则不然。在 cheap 工作
 <a id="handoff-note"></a>
 ### 交接说明
 
-确定性交接会写明原始任务，但无法说明下一段应推进哪一件具体工作。`delegation.handoffSummary.enabled`（默认 `false`）在共享现场 cheap 段启动前增加一次无工具模型请求，并把返回文本作为执行者消息的第一节：
+确定性交接会写明原始任务，但无法说明下一段应推进哪一件具体工作。`delegation.handoffSummary.enabled` 在 `shared_workspace` 下默认 `true`、在 `legacy` 下默认 `false`；开启时会在共享现场 cheap 段启动前增加一次无工具模型请求，并把返回文本作为执行者消息的第一节：
 
 - 请求通过 `ctx.llm.stream()` 使用配置的 cheap 候选的准确 provider、model、effort 与凭据，只带一条 user 消息和 `tools: []`。它不是 Agent activation：没有工具、目标、子 Session、`send_message` 或第二个候选。
 - 输入是原始用户任务、用户后续修正，以及该边界实际发给 Decision 的同一份 state。首次边界从 claimed 步骤消息读取任务，之后从已发布的 Session 读取；宿主结算消息和 developer notice 绝不会被当成任务。不加入 system prompt、工具参数、工具结果、源码或历史报告。
@@ -192,7 +192,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 - 启用 `stages.agentLoop` 时 `maxToolSummaryBytes` 必填，且必须小于 `maxStateBytes`。它限制 loop `state` 中携带的近期工具结果摘要；较新的结果优先保留。
 - `candidates` 是完整白名单。只有 provider route 已注册、该 provider 对外提供的模型目录包含精确的 `provider`/`model`、声明的输入模态接受 `text`、且配置的 `effort`（若存在）确实由目标模型声明时，候选才会被提交。精确 route 元数据本身不构成存在性证据：适配器可能为未知 ID 返回通用元数据。白名单之外或未通过检查的候选永远不会出现在请求中。
 - `delegation.continuation` 选择结算方式：`legacy`（默认）预留最终报告并对结果分类；`shared_workspace` 不做预留，把现场作为已记录事实交回。新模式要求生成前触发，并在加载时拒绝配置 `wrapUp`。
-- `delegation.handoffSummary.enabled` 默认 `false`，`timeoutMs` 默认 60000。交接说明只适用于 `shared_workspace`；在 `legacy` 下启用会在加载时失败，而不是静默地不产生任何变化。超时是这一次请求的客户端总截止时间，不会扩展执行者的限额。
+- `delegation.handoffSummary.enabled` 在 `shared_workspace` 下默认 `true`、在 `legacy` 下默认 `false`；`timeoutMs` 默认 60000。交接说明只适用于 `shared_workspace`；在 `legacy` 下显式启用会在加载时失败，而不是静默地不产生任何变化。超时是这一次请求的客户端总截止时间，不会扩展执行者的限额。
 - `effortSelection` 与 `modelSwitch` 默认为 `shadow`，分别控制各自的判断。`off` 会省略对应原生问题。两个功能要改变选择，全局 `mode` 也必须是 `apply`。
 - `modelSwitchLimits` 限制 loop 中的自动换模。`maxPerTask`（默认 1）是一个任务 run 的换模配额，配额为零时第一次切换也会被阻止；切换只有在其步骤真正开启后才计数，因此被拒绝、清空或取消的步骤既不消耗配额也不触发冷却。`cooldownSteps`（默认 0）是已计数切换之后必须经过的已完成步骤数。`reserveTokens`（默认 2048）是检查目标窗口时叠加到目标 route 估算值上的系统提示词与输出预算。 `oneStep`（默认 false）让候选模型只作用于一个步骤：下一步以 Session 的第一个非候选基线做判断与上报；若该步骤本来就运行在候选模型上，再次选择同一候选只延续同一 episode，不重复消耗配额。`escalateOnFailure`（默认 true，仅在 `oneStep` 下生效）会在候选步骤的工具批次出现失败调用或失败测试时，由宿主直接回到该基线且不发起原生调用，记为 `abstained`/`auto_escalated`。
 - 配置 `routeFitThreshold` 时会附加 companion Noul 问题，并把低于阈值的概率视为弃权。省略该字段就省略该问题；阈值仍是一个显式策略决定，而不是接口事实。

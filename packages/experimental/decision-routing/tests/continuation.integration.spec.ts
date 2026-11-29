@@ -192,6 +192,8 @@ async function setup(options: {
   readonly maxTokens?: number
   readonly maxPerTask?: number
   readonly handoffSummary?: { readonly enabled: boolean; readonly timeoutMs: number }
+  /** Omit the field so the shared-continuation default applies. */
+  readonly defaultHandoffSummary?: boolean
 }): Promise<Harness> {
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-continuation-'))
   activeDir = workspace
@@ -310,6 +312,8 @@ async function setup(options: {
     }),
   ]) ctx.tools.register(tool)
   process.env[KEY_ENV] = 'test-key'
+  const handoffSummary = options.handoffSummary
+    ?? (options.defaultHandoffSummary === true ? undefined : { enabled: false, timeoutMs: 2_000 })
   await ctx.plugin(plugin, {
     enabled: true,
     mode: 'apply',
@@ -345,7 +349,7 @@ async function setup(options: {
         maxConversation: 6,
         perConversationChars: 2_000,
       },
-      ...options.handoffSummary === undefined ? {} : { handoffSummary: options.handoffSummary },
+      ...handoffSummary === undefined ? {} : { handoffSummary },
       artifactDir: join(auditDir, 'segments'),
       auditPath: join(auditDir, 'delegation-audit.jsonl'),
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],
@@ -607,11 +611,12 @@ describe('optional handoff note', () => {
   const TASK = 'Fix the abort path in FetchBodyUtility.ts and keep the retry behavior.'
   const SUMMARY = '接着处理 `src/fetch.ts` 的 abort 分支：先在入口补上状态判断，再运行现有检查确认不会吞掉错误。'
 
-  it('leaves the original flow unchanged when the option is off', async () => {
+  it('leaves the original flow unchanged when explicitly disabled', async () => {
     const harness = await setup({
       parentScript: [() => messageChunks('done')],
       childScript: [() => messageChunks('continued')],
       labels: ['cheap'],
+      handoffSummary: { enabled: false, timeoutMs: 2_000 },
     })
     send(harness.agent, TASK)
     await harness.agent.whenIdle()
@@ -620,6 +625,24 @@ describe('optional handoff note', () => {
     expect(harness.childPrompts).toHaveLength(1)
     expect(harness.childPrompts[0]).not.toContain('本次接续工作')
     expect(summaryAudits(harness)).toHaveLength(0)
+  })
+
+  it('asks for a note by default on the shared continuation', async () => {
+    const harness = await setup({
+      parentScript: [() => messageChunks('done')],
+      childScript: [
+        () => messageChunks(SUMMARY),
+        () => messageChunks('continued the default note'),
+      ],
+      labels: ['cheap'],
+      defaultHandoffSummary: true,
+    })
+    send(harness.agent, TASK)
+    await harness.agent.whenIdle()
+
+    expect(summaryAudits(harness)).toHaveLength(1)
+    expect(summaryAudits(harness)[0]?.['output']).toBe(SUMMARY)
+    expect(harness.childPrompts[0]).toContain(SUMMARY)
   })
 
   it('does not ask for a note when the Decision selects strong', async () => {
@@ -866,8 +889,18 @@ describe('shared-workspace configuration', () => {
     expect(() => resolveConfig(config)).toThrow(/runs before generation/u)
   })
 
-  it('defaults the handoff note off', () => {
+  it('defaults the handoff note on for the shared continuation', () => {
     const resolved = resolveConfig(baseConfig())
+    expect(resolved.delegation?.handoffSummary).toEqual({ enabled: true, timeoutMs: 60_000 })
+  })
+
+  it('defaults the handoff note off for the legacy continuation', () => {
+    const resolved = resolveConfig(baseConfig({ continuation: 'legacy' }))
+    expect(resolved.delegation?.handoffSummary).toEqual({ enabled: false, timeoutMs: 60_000 })
+  })
+
+  it('accepts an explicit opt-out on the shared continuation', () => {
+    const resolved = resolveConfig(baseConfig({ handoffSummary: { enabled: false } }))
     expect(resolved.delegation?.handoffSummary).toEqual({ enabled: false, timeoutMs: 60_000 })
   })
 

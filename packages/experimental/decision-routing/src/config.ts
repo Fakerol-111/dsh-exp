@@ -569,7 +569,7 @@ function resolveHandoff(config: DecisionHandoffConfig | undefined): HandoffLimit
  * work the executor's initial message otherwise states only as "continue the
  * original task". Enabling it under the legacy settlement would leave the
  * declared-segment package unchanged, so the configuration fails instead.
- * @param config - configured note policy, or undefined for the default off.
+ * @param config - configured note policy, or undefined for the mode default.
  * @param continuation - resolved settlement mode.
  * @returns the validated note policy.
  * @throws when the deadline is invalid or the mode cannot carry the note.
@@ -578,7 +578,10 @@ function resolveHandoffSummary(
   config: DecisionHandoffSummaryConfig | undefined,
   continuation: DecisionContinuationMode,
 ): ResolvedHandoffSummaryConfig {
-  const enabled = config?.enabled ?? false
+  // The note is part of the shared-workspace continuation, so it defaults on
+  // exactly where it can run. Legacy has no place to deliver it and therefore
+  // defaults off; explicitly enabling it there still fails below.
+  const enabled = config?.enabled ?? (continuation === 'shared_workspace')
   const timeoutMs = config?.timeoutMs ?? 60_000
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
     throw new Error('decision-routing: delegation.handoffSummary.timeoutMs must be a positive integer')

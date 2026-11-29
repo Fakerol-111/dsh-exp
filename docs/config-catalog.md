@@ -1239,15 +1239,20 @@ export type DecisionContinuationMode = 'legacy' | 'shared_workspace'
 /**
  * Optional one-shot handoff note before a shared-workspace cheap segment.
  *
- * It is off by default. When enabled, the host asks the configured cheap model
- * once, without tools, for a short natural-language description of the current
- * work, and delivers that text verbatim as the executor's "本次接续工作"
- * section. The request uses the cheap route's own provider, model, effort, and
- * credentials; it is not another Agent and it cannot call tools or message
- * anyone.
+ * It defaults on for `shared_workspace` and off for `legacy`, which has no
+ * delivery point for the note. When enabled, the host asks the configured
+ * cheap model once, without tools, for a short natural-language description of
+ * the current work, and delivers that text verbatim as the executor's
+ * "本次接续工作" section. The request uses the cheap route's own provider,
+ * model, effort, and credentials; it is not another Agent and it cannot call
+ * tools or message anyone.
  */
 export interface DecisionHandoffSummaryConfig {
-  /** Whether the host asks for one handoff note before a cheap segment; defaults to false. */
+  /**
+   * Whether the host asks for one handoff note before a cheap segment. Defaults
+   * to `true` for `shared_workspace` and `false` for `legacy`; explicitly
+   * enabling it under `legacy` fails at load.
+   */
   readonly enabled?: boolean
   /** Complete deadline for that one request, in milliseconds; defaults to 60000. */
   readonly timeoutMs?: number
