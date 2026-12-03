@@ -212,14 +212,17 @@ class RecordingAdapter extends LlmAdapter {
     }
     if (toolCall && this.#toolCallsRemaining > 0) {
       this.#toolCallsRemaining -= 1
-      const callId = brandString<ToolCallId>('decision-routing-probe')
-      const args = JSON.stringify({ file_path: 'probe.txt' })
-      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield { type: 'tool-call-delta', index: 0, id: callId, name: 'read', argumentsDelta: args }
-      yield {
-        type: 'block-end',
-        index: 0,
-        block: { type: 'tool-call', id: callId, name: 'read', arguments: args },
+      const files = env('DECISION_ROUTING_CONTEXT_TEST') === '1' ? ['probe.txt', 'unrelated.txt'] : ['probe.txt']
+      for (const [index, file] of files.entries()) {
+        const callId = brandString<ToolCallId>(index === 0 ? 'decision-routing-probe' : 'decision-routing-unrelated')
+        const args = JSON.stringify({ file_path: file })
+        yield { type: 'block-start', index, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index, id: callId, name: 'read', argumentsDelta: args }
+        yield {
+          type: 'block-end',
+          index,
+          block: { type: 'tool-call', id: callId, name: 'read', arguments: args },
+        }
       }
       yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 1 } }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }

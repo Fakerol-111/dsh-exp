@@ -124,6 +124,22 @@ At an enabled pre-generation cheap boundary, the host sends one request on `agen
 
 Automatic executors use `delegation.childTools.allow`, defaulting to `read`, `grep`, `glob`, `edit`, `write`, and `pwsh`, even when an enabled package attempt falls back. The child may read other files but is instructed to edit only the listed paths, stop before widening scope, keep each edit replacement within 20 lines, avoid networking and background commands, and report changed files. These instructions do not sandbox shell access. Explicit `request_delegation` and `tool_batch` keep their inherited tools. See [`task-package.ts`](src/task-package.ts) and `buildTaskPackageBrief` in [`delegation.ts`](src/delegation.ts) for the fixed text.
 
+The configuration below enables evidence selection through the configured Decision endpoint for successful pre-generation packages.
+
+```yaml
+execution:
+  package:
+    contextSelection:
+      enabled: true
+      maxCandidates: 8
+      minProbability: 0.7
+delegation:
+  childTools:
+    allow: [read, grep, glob, edit, write]
+```
+
+The host retains up to `maxCandidates` distinct successful read, search, or test excerpts from the parent's current turn. It sends a bounded task excerpt, the subtask goal, entry paths, and candidate excerpts in one separate native Noul request under `maxStateBytes` and the configured Decision deadline. This request can contain source excerpts and test output. The child receives the original task and the highest-scored eligible results under `delegation.handoff.maxChars` and `maxTools`. An unavailable answer keeps the task-only handover. If the original task cannot fit, the host uses the short package. `delegation/start.contextSelection` records how many candidates were submitted, which result sequences and paths reached the child, the added size, and any fallback reason.
+
 The legacy handoff, used when packages are disabled or fail and on explicit tool delegation, carries:
 
 - the original task and host constraints, the parent's latest completed reasoning, and its latest assistant text;
@@ -330,11 +346,11 @@ None on the parent prefix from the judgment itself. A `cheap` settlement changes
 
 #### What the model sees
 
-A successful automatic package gives the child only the short goal, entry paths, repository path, changed files, fixed instructions, and budget. No parent conversation, tool results, handoff text, or seed is copied. Failure or a disabled package retains the legacy bounded execution context; explicit `request_delegation` retains its existing package. The parent receives no child identity or progress notice.
+A successful automatic package gives the child the short goal, entry paths, repository path, changed files, fixed instructions, and budget. Enabling evidence selection adds the original task and bounded excerpts of selected tool results. Failure or a disabled package retains the legacy bounded execution context; explicit `request_delegation` retains its existing package. The parent receives no child identity or progress notice.
 
 #### Token effect
 
-An enabled automatic package costs one parent-route request at the lowest supported reasoning effort with at most 512 output tokens, including reasoning, before child execution. It preserves the assembled system messages, tools, tool history, and pending step input, then appends the package request as the final user message. This private call writes no parent Session events and executes no tool calls returned by the model. The child pays for its small package and own Session under the candidate model. Legacy fallback carries up to `delegation.handoff.maxChars` of context. Legacy settlement reserves a report request; shared-workspace settlement does not. The child delivery enters the parent as one settlement.
+An enabled automatic package costs one parent-route request at the lowest supported reasoning effort with at most 512 output tokens, including reasoning, before child execution. It preserves the assembled system messages, tools, tool history, and pending step input, then appends the package request as the final user message. This private call writes no parent Session events and executes no tool calls returned by the model. Opt-in evidence selection costs one extra native Decision call when candidates fit. The child pays for its package and own Session under the candidate model. Legacy fallback carries up to `delegation.handoff.maxChars` of context. Legacy settlement reserves a report request; shared-workspace settlement does not. The child delivery enters the parent as one settlement.
 
 #### KV Cache effect
 

@@ -13,6 +13,7 @@ import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
 import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
 import type { HandoffLimits } from './handoff.ts'
+import type { TaskContextSelectionLimits } from './task-context.ts'
 import type { TaskPackageLimits } from './task-package.ts'
 import type {
   DecisionCandidateConfig,
@@ -224,6 +225,11 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       timeoutMs: z.number().step(1).min(1),
       goalChars: z.number().step(1).min(1),
       maxFiles: z.number().step(1).min(1),
+      contextSelection: z.object({
+        enabled: z.boolean(),
+        maxCandidates: z.number().step(1).min(1),
+        minProbability: z.number().min(0).max(1),
+      }),
     }),
     maxDecisionsPerTask: z.number().step(1).min(1),
     cooldownSteps: z.number().step(1).min(0),
@@ -306,6 +312,7 @@ export interface ResolvedExecutionConfig {
   readonly mode: DecisionMode
   readonly trigger: 'pre_generation' | 'tool_batch'
   readonly package: TaskPackageLimits
+  readonly contextSelection?: TaskContextSelectionLimits
   readonly maxDecisionsPerTask: number
   readonly cooldownSteps: number
   readonly labels: ExecutionLabels
@@ -622,15 +629,32 @@ function resolveExecution(
   }
   assertLabelsAnonymized(labels, delegation.candidates)
   const trigger = config?.trigger ?? 'pre_generation'
+  const packageEnabled = config?.package?.enabled ?? true
+  const contextSelection = config?.package?.contextSelection
+  let contextLimits: TaskContextSelectionLimits | undefined
+  if (contextSelection?.enabled === true) {
+    if (!packageEnabled || trigger !== 'pre_generation') {
+      throw new Error('decision-routing: execution.package.contextSelection requires an enabled pre_generation package')
+    }
+    const minProbability = contextSelection.minProbability
+    if (minProbability === undefined || !Number.isFinite(minProbability) || minProbability < 0 || minProbability > 1) {
+      throw new Error('decision-routing: execution.package.contextSelection.minProbability must be in [0, 1]')
+    }
+    contextLimits = {
+      maxCandidates: positiveInteger('execution.package.contextSelection.maxCandidates', contextSelection.maxCandidates ?? 0),
+      minProbability,
+    }
+  }
   return {
     mode,
     trigger,
     package: {
-      enabled: config?.package?.enabled ?? true,
+      enabled: packageEnabled,
       timeoutMs: positiveInteger('execution.package.timeoutMs', config?.package?.timeoutMs ?? 30_000),
       goalChars: positiveInteger('execution.package.goalChars', config?.package?.goalChars ?? 200),
       maxFiles: positiveInteger('execution.package.maxFiles', config?.package?.maxFiles ?? 8),
     },
+    ...contextLimits === undefined ? {} : { contextSelection: contextLimits },
     maxDecisionsPerTask,
     cooldownSteps,
     labels,

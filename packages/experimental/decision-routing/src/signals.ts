@@ -4,8 +4,8 @@
  * The tracker reads only typed event fields and extracts whitelisted facts:
  * tool names and statuses, changed paths, command categories, test counts,
  * repeated error identities, the latest todo plan, and the last assistant
- * claim. Raw tool arguments, stdout, file contents, and diffs never enter the
- * native Decision state.
+ * claim. The routing state keeps tool metadata. An opt-in handover consumer
+ * can separately read bounded excerpts of current-turn tool results.
  *
  * @module @deepseek-ai/dsh-decision-routing/signals
  */
@@ -13,6 +13,7 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { boundHandoffText } from './handoff.ts'
 import { toolOperation, toolPaths, workspaceRelative } from './tool-meta.ts'
 
 export { workspaceRelative } from './tool-meta.ts'
@@ -75,6 +76,14 @@ export interface SessionSignals {
   repeatedErrors: number
 }
 
+/** One bounded result excerpt and its source in the current parent turn. */
+export interface TaskEvidence {
+  readonly seq: number
+  readonly tool: string
+  readonly paths: readonly string[]
+  readonly excerpt: string
+}
+
 /** A tool call's whitelisted facts, held until its result arrives. */
 interface PendingCall {
   readonly tool: string
@@ -87,6 +96,7 @@ interface PendingCall {
 
 /** Tool names whose call can change a file's content. */
 const MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
+const EVIDENCE_READ_TOOLS = new Set(['read', 'grep', 'glob'])
 
 /**
  * Whether one tool call can change file contents. The host-triggered execution
@@ -215,12 +225,18 @@ function resultText(content: readonly ContentBlock[]): string {
 }
 
 /**
- * Incrementally tracks the bounded facts one Session makes durable. A tracker
- * never holds model-facing bodies beyond the latest assistant claim.
+ * Tracks current-turn routing facts and opt-in tool evidence from committed
+ * events. Evidence for a child handover is stored apart from routing signals.
  */
 export class SessionSignalTracker {
   private readonly bySession = new WeakMap<Session, SessionSignals>()
   private readonly calls = new WeakMap<Session, Map<string, PendingCall>>()
+  private readonly evidence = new WeakMap<Session, readonly TaskEvidence[]>()
+
+  /**
+   * @param evidenceLimits - opt-in bounds for retained tool excerpts.
+   */
+  constructor(private readonly evidenceLimits?: { readonly maxCandidates: number; readonly perToolChars: number }) {}
 
   /**
    * Read the current facts for one Session.
@@ -243,6 +259,16 @@ export class SessionSignalTracker {
   forget(session: Session): void {
     this.bySession.delete(session)
     this.calls.delete(session)
+    this.evidence.delete(session)
+  }
+
+  /**
+   * Read the retained excerpts for the current turn.
+   * @param session - Session that produced the tool results.
+   * @returns bounded, deduplicated evidence, newest first.
+   */
+  taskEvidence(session: Session): readonly TaskEvidence[] {
+    return this.evidence.get(session) ?? []
   }
 
   /**
@@ -273,6 +299,7 @@ export class SessionSignalTracker {
         signals.lastReasoning = ''
         signals.claimStep = 0
         this.calls.set(session, new Map())
+        this.evidence.delete(session)
         return
       case 'step/start':
         signals.step = event.data.step
@@ -351,6 +378,7 @@ export class SessionSignalTracker {
       ...pending?.operation === undefined ? {} : { operation: pending.operation },
       ...tests === undefined ? {} : { tests },
     }
+    if (pending !== undefined && outcome.ok) this.retainEvidence(session, event.seq, pending, text)
     const batch = signals.batches.find(entry => entry.step === event.data.step)
     if (batch === undefined) {
       signals.batches.push({ step: event.data.step, outcomes: [outcome] })
@@ -374,5 +402,16 @@ export class SessionSignalTracker {
         : 1
       signals.lastError = { tool: outcome.tool, code }
     }
+  }
+
+  private retainEvidence(session: Session, seq: number, call: PendingCall, text: string): void {
+    const limits = this.evidenceLimits
+    if (limits === undefined || session.header.origin === 'subagent') return
+    if (!EVIDENCE_READ_TOOLS.has(call.tool) && call.commandClass !== 'test') return
+    const excerpt = boundHandoffText(text.trim(), limits.perToolChars).text
+    if (excerpt === '' || excerpt.length > limits.perToolChars) return
+    const previous = this.taskEvidence(session).filter(item =>
+      item.tool !== call.tool || item.paths.join('\u0000') !== call.paths.join('\u0000') || item.excerpt !== excerpt)
+    this.evidence.set(session, [{ seq, tool: call.tool, paths: call.paths, excerpt }, ...previous].slice(0, limits.maxCandidates))
   }
 }

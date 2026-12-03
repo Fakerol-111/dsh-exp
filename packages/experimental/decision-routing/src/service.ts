@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
+import { selectTaskContext } from './task-context.ts'
 import { requestTaskPackage } from './task-package.ts'
 import type { TaskPackagePrefix } from './task-package.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -258,7 +259,7 @@ export class DecisionRoutingService extends Service {
   /** Batch boundary of the most recent parent model response, one judgment per batch. */
   private readonly executionBoundaries = new WeakMap<Session, ExecutionBoundary>()
   /** Bounded structured evidence read from Session events. */
-  private readonly signals = new SessionSignalTracker()
+  private readonly signals: SessionSignalTracker
   /** Private work-segment execution; absent when delegation is off. */
   private readonly delegation: DelegationController | undefined
 
@@ -273,6 +274,10 @@ export class DecisionRoutingService extends Service {
     this.delegation = config.delegation === undefined
       ? undefined
       : new DelegationController(ctx, config.delegation)
+    const contextSelection = config.execution?.contextSelection
+    this.signals = new SessionSignalTracker(contextSelection === undefined || config.delegation === undefined
+      ? undefined
+      : { maxCandidates: contextSelection.maxCandidates, perToolChars: config.delegation.handoff.perToolChars })
     ctx.on('session/event', (session, event) => {
       this.signals.observe(session, event)
       if (event.type === 'model/selection') {
@@ -1025,11 +1030,12 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
+    const task = currentTask(session, input.messages ?? [])
     const packageForChild = delegation.continuation === 'shared_workspace'
       ? continuationPackage({ step: input.step })
       : pending === undefined
         ? generationPackage({
-          task: currentTask(session, input.messages ?? []),
+          task,
           recentReasoning,
           lastAssistant: signals.lastAssistant,
           recent,
@@ -1039,7 +1045,7 @@ export class DecisionRoutingService extends Service {
         : executionPackage({ recentReasoning, recent, batch: pending })
     const seed = delegation.continuation === 'shared_workspace'
       ? {
-        task: currentTask(session, input.messages ?? []),
+        task,
         conversation: claimedConversation(input.messages ?? []),
       }
       : undefined
@@ -1047,6 +1053,34 @@ export class DecisionRoutingService extends Service {
       ? await requestTaskPackage(this.ctx, input.agent, execution.package,
         resolve(session.header.cwd ?? process.cwd()), input.signal, input.requestPrefix)
       : undefined
+    const selection = execution.contextSelection
+    const pkg = taskPackage?.package
+    const taskContext = selection === undefined || pkg === undefined ? undefined : await selectTaskContext({
+      task, pkg, evidence: this.signals.taskEvidence(session), selection, limits: delegation.handoff, maxStateBytes,
+    }, async (request) => {
+      const contextDeadline = startDeadline(route.timeoutMs)
+      try {
+        return await client.decide(
+          { model: route.model, ...request },
+          AbortSignal.any([input.signal, contextDeadline.signal]),
+          input.signal,
+          contextDeadline.signal,
+          undefined,
+          { decisionId, stage: 'subagent_context' },
+        )
+      } catch (error: unknown) {
+        if (input.signal.aborted) return { kind: 'failure', reason: 'cancelled' }
+        throw error
+      } finally {
+        contextDeadline.dispose()
+      }
+    })
+    if (taskContext !== undefined && input.signal.aborted) {
+      this.executionAudit({
+        kind: 'execution/cancelled', ...answered, label, reason: 'cancelled', contextSelection: taskContext.audit,
+      })
+      return { status: 'blocked', reason: 'cancelled', decisionId, label }
+    }
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
       undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
@@ -1059,6 +1093,7 @@ export class DecisionRoutingService extends Service {
         ...taskPackage === undefined ? {} : {
           package: taskPackage.package, packageAudit: taskPackage.audit, restrictTools: execution.package.enabled,
         },
+        ...taskContext === undefined ? {} : { taskContext },
         ...seed === undefined || taskPackage?.package !== undefined ? {} : { seed },
       },
     )

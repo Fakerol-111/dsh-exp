@@ -126,6 +126,22 @@ Decision 永远看不到 provider、model、effort 或凭据。它的 state 恰�
 
 自动执行者使用 `delegation.childTools.allow`，默认仅有 `read`、`grep`、`glob`、`edit`、`write`、`pwsh`；启用的出包请求失败后也应用此限制。子模型可以读其他文件，但收到的说明要求只改入口文件、扩大范围前停止、单次替换不超过 20 行、避免联网与后台命令，并报告改动文件。这些文字约束不隔离 shell 权限。显式 `request_delegation` 与 `tool_batch` 继续继承工具。固定文本见 [`task-package.ts`](src/task-package.ts) 和 [`delegation.ts`](src/delegation.ts) 中的 `buildTaskPackageBrief`。
 
+下方配置为成功生成的 `pre_generation` 任务包启用工具证据选择。
+
+```yaml
+execution:
+  package:
+    contextSelection:
+      enabled: true
+      maxCandidates: 8
+      minProbability: 0.7
+delegation:
+  childTools:
+    allow: [read, grep, glob, edit, write]
+```
+
+宿主最多保留 `maxCandidates` 条父 Agent 本轮成功读取、搜索或测试的去重摘录。任务摘录、子任务目标、入口路径和候选片段通过一次独立的原生 Noul 请求发送，受 `maxStateBytes` 和已配置的 Decision 超时约束。请求可以包含代码片段和测试输出。宿主给子 Agent 保留原始任务，并按相关性从高到低加入符合阈值的证据，整体受 `delegation.handoff.maxChars` 与 `maxTools` 限制。回答不可用时交接只携带原始任务。原始任务超出上限时使用短任务包。`delegation/start.contextSelection` 记录候选数、实际传递的结果序号和路径、交接大小以及回退原因。
+
 关闭出包、出包失败和显式工具委派使用的旧交接携带：
 
 - 原始任务与宿主约束、父 Agent 最近一次已完成的推理，以及它最新的助手文本；
@@ -333,11 +349,11 @@ Decision 读取三个事实和一个固定问题。三个事实是：正在运�
 
 #### 模型看到什么
 
-自动出包成功时，子 Agent 只收到短期目的、入口路径、仓库路径、已改动文件、固定说明与额度，不复制父对话、工具结果、handoff 文本或 seed。失败或关闭出包时保留旧有界执行上下文；显式 `request_delegation` 保留原任务包。父 Agent 不会收到子 Agent 身份或过程通知。
+自动出包成功时，子 Agent 收到短期目的、入口路径、仓库路径、已改动文件、固定说明与额度。启用证据选择时额外携带原始任务和选中的工具结果摘录。失败或关闭出包时保留旧有界执行上下文；显式 `request_delegation` 保留原任务包。父 Agent 不会收到子 Agent 身份或过程通知。
 
 #### Token 影响
 
-启用的自动出包在子执行前增加一次父 route 请求，使用最低可用推理强度，输出最多 512 token（包含思考）。它保留已组装的系统消息、工具、工具历史及本步待接纳输入，只在末尾追加出包 user 消息。这次私有调用不写父 Session 事件，也不执行模型返回的工具调用。子 Agent 的小任务包与自身 Session 按候选模型计费。旧回退携带最多 `delegation.handoff.maxChars` 的上下文。legacy 结算预留报告请求，shared-workspace 结算不预留。子交付以一条结算进入父 Session。
+启用的自动出包在子执行前增加一次父 route 请求，使用最低可用推理强度，输出最多 512 token（包含思考）。它保留已组装的系统消息、工具、工具历史及本步待接纳输入，只在末尾追加出包 user 消息。这次私有调用不写父 Session 事件，也不执行模型返回的工具调用。启用证据选择后，候选材料能放入请求时会额外调用一次原生 Decision。子 Agent 的任务包与自身 Session 按候选模型计费。旧回退携带最多 `delegation.handoff.maxChars` 的上下文。legacy 结算预留报告请求，shared-workspace 结算不预留。子交付以一条结算进入父 Session。
 
 #### KV Cache 影响
 

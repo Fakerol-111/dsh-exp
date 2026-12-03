@@ -40,8 +40,13 @@
         maxToolSummaryBytes: 1024
         execution:
           mode: apply
-          maxDecisionsPerTask: 1
+          maxDecisionsPerTask: !!js "process.env.DECISION_ROUTING_CONTEXT_TEST === '1' ? 2 : 1"
           auditPath: './execution.jsonl'
+          package:
+            contextSelection:
+              enabled: !!js "process.env.DECISION_ROUTING_CONTEXT_TEST === '1'"
+              maxCandidates: 2
+              minProbability: 0.7
         delegation:
           mode: apply
           continuation: shared_workspace
@@ -50,6 +55,10 @@
           timeoutMs: 10000
           maxRequests: 2
           maxTokens: 10000
+          childTools:
+            allow: [read, grep, glob, edit, write]
+          handoff:
+            maxTools: 1
           candidates:
             - id: small
               provider: decision-routing-test

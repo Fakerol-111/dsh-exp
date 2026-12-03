@@ -104,7 +104,10 @@ export interface DecisionDelegationConfig {
   /** Bounded execution-context handoff built from the parent Session and earlier cheap answers. */
   readonly handoff?: DecisionHandoffConfig
   /** Automatic host executor tools; defaults to read, grep, glob, edit, write, pwsh. */
-  readonly childTools?: { readonly allow?: readonly string[] }
+  readonly childTools?: {
+    /** Tool names allowed for the automatic child executor. */
+    readonly allow?: readonly string[]
+  }
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -152,14 +155,27 @@ export interface DecisionExecutionConfig {
   readonly trigger?: 'pre_generation' | 'tool_batch'
   /** Parent-authored handover; enabled by default, with a 30s deadline, 200 code points, and 8 entries. */
   readonly package?: {
+    /** Request the short handover from the parent model. */
     readonly enabled?: boolean
+    /** Deadline in milliseconds for the parent handover request. */
     readonly timeoutMs?: number
+    /** Most code points retained in the handover goal. */
     readonly goalChars?: number
+    /** Most repository-relative entry paths retained in the handover. */
     readonly maxFiles?: number
+    /** Opt-in selection of evidence for the automatic executor. */
+    readonly contextSelection?: {
+      /** Submit a separate Noul batch before launching a packaged executor. */
+      readonly enabled?: boolean
+      /** Most current-turn tool results considered per package. */
+      readonly maxCandidates?: number
+      /** Minimum Noul probability required to include one result. */
+      readonly minProbability?: number
+    }
   }
   /**
-   * Decisions one task run may spend. Required whenever the mode is not `off`,
-   * because every decision is one native call.
+   * Executor-label decisions one task run may spend. Required whenever the
+   * mode is not `off`.
    */
   readonly maxDecisionsPerTask?: number
   /** Completed steps that must pass after a decision before another; defaults to 0. */

@@ -16,6 +16,7 @@ import type { Session, SessionEvent, SessionId, UserMessage } from '@deepseek-ai
 import type { ResolvedDelegationConfig, ResolvedSegmentBudget, ResolvedWrapUpConfig } from './config.ts'
 import { boundHandoffText, buildHandoff, type ConversationEntry, type Handoff, type HandoffStats, type HandoffLimits, type PriorSegmentDelivery } from './handoff.ts'
 import { toolPaths } from './tool-meta.ts'
+import type { TaskContext } from './task-context.ts'
 import type { TaskPackage, TaskPackageAudit } from './task-package.ts'
 import type {
   DecisionCandidateConfig,
@@ -108,6 +109,7 @@ interface FileState {
 
 type FileSnapshot = ReadonlyMap<string, FileState>
 
+/** A declared work segment and its runnable acceptance check. */
 export interface WorkIntent {
   readonly text: string
   readonly acceptance: string
@@ -210,8 +212,11 @@ export function planContinuationBudget(
  * available, and the host asks for it before anything is disposed.
  */
 export class SegmentRunMonitor {
+  /** Settled model responses charged to this segment. */
   requests = 0
+  /** Tokens reported by those responses. */
   tokens = 0
+  /** Responses that omitted token usage. */
   unknownUsage = 0
   private readonly phaseUsage = {
     work: { requests: 0, tokens: 0 },
@@ -232,7 +237,11 @@ export class SegmentRunMonitor {
     private readonly detectRepeatedCalls = true,
   ) {}
 
-  /** Fold one child observation and report a hard stop the host must act on. */
+  /**
+   * Fold one child observation and report a hard stop the host must act on.
+   * @param observation - settled model response or started tool call.
+   * @returns the first hard-stop reason, if a limit has been reached.
+   */
   observe(observation: SegmentObservation): SegmentStop | undefined {
     if (this.stopped) return undefined
     const stop = this.fold(observation)
@@ -240,7 +249,10 @@ export class SegmentRunMonitor {
     return stop
   }
 
-  /** The work-phase limit this segment already reached, if any. */
+  /**
+   * Check whether the segment should move to its reserve for reporting.
+   * @returns the reached work-phase limit while the segment can still report.
+   */
   reachedWorkLimit(): 'request_budget' | 'token_budget' | undefined {
     if (this.stopped) return undefined
     if (this.requests >= this.plan.requests.work) return 'request_budget'
@@ -253,7 +265,10 @@ export class SegmentRunMonitor {
     if (this.phase === 'work') this.phase = 'wrapUp'
   }
 
-  /** Per-phase usage the settlement reports separately. */
+  /**
+   * Read the usage record for this segment's settlement.
+   * @returns copies of the work and report totals.
+   */
   usage(): { readonly work: { requests: number; tokens: number }; readonly wrapUp: { requests: number; tokens: number } } {
     return {
       work: { ...this.phaseUsage.work },
@@ -319,6 +334,8 @@ export interface ExplicitSegment {
   readonly package?: TaskPackage | undefined
   /** Automatic package attempt, including legacy fallbacks. */
   readonly packageAudit?: TaskPackageAudit
+  /** Original task and selected evidence for a packaged executor. */
+  readonly taskContext?: TaskContext
   /** Apply automatic executor tool limits, including package failures; false for the A/B control. */
   readonly restrictTools?: boolean
   /**
@@ -578,6 +595,20 @@ export class DelegationController {
     readonly settlement: DecisionSegmentSettlement
     readonly files: readonly string[]
   }>
+  /**
+   * Execute a segment declared through the parent's work-intent line.
+   * @param agent - parent Agent.
+   * @param option - selected executor.
+   * @param decisionId - executor selection recorded in the audit.
+   * @param turn - parent turn that owns the segment.
+   * @param step - parent step suspended during delegation.
+   * @param signal - cancellation for the suspended step.
+   * @param intentClarity - Decision's classification of the work intent.
+   * @param intentText - parent's declared work-intent line.
+   * @param changedFiles - files already changed in this task.
+   * @param deliver - parent notification mode.
+   * @returns the outcome and any inline settlement notice.
+   */
   async spawn(
     agent: Agent,
     option: DelegationOption,
@@ -646,7 +677,7 @@ export class DelegationController {
     const started = performance.now()
     const runId = randomUUID()
     const brief = taskPackage !== undefined && plan !== undefined
-      ? buildTaskPackageBrief(taskPackage, cwd, changedFiles, plan)
+      ? buildTaskPackageBrief(taskPackage, cwd, changedFiles, plan, explicit?.taskContext?.text)
       : explicit === undefined || plan === undefined || handoff === undefined
         ? buildBrief(intent, cwd, changedFiles)
         : shared
@@ -680,6 +711,7 @@ export class DelegationController {
       ...intentClarity === undefined ? {} : { intentClarity },
       ...explicit === undefined ? {} : { segmentOrigin: explicit.origin ?? 'tool' },
       ...explicit?.packageAudit === undefined ? {} : { package: explicit.packageAudit },
+      ...explicit?.taskContext === undefined ? {} : { contextSelection: explicit.taskContext.audit },
       ...plan === undefined ? {} : { plan },
       ...handoff === undefined ? {} : { context: handoff.stats },
     })
@@ -1314,6 +1346,11 @@ const ACCEPTANCE_FIELD = /(?:^|[;；])\s*(?:acceptance|验收)\s*[:：]?\s*([^;�
 /** Acceptance values that declare no runnable command. */
 const NO_ACCEPTANCE = /^(?:unknown|未知)$/iu
 
+/**
+ * Read a work-intent line with an executable acceptance check.
+ * @param text - assistant text containing the declaration.
+ * @returns the declared line and check, if present.
+ */
 export function parseWorkIntent(text: string): WorkIntent | undefined {
   if (!text.trim()) return undefined
   const line = text.split(/\r?\n/).find(value => WORK_INTENT_PREFIX.test(value))
@@ -1755,6 +1792,7 @@ function buildContinuationBrief(
  * @param cwd - repository directory.
  * @param changedFiles - host-observed changed paths.
  * @param plan - limits enforced by the host.
+ * @param context - optional original task and selected evidence.
  * @returns the complete child prompt without parent history.
  */
 export function buildTaskPackageBrief(
@@ -1762,14 +1800,16 @@ export function buildTaskPackageBrief(
   cwd: string,
   changedFiles: readonly string[],
   plan: SegmentPlan,
+  context?: string,
 ): string {
   return [
     '你接手这个仓库里的一小步工作。父模型已暂停，它的对话不可用；开始所需的一切都在下面。',
     '',
     `短期目的：${pkg.goal}`,
     `值得先读的入口：${pkg.files.length === 0 ? '未指定，自行定位入口文件' : pkg.files.join(', ')}`,
-    `仓库路径：${cwd}`,
+    `仓库路径： ${cwd}`,
     `已改动文件：${changedFiles.length === 0 ? '宿主未报告' : changedFiles.join(', ')}`,
+    ...context === undefined || context === '' ? [] : ['', context],
     '',
     '可以读任何文件，但不要通读仓库：从上列文件出发，需要什么读什么，读完即动手。',
     '改动限定在上述文件内；如果必须改其他文件，先停下并在答复里说明，不要直接改。',
