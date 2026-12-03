@@ -174,16 +174,16 @@ describe('SessionSignalTracker', () => {
   it('tracks the step that last wrote the plan and the assistant claim', () => {
     const tracker = new SessionSignalTracker()
     const s = session()
-    tracker.observe(s, event('step/start', { turn: 1, step: 3 } as never))
+    tracker.observe(s, event('step/start', { turn: 1, step: 3 }))
     tracker.observe(s, event('todo/write', { todos: [{ content: 'Investigate', status: 'in_progress' }] } as never))
     expect(tracker.of(s).planStep).toBe(3)
-    tracker.observe(s, event('step/start', { turn: 1, step: 9 } as never))
+    tracker.observe(s, event('step/start', { turn: 1, step: 9 }))
     tracker.observe(s, event('assistant/message', {
       message: { role: 'assistant', content: [{ type: 'text', text: 'Verified with tests.' }] },
     } as never))
     expect(tracker.of(s).claimStep).toBe(9)
     expect(tracker.of(s).planStep).toBe(3)
-    tracker.observe(s, event('turn/start', { turn: 2 } as never))
+    tracker.observe(s, event('turn/start', { turn: 2 }))
     expect(tracker.of(s).planStep).toBe(0)
     expect(tracker.of(s).claimStep).toBe(0)
   })
@@ -192,7 +192,7 @@ describe('SessionSignalTracker', () => {
     const tracker = new SessionSignalTracker()
     const s = session()
     tracker.observe(s, event('todo/write', { todos: [{ content: 'old', status: 'pending' }] } as never))
-    tracker.observe(s, event('turn/start', { turn: 2 } as never))
+    tracker.observe(s, event('turn/start', { turn: 2 }))
     expect(tracker.of(s).plan).toEqual([])
     expect(tracker.of(s).lastAssistant).toBe('')
   })

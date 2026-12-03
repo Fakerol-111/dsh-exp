@@ -65,7 +65,7 @@ describe('OAR provider composition', () => {
       const second = await ctx.plugin(oar, { runtime: 'claude', providerName: 'claude-test' })
       expect(ctx.subagents.getProvider('codex-test')).toMatchObject({
         name: 'codex-test',
-        capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+        capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false },
         inheritsParentContext: false,
       })
       await first.dispose()

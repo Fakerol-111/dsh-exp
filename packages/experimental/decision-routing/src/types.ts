@@ -103,6 +103,8 @@ export interface DecisionDelegationConfig {
   readonly wrapUp?: DecisionWrapUpConfig
   /** Bounded execution-context handoff built from the parent Session and earlier cheap answers. */
   readonly handoff?: DecisionHandoffConfig
+  /** Automatic host executor tools; defaults to read, grep, glob, edit, write, pwsh. */
+  readonly childTools?: { readonly allow?: readonly string[] }
   /** Directory receiving each segment's patch, hashes, settlement record, and child events. */
   readonly artifactDir?: string
   /** Candidate models eligible for the declared work-intent segment. */
@@ -148,6 +150,13 @@ export interface DecisionExecutionConfig {
    * default because it can replace work the parent has not generated yet.
    */
   readonly trigger?: 'pre_generation' | 'tool_batch'
+  /** Parent-authored handover; enabled by default, with a 30s deadline, 200 code points, and 8 entries. */
+  readonly package?: {
+    readonly enabled?: boolean
+    readonly timeoutMs?: number
+    readonly goalChars?: number
+    readonly maxFiles?: number
+  }
   /**
    * Decisions one task run may spend. Required whenever the mode is not `off`,
    * because every decision is one native call.

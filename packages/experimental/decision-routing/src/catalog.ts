@@ -172,9 +172,9 @@ export function settleWithCancellation<T>(
     return Promise.reject(signal.reason)
   }
   return new Promise<T>((resolve, reject) => {
-    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the caller-owned AbortSignal reason.
     const onAbort = (): void => {
       if (onAbandoned !== undefined) void work.then((value) => { onAbandoned(value) }, () => undefined)
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the caller-owned AbortSignal reason.
       reject(signal.reason)
     }
     signal.addEventListener('abort', onAbort, { once: true })

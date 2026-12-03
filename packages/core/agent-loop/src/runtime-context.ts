@@ -6,7 +6,7 @@
  */
 
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContextFormed, ContextSnapshotSection, Message } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, ContextSnapshotSection, Message, MessageId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq, SurfaceIntent, SystemMessage, UserMessage } from '@deepseek-ai/dsh-session'
 import { isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
@@ -75,15 +75,15 @@ export class SystemPromptProjection {
   constructor(private readonly session: Session) {}
 
   /** The surviving `system/message` nodes in surface order. */
-  private systemNodes(): { seq: SessionSeq; text: string | undefined }[] {
-    const nodes: { seq: SessionSeq; text: string | undefined }[] = []
+  private systemNodes(): { seq: SessionSeq; id: MessageId; text: string | undefined }[] {
+    const nodes: { seq: SessionSeq; id: MessageId; text: string | undefined }[] = []
     for (const seq of this.session.surface.nodes) {
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const event = this.session.eventAt(seq)
       if (event?.type !== 'system/message') continue
       const content = event.data.message.content
       const text = content.length === 0 ? '' : textOf(event.data.message)
-      nodes.push({ seq, text })
+      nodes.push({ seq, id: event.data.message.id, text })
     }
     return nodes
   }
@@ -111,6 +111,29 @@ export class SystemPromptProjection {
     }
     if (latest.text === rendered) return []
     return [{ message: createSystemMessage(rendered), intent: { surfaceOp: 'append' } }]
+  }
+
+  /**
+   * Apply proposed system operations to a detached request array.
+   * @param rendered - assembled system text.
+   * @param input - route capability and series facts.
+   * @returns derived messages after system admission, without writing events.
+   */
+  preview(rendered: string, input: SystemPromptDecisionInput): Message[] {
+    const messages = this.session.deriveMessages()
+    const nodes = this.systemNodes()
+    for (const { message, intent } of this.project(rendered, input)) {
+      if (intent.surfaceOp === 'append') {
+        if (message.content.length > 0) messages.push(message)
+      } else if (typeof intent.surfaceOp === 'object') {
+        const { startSeq } = intent.surfaceOp
+        const node = nodes.find(node => node.seq === startSeq)
+        const index = messages.findIndex(message => message.id === node?.id)
+        if (index >= 0) messages.splice(index, 1, ...message.content.length === 0 ? [] : [message])
+        else if (message.content.length > 0) messages.unshift(message)
+      }
+    }
+    return messages
   }
 
   private replace(seq: SessionSeq, text: string): SystemPromptCommit {

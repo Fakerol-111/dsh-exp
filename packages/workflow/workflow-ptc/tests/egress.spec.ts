@@ -14,7 +14,7 @@ describe('workflow program environment', () => {
     await ctx.plugin(SubagentRuntime)
     ctx.subagents.registerProvider({
       name: 'stub',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false },
       inheritsParentContext: false,
       start: () => Promise.reject(new Error('environment script must not start a child')),
     })

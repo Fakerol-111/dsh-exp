@@ -72,6 +72,8 @@ Every inbox mutation commits one normalized `agent/inbox/spliced` event. The pro
 
 ### What a step does
 
+`agent/pre-step` supplies an optional `previewRequest(decision, capabilities)` callback for auxiliary requests. It previews the already assembled system prompt, tools, pending users, runtime context, and tool history without writing Session events. Pass the accepted decision from `next()` and the exact route's update capabilities, then append auxiliary instructions after the returned messages. The preview is valid during that listener; later message rewrites or changed runtime facts require another preview. Ordinary step admission still owns durable logging.
+
 Each step sends the session's derived history — with the latest non-empty `system/message` node as the effective prompt, or no system messages when the rendered prompt is empty — and its visible tool schemas; the model's tool calls run through the guarded tool pipeline and every accepted fact is appended to the session log before the next step derives from it. The loop passes the complete raw call batch to `ctx.tools.execute()`; built-in executors preserve model-order results and exclusive barriers. Cancellation is cooperative: `agent.cancel()` aborts the current activity and, unless `keepInbox` is set, clears pending work; a cancelled stream finalizes the text already delivered to the user.
 
 -----

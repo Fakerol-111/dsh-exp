@@ -16,6 +16,7 @@ import type {
   InboxTarget,
   InboxState,
   PreStepDecision,
+  PreStepRequestPreview,
   RequestErrorAction,
   StepAdmissionLease,
   StepAdmissionUpdate,
@@ -70,6 +71,19 @@ interface PreparedRequest {
   readonly preparedCall?: PreparedLlmCall
 }
 
+/** The declaration update shared by speculative input and committed requests. */
+function toolUpdateMessage(baseline: EpochHeader | undefined, tools: PromptAssembly['tools']) {
+  if (baseline === undefined) return undefined
+  const previousNames = new Set(baseline.tools?.map(tool => tool.name))
+  const currentNames = new Set(tools.map(tool => tool.name))
+  const additions = tools.filter(tool => !previousNames.has(tool.name))
+    .map(tool => ({ type: 'tool-addition' as const, toolName: tool.name }))
+  const removals = (baseline.tools ?? []).filter(tool => !currentNames.has(tool.name))
+    .map(tool => ({ type: 'tool-removal' as const, toolName: tool.name }))
+  return additions.length + removals.length === 0 ? undefined
+    : createDeveloperMessage({ source: { kind: 'tool-registry' }, content: [...additions, ...removals] })
+}
+
 type PreparedStep =
   | { kind: 'reject' }
   | {
@@ -116,9 +130,9 @@ function settleWithinBudget<T>(work: Promise<T>, budget: AbortSignal): Promise<T
     return Promise.reject(budget.reason)
   }
   return new Promise<T>((resolve, reject) => {
-    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the budget's abort reason.
     const onAbort = (): void => {
       void work.then(() => {}, () => {})
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Preserve the budget's abort reason.
       reject(budget.reason)
     }
     budget.addEventListener('abort', onAbort, { once: true })
@@ -364,7 +378,10 @@ export class ReactLoopAgent implements Agent {
       const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolSet })
       signal.throwIfAborted()
       const decision = await this.dispatch.waterfall(
-        'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
+        'agent/pre-step', {
+          messages: claimed, ...position, signal, modelSelection: selection,
+          previewRequest: (decision, capabilities) => this.previewRequest(assembly, selection, decision, capabilities, signal),
+        },
         (): Promise<PreStepDecision> => {
           const sections = renderContextSections(assembly)
           const context = this.runtimeContext.project(sections)
@@ -619,6 +636,64 @@ export class ReactLoopAgent implements Agent {
     const baseline = this.session.requestHeader()
     if (baseline === undefined) return false
     return !headerEquals(baseline, canonicalHeader({ ...baseline, tools: [...tools] }))
+  }
+
+  /** Preview the same system, users, and tool updates admitted by the next attempt. */
+  private previewRequest(
+    assembly: PromptAssembly,
+    selection: Readonly<ModelSelection>,
+    decision: Parameters<PreStepRequestPreview>[0],
+    capabilities: Parameters<PreStepRequestPreview>[1],
+    signal: AbortSignal,
+  ): ReturnType<PreStepRequestPreview> {
+    signal.throwIfAborted()
+    const startsSeries = decision.startsRequestSeries === true
+      || this.requestSurfaceGeneration !== this.session.surface.contentGeneration
+    const input = {
+      inHistory: capabilities.systemPromptUpdate === 'in-history',
+      startsSeries: startsSeries
+        || (capabilities.toolUpdate === undefined && this.toolsChanged(assembly.tools)),
+    }
+    const rendered = renderPrompt(assembly)
+    const replacesSystem = this.systemPrompt.project(rendered, input)
+      .some(commit => commit.intent.surfaceOp !== 'append')
+    const messages = this.systemPrompt.preview(rendered, input)
+    const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
+      ...assembleContextFor(this, signal), modelSelection: selection,
+    })
+    const context = this.runtimeContext.project(renderContextSections(currentContext))
+    let contextAdmitted = false
+    for (const message of decision.messages) {
+      if (message.source.kind === 'runtime-context') {
+        if (context !== undefined && !contextAdmitted) {
+          messages.push(context)
+          contextAdmitted = true
+        }
+      } else messages.push(message)
+    }
+    if (context !== undefined && !contextAdmitted) messages.push(context)
+
+    const tools = assembly.tools
+    const baseline = this.session.requestHeader()
+    const previous = this.session.toolHistory()
+    const declared = [...previous.tools, ...previous.updates.flatMap(update => update.additions)]
+    const redeclared = tools.some(tool => declared.some(before =>
+      before.name === tool.name && JSON.stringify(before) !== JSON.stringify(tool)))
+    const reset = baseline === undefined || startsSeries || replacesSystem || redeclared
+    const history = reset ? { tools, updates: [] } : previous
+    const update = toolUpdateMessage(baseline, tools)
+    if (update !== undefined) messages.push(update)
+    return {
+      messages,
+      ...tools.length === 0 ? {} : { tools },
+      toolHistory: update === undefined ? history : {
+        tools: history.tools,
+        updates: [...history.updates, {
+          messageId: update.id,
+          additions: tools.filter(tool => update.content.some(block => block.type === 'tool-addition' && block.toolName === tool.name)),
+        }],
+      },
+    }
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -993,17 +1068,12 @@ export class ReactLoopAgent implements Agent {
       this.session.append('request/header', { header, reason: 'series' })
     }
     if (baseline !== undefined && headerSeq !== undefined) {
-      const previousNames = new Set(baseline.tools?.map(tool => tool.name))
-      const currentNames = new Set(tools.map(tool => tool.name))
-      const additions = tools.filter(tool => !previousNames.has(tool.name))
-        .map(tool => ({ type: 'tool-addition' as const, toolName: tool.name }))
-      const removals = (baseline.tools ?? []).filter(tool => !currentNames.has(tool.name))
-        .map(tool => ({ type: 'tool-removal' as const, toolName: tool.name }))
-      if (additions.length > 0 || removals.length > 0) {
+      const message = toolUpdateMessage(baseline, tools)
+      if (message !== undefined) {
         session.append('developer/message', {
           ...position,
-          message: createDeveloperMessage({ source: { kind: 'tool-registry' }, content: [...additions, ...removals] }),
-          ...additions.length > 0 ? { headerSeq } : {},
+          message,
+          ...message.content.some(block => block.type === 'tool-addition') ? { headerSeq } : {},
         }, { surfaceOp: 'append' })
       }
     }

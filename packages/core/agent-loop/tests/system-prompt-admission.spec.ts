@@ -1,11 +1,11 @@
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import AgentRegistry, { type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, { type Agent, type ModelSelection, type PreStepRequestPreview } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import LlmRuntime, { createUserMessage, LlmError, type ReasoningEffortId, type GenerateOptions } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, LlmError, projectToolUpdates, type ReasoningEffortId, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { toPiContext } from '@deepseek-ai/dsh-llm-pi-ai/src/context.ts'
 import SessionStore, { Session, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -83,6 +83,71 @@ function expectPlain(request: GenerateOptions, prompt: string) {
 }
 
 describe('prepared-route prompt admission', () => {
+  it.each([undefined, 'addition-only', 'in-history'] as const)(
+    'previews the normal request without Session writes (tool updates: %s)', async (toolUpdate) => {
+      const h = await harness()
+      if (toolUpdate !== undefined) h.capable.toolUpdate = toolUpdate
+      let preview: ReturnType<PreStepRequestPreview> | undefined
+      let startsRequestSeries = false
+      let runtimeContext = 'initial context'
+      h.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => ({
+        ...await next(), contexts: [{ name: 'preview-context', text: runtimeContext, order: 0 }],
+      }))
+      h.ctx.on('agent/pre-step', async ({ agent, previewRequest }, next) => {
+        const entered = await next()
+        if (agent !== h.agent || entered.kind === 'reject') return entered
+        const decision = { ...entered, ...startsRequestSeries ? { startsRequestSeries: true as const } : {} }
+        const before = agent.session.snapshotEvents()
+        preview = previewRequest!(decision, {
+          ...h.capable.systemPromptUpdate === undefined ? {} : { systemPromptUpdate: h.capable.systemPromptUpdate },
+          ...toolUpdate === undefined ? {} : { toolUpdate },
+        })
+        expect(agent.session.snapshotEvents()).toEqual(before)
+        return decision
+      })
+      const compare = () => {
+        const request = h.capable.requests.at(-1)!
+        expect(preview).toBeDefined()
+        const projected = projectToolUpdates(preview!.messages, preview!.tools, toolUpdate, preview!.toolHistory)
+        // Admission assigns new message IDs; provider input excludes those IDs.
+        expect(projected.messages.map(message => ({ role: message.role, content: message.content, source: message.source })))
+          .toEqual(request.messages.map(message => ({ role: message.role, content: message.content, source: message.source })))
+        expect(projected.tools).toEqual(request.tools)
+        expect(preview!.toolHistory?.tools).toEqual(request.toolHistory?.tools)
+        expect(preview!.toolHistory?.updates.map(update => update.additions))
+          .toEqual(request.toolHistory?.updates.map(update => update.additions))
+        for (const update of preview!.toolHistory?.updates ?? []) {
+          expect(preview!.messages.some(message => message.id === update.messageId)).toBe(true)
+        }
+      }
+      const remove = registerTool(h.ctx, 'search')
+      await send(h.agent, 'first pending task')
+      compare()
+      h.setPrompt('prompt two')
+      const removeFetch = registerTool(h.ctx, 'fetch')
+      await send(h.agent, 'changed prompt and tools')
+      compare()
+      remove()
+      await send(h.agent, 'removed tool')
+      compare()
+      h.setPrompt('')
+      await send(h.agent, 'cleared prompt')
+      compare()
+      h.setPrompt('prompt three')
+      delete h.capable.systemPromptUpdate
+      await send(h.agent, 'leading system only')
+      compare()
+      removeFetch()
+      registerTool(h.ctx, 'fetch', 'changed definition')
+      runtimeContext = 'changed context'
+      await send(h.agent, 'redeclared tool and context update')
+      compare()
+      startsRequestSeries = true
+      await send(h.agent, 'explicit new request series')
+      compare()
+    },
+  )
+
   describe.each(['addition-only', 'in-history'] as const)('prompt/tool admission with %s updates', (toolUpdate) => {
     it.each(['simultaneous', 'after-prompt-update'] as const)('preserves earlier input and defers additions: %s', async (timing) => {
       const h = await harness()

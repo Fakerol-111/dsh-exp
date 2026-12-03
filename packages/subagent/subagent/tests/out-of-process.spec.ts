@@ -24,7 +24,7 @@ describe('NO_START_CAPABILITIES', () => {
       agentOptions: false,
       agentPreset: false,
       outputSchema: false,
-      depthLimit: false,
+      depthLimit: false, toolFilter: false,
     })
     expect(Object.isFrozen(NO_START_CAPABILITIES)).toBe(true)
   })

@@ -1,0 +1,20 @@
+Continue the original task from the existing workspace state. The parent model is suspended and resumes after you stop; its own history, the settled tool results, and the current files are handed off below.
+
+Goal: Continue the original task from the current workspace state (before parent step 1).
+Repository path: <cwd>
+Already changed files: none reported by the host
+
+## Execution context handed off by the host
+Workspace paths already changed: none
+Earlier cheap deliveries included: 0 of 0; parent tool results included: 0 of 0 (nothing omitted); parent conversation entries included: 1 of 1
+This context is selected, deduplicated, and truncated deterministically by the host; each shortened value states the original size. It is not a summary and may be incomplete.
+
+## Parent conversation (oldest first)
+### user
+Fix the abort path in FetchBodyUtility.ts.
+## Parent tool results (oldest first)
+(none carried by this handoff)
+
+You may investigate, modify, run tests, and fix what you find. Work directly in this repository path with the tools you already have. Existing partial work is kept as it is; do not discard or revert it because it is incomplete or because a check fails.
+You do not need to finish the whole task and you do not need to produce a formal report. Stop when you reach a natural point or a resource limit; the host keeps the workspace, your tool results, and any answer you leave, and hands them to the parent, which decides what is correct and what to keep, change, or undo.
+Budget: 24 model requests, about 600000 tokens, 60 seconds. The host stops the run at these limits; no report request is reserved.

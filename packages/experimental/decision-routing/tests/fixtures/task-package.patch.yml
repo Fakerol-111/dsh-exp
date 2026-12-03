@@ -1,0 +1,58 @@
+# The production headless profile owns tools, persistence, and the child runtime.
+- id: headless-startup
+  disabled: true
+- id: headless-runner
+  config:
+    task: PRIVATE ORIGINAL TASK
+- id: agent-default-model
+  config:
+    provider: decision-routing-test
+    model: baseline-model
+    reasoningEffort: max
+- id: session-title-llm
+  disabled: true
+- id: compaction-basic
+  disabled: true
+- id: session-persistence-jsonl
+  config:
+    root: './.sessions'
+    compression: none
+- insert:
+    - id: decision-routing-mock-llm
+      name: './mock-llm.ts'
+    - id: decision-routing
+      name: '../../src/index.ts'
+      config:
+        enabled: true
+        mode: apply
+        stages:
+          taskStart: false
+          agentLoop: false
+        decision:
+          provider: alibaba
+          model: decision-model-preview
+          endpoint: !!js process.env.DECISION_ROUTING_ENDPOINT
+          apiKeyEnv: DECISION_ROUTING_API_KEY
+          timeoutMs: 2000
+        effortSelection: off
+        modelSwitch: off
+        maxStateBytes: 8192
+        maxToolSummaryBytes: 1024
+        execution:
+          mode: apply
+          maxDecisionsPerTask: 1
+          auditPath: './execution.jsonl'
+        delegation:
+          mode: apply
+          continuation: shared_workspace
+          provider: spawn
+          maxPerTask: 1
+          timeoutMs: 10000
+          maxRequests: 2
+          maxTokens: 10000
+          candidates:
+            - id: small
+              provider: decision-routing-test
+              model: candidate-model
+              effort: high
+          auditPath: './delegation.jsonl'

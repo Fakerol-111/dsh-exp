@@ -273,7 +273,7 @@ describe('dsh-subagent-spawn-in-process', () => {
       agentOptions: true,
       agentPreset: true,
       outputSchema: true,
-      depthLimit: true,
+      depthLimit: true, toolFilter: true,
     })
   })
 

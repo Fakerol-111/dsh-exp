@@ -9,7 +9,10 @@
 import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
+import { resolve } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
+import { requestTaskPackage } from './task-package.ts'
+import type { TaskPackagePrefix } from './task-package.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
 import { type ContentBlock, type ReasoningEffortId, type ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -189,6 +192,8 @@ interface BoundaryInput {
   readonly callId?: string
   /** Messages claimed for the step, for the pre-generation trigger. */
   readonly messages?: readonly UserMessage[]
+  /** Current assembled parent input, without committing the proposed step. */
+  readonly requestPrefix?: TaskPackagePrefix
 }
 
 /** Validated resources one batch judgment needs. */
@@ -742,7 +747,7 @@ export class DecisionRoutingService extends Service {
     return {
       status: 'delegated',
       decisionId,
-      ...outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId },
+      candidateId: outcome.candidateId,
       ...outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs },
       files: outcome.files,
       settlement: outcome.settlement,
@@ -1038,6 +1043,10 @@ export class DecisionRoutingService extends Service {
         conversation: claimedConversation(input.messages ?? []),
       }
       : undefined
+    const taskPackage = pending === undefined
+      ? await requestTaskPackage(this.ctx, input.agent, execution.package,
+        resolve(session.header.cwd ?? process.cwd()), input.signal, input.requestPrefix)
+      : undefined
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
       undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
@@ -1047,7 +1056,10 @@ export class DecisionRoutingService extends Service {
         budget: delegation.budget,
         artifactDir: delegation.artifactDir,
         origin: 'host',
-        ...seed === undefined ? {} : { seed },
+        ...taskPackage === undefined ? {} : {
+          package: taskPackage.package, packageAudit: taskPackage.audit, restrictTools: execution.package.enabled,
+        },
+        ...seed === undefined || taskPackage?.package !== undefined ? {} : { seed },
       },
     )
     if (outcome.status !== 'completed') {
@@ -1074,6 +1086,7 @@ export class DecisionRoutingService extends Service {
     const message = [handoff, outcome.notice ?? ''].filter(line => line !== '').join('\n')
     this.executionAudit({
       kind: 'execution/cheap',
+      packageSource: taskPackage?.audit.source ?? 'fallback',
       ...answered,
       label,
       action: 'delegated',

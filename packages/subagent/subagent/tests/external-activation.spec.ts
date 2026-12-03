@@ -14,7 +14,7 @@ import { subagentManager } from './manager-internals.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 const capabilities: SubagentCapabilities = {
-  agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false,
+  agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false,
 }
 
 async function setup(start: (request: SubagentStartRequest) => Promise<SubagentRun>) {

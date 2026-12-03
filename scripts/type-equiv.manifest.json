@@ -3093,6 +3093,11 @@
       "doc": "docs/subsystems/forge.md",
       "symbol": "ForgeAnnotationSource",
       "source": "packages/experimental/client-ui-forge/src/client/changes-service.ts"
+    },
+    {
+      "doc": "docs/subsystems/core.md",
+      "symbol": "PreStepRequestPreview",
+      "source": "packages/core/agent/src/runtime-types.ts"
     }
   ]
 }

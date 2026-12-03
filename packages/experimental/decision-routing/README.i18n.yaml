@@ -18,14 +18,14 @@
   en: 4747fcc45a225626
   zh: dc1eb6da0afc0fdb
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-labels:
-  en: 0272d7aa2d9a0c0d
-  zh: 56f466f5491e8d56
+  en: 1d1a1d6bc57a4c83
+  zh: b006fbcab09ef0b5
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff:
-  en: be614cbfad3c6d93
-  zh: 64a88f28980fb84b
+  en: 0ba148afc04c25b3
+  zh: 47f397bd11b1ddfd
 /deepseek-ai-dsh-decision-routing/use-this-package/budget-wrap-up:
-  en: eb30993879d287c5
-  zh: 33098976d8d2cfa4
+  en: 66d7166985aa3f6f
+  zh: 793df1d37d4c9439
 /deepseek-ai-dsh-decision-routing/use-this-package/work-intent-declaration:
   en: 8d7c85c55352343e
   zh: 3fd21aed71089af7
@@ -93,17 +93,17 @@
   en: 12fe56f587cefe78
   zh: 78717969b1158bf9
 /deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/what-the-model-sees:
-  en: 94b8dbce9ecaa084
-  zh: 9caca0931e1a0a31
+  en: a5664f9bfd3e4d39
+  zh: ae822368ffc25ecf
 /deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/token-effect:
-  en: f8cc542b885d50a3
-  zh: b712f405e0f8a268
+  en: 3693e9815d3ae855
+  zh: af16158a1c9948b7
 /deepseek-ai-dsh-decision-routing/model-experience/delegated-child-request/kv-cache-effect:
-  en: bd5aab9fd87b131b
-  zh: 9b1ff9ed79749fa4
+  en: 36fd3e4c13f6d08b
+  zh: f98d9cfcb1a223fd
 /deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work:
-  en: 6aaacf8cae49313a
-  zh: 03cd5ade41b51ac4
+  en: 536fdab62fe6d4f9
+  zh: ba8f1f9b12428b93
 /deepseek-ai-dsh-decision-routing/known-limitations-and-deferred-work/dev-note:
   en: 536177183ed6159b
   zh: e5a8068993591401

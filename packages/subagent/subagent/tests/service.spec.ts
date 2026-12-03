@@ -33,11 +33,11 @@ function fakeParent(id = 'parent-1'): Agent {
 
 const ALL_CAPS: SubagentCapabilities = {
   agentOptions: true, agentPreset: true, outputSchema: true,
-  depthLimit: true,
+  depthLimit: true, toolFilter: true,
 }
 const NO_CAPS: SubagentCapabilities = {
   agentOptions: false, agentPreset: false, outputSchema: false,
-  depthLimit: false,
+  depthLimit: false, toolFilter: false,
 }
 
 function baseRequest(overrides: Partial<SubagentStartRequest> = {}): SubagentStartRequest {
@@ -238,7 +238,7 @@ describe('SubagentRuntime', () => {
     const { subagents } = await service()
     const provider = new StubProvider('one-shot')
     subagents.registerProvider(provider)
-    const request = baseRequest()
+    const request = baseRequest({ toolFilter: { allow: ['read'] } })
     await start(subagents, 'one-shot', request)
 
     expect(provider.lastRequest).toEqual({
@@ -305,6 +305,7 @@ describe('SubagentRuntime', () => {
     ['agentOptions', { agentOptions: { model: 'child-model' } }],
     ['outputSchema', { outputSchema: { type: 'object', properties: {} } }],
     ['depthLimit', { maxDepth: 1 }],
+    ['toolFilter', { toolFilter: { allow: ['read'] } }],
   ] as const)('rejects unsupported %s before provider startup', async (_capability, override) => {
     const { subagents } = await service()
     const provider = new StubProvider('weak', NO_CAPS)

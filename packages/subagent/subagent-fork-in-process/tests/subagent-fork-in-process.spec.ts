@@ -188,7 +188,7 @@ describe('dsh-subagent-fork-in-process', () => {
       agentOptions: true,
       agentPreset: false,
       outputSchema: true,
-      depthLimit: true,
+      depthLimit: true, toolFilter: true,
     })
   })
 

@@ -16,6 +16,7 @@ import type { Session, SessionEvent, SessionId, UserMessage } from '@deepseek-ai
 import type { ResolvedDelegationConfig, ResolvedSegmentBudget, ResolvedWrapUpConfig } from './config.ts'
 import { boundHandoffText, buildHandoff, type ConversationEntry, type Handoff, type HandoffStats, type HandoffLimits, type PriorSegmentDelivery } from './handoff.ts'
 import { toolPaths } from './tool-meta.ts'
+import type { TaskPackage, TaskPackageAudit } from './task-package.ts'
 import type {
   DecisionCandidateConfig,
   DecisionContinuationToolFact,
@@ -314,6 +315,12 @@ export interface ExplicitSegment {
    * declares an empty acceptance when the parent stated no check command.
    */
   readonly origin?: 'tool' | 'host'
+  /** Parent-authored minimal handover for the automatic path. */
+  readonly package?: TaskPackage | undefined
+  /** Automatic package attempt, including legacy fallbacks. */
+  readonly packageAudit?: TaskPackageAudit
+  /** Apply automatic executor tool limits, including package failures; false for the A/B control. */
+  readonly restrictTools?: boolean
   /**
    * Task text and claimed user messages the parent has not published yet. The
    * first pre-generation boundary sees them only through the claimed step, so
@@ -630,22 +637,28 @@ export class DelegationController {
       })
       return this.blocked(option, 'cheap_budget_exhausted')
     }
-    const handoff = explicit === undefined ? undefined : this.handoffFor(session, changedFiles, shared, explicit.seed)
+    const taskPackage = explicit?.origin === 'host' ? explicit.package : undefined
+    const handoff = explicit === undefined || taskPackage !== undefined
+      ? undefined : this.handoffFor(session, changedFiles, shared, explicit.seed)
     const cwd = resolve(session.header.cwd ?? process.cwd())
     const before = snapshot(cwd)
     const childController = new AbortController()
     const started = performance.now()
     const runId = randomUUID()
-    const brief = explicit === undefined || plan === undefined || handoff === undefined
-      ? buildBrief(intent, cwd, changedFiles)
-      : shared
-        ? buildContinuationBrief(explicit, cwd, changedFiles, handoff, plan)
-        : buildPackageBrief(explicit, cwd, changedFiles, handoff, plan)
+    const brief = taskPackage !== undefined && plan !== undefined
+      ? buildTaskPackageBrief(taskPackage, cwd, changedFiles, plan)
+      : explicit === undefined || plan === undefined || handoff === undefined
+        ? buildBrief(intent, cwd, changedFiles)
+        : shared
+          ? buildContinuationBrief(explicit, cwd, changedFiles, handoff, plan)
+          : buildPackageBrief(explicit, cwd, changedFiles, handoff, plan)
     this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
     try {
       activation = await runtime.startActivation({
         provider: this.config.provider,
+        ...explicit?.origin === 'host' && explicit.restrictTools === true
+          ? { toolFilter: { allow: this.config.childTools.allow } } : {},
         label: 'decision-work-segment',
         prompt: [{ type: 'text', text: brief }],
         parent: agent,
@@ -666,6 +679,7 @@ export class DelegationController {
       kind: 'delegation/start', decisionId, turn, step, candidateId: option.candidate.id, runId,
       ...intentClarity === undefined ? {} : { intentClarity },
       ...explicit === undefined ? {} : { segmentOrigin: explicit.origin ?? 'tool' },
+      ...explicit?.packageAudit === undefined ? {} : { package: explicit.packageAudit },
       ...plan === undefined ? {} : { plan },
       ...handoff === undefined ? {} : { context: handoff.stats },
     })
@@ -806,8 +820,8 @@ export class DelegationController {
     let onAbort: (() => void) | undefined
     const totalMs = plan?.ms.total ?? this.config.timeoutMs
     const interrupt = new Promise<'timeout' | 'cancelled'>((resolveInterrupt) => {
-      timeout = setTimeout(() => resolveInterrupt('timeout'), totalMs)
-      onAbort = () => resolveInterrupt('cancelled')
+      timeout = setTimeout(() => { resolveInterrupt('timeout') }, totalMs)
+      onAbort = () => { resolveInterrupt('cancelled') }
       signal.addEventListener('abort', onAbort, { once: true })
       if (signal.aborted) resolveInterrupt('cancelled')
     })
@@ -815,7 +829,7 @@ export class DelegationController {
     let failure: string | undefined
     try {
       const settled = await Promise.race([
-        activation.result.then(value => ({ kind: 'result' as const, value }), error => ({ kind: 'error' as const, error })),
+        activation.result.then(value => ({ kind: 'result' as const, value }), (error: unknown) => ({ kind: 'error' as const, error })),
         interrupt.then(reason => ({ kind: reason })),
       ])
       if (settled.kind === 'result') result = settled.value
@@ -895,6 +909,7 @@ export class DelegationController {
           ...phases === undefined ? {} : { phases },
           wrapUp: {
             entered: wrapUpEntered,
+            // oxlint-disable-next-line typescript/no-unnecessary-condition -- Awaited child events can enter wrap-up.
             completed: wrapUpEntered && result?.stopReason === 'completed'
               && extractTextContent(result.output).trim() !== ''
               && answeredWrapUpRequest(childEvents),
@@ -987,6 +1002,7 @@ export class DelegationController {
     return buildHandoff({
       changedFiles,
       prior: this.deliveries.get(session) ?? [],
+      // oxlint-disable-next-line typescript/no-deprecated -- Preserve the legacy handoff's exact parent history.
       events: currentTurnEvents(session.snapshotEvents()),
       ...conversation.length === 0 ? {} : { conversation },
       ...shared && seed !== undefined && seed.task.trim() !== '' ? { task: seed.task } : {},
@@ -1734,6 +1750,39 @@ function buildContinuationBrief(
 }
 
 /**
+ * Compose the automatic executor's small, self-contained handover.
+ * @param pkg - validated parent outcome and entry paths.
+ * @param cwd - repository directory.
+ * @param changedFiles - host-observed changed paths.
+ * @param plan - limits enforced by the host.
+ * @returns the complete child prompt without parent history.
+ */
+export function buildTaskPackageBrief(
+  pkg: TaskPackage,
+  cwd: string,
+  changedFiles: readonly string[],
+  plan: SegmentPlan,
+): string {
+  return [
+    '你接手这个仓库里的一小步工作。父模型已暂停，它的对话不可用；开始所需的一切都在下面。',
+    '',
+    `短期目的：${pkg.goal}`,
+    `值得先读的入口：${pkg.files.length === 0 ? '未指定，自行定位入口文件' : pkg.files.join(', ')}`,
+    `仓库路径：${cwd}`,
+    `已改动文件：${changedFiles.length === 0 ? '宿主未报告' : changedFiles.join(', ')}`,
+    '',
+    '可以读任何文件，但不要通读仓库：从上列文件出发，需要什么读什么，读完即动手。',
+    '改动限定在上述文件内；如果必须改其他文件，先停下并在答复里说明，不要直接改。',
+    '单次 edit 的 new_string 不超过 20 行，大改动拆成多次。',
+    '不要联网、不要查找上游补丁或参考实现，只从本仓库解决；结束时报告改了哪些文件。',
+    '不要运行后台命令。',
+    '你不需要做完整任务，也不需要写正式报告。到自然停顿点或额度上限就停；宿主会保留工作区、你的工具结果和你留下的答复，交给父模型判断。',
+    '',
+    `额度：${String(plan.requests.total)} 次模型请求，约 ${String(plan.tokens.total)} tokens，${String(Math.round(plan.ms.total / 1000))} 秒。宿主到限即停。`,
+  ].join('\n')
+}
+
+/**
  * Pair the child's settled tool calls with their bounded results, newest last.
  * Only what the child Session recorded is used; nothing is inferred about
  * whether a result is correct.
@@ -1909,7 +1958,7 @@ function toolLine(delivery: DecisionSegmentDelivery): string {
   const failed = delivery.tools.filter(tool => tool.status === 'failed').length
   return `工具操作：${names}${delivery.toolCalls > delivery.tools.length
     ? `（共 ${String(delivery.toolCalls)} 次，仅列出最近 ${String(delivery.tools.length)} 个）` : ''}`
-    + `${failed === 0 ? '' : `；失败 ${String(failed)} 个`}`
+    + (failed === 0 ? '' : `；失败 ${String(failed)} 个`)
 }
 
 /** Render the executor's delivery, naming the source it came from. */

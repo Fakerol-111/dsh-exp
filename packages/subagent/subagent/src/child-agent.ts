@@ -159,7 +159,7 @@ export interface ChildComposition {
   readonly agentPreset?: string | undefined
   /** Historical descriptor persona reapplied only during cold resume. */
   readonly persona?: string | undefined
-  /** Historical descriptor tool restriction reapplied only during cold resume. */
+  /** Child tool restriction applied at creation and cold resume. */
   readonly toolFilter?: ToolRestriction | undefined
 }
 

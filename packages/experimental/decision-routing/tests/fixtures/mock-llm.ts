@@ -166,6 +166,14 @@ class RecordingAdapter extends LlmAdapter {
       provider: options.provider,
       model: options.model,
       reasoningEffort: options.reasoningEffort ?? null,
+      ...env('DECISION_ROUTING_PACKAGE_TEST') === '1' ? {
+        purpose: options.purpose ?? null,
+        system: options.system ?? null,
+        prefixMessages: options.messages,
+        schemas: options.tools ?? [],
+        toolHistory: options.toolHistory,
+        sessionId: options.sessionId,
+      } : {},
       ...logDetail
         ? {
           tools: options.tools?.length ?? 0,
@@ -174,6 +182,13 @@ class RecordingAdapter extends LlmAdapter {
         }
         : {},
     })}\n`)
+    if (env('DECISION_ROUTING_PACKAGE_TEST') === '1' && options.purpose === 'decision-task-package') {
+      const text = JSON.stringify({ goal: 'Fix the probe parser.', files: ['probe.txt'] })
+      yield { type: 'reasoning-delta', index: 0, text: 'Choose a small outcome.' }
+      yield { type: 'text-delta', index: 1, text }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
     if (failStreamModel === options.model) {
       yield {
         type: 'finish',

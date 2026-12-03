@@ -1083,6 +1083,30 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['the caller\'s abort reason when the step is cancelled during the wait.'],
       },
       {
+        signature: 'async requestSegment(input: { readonly agent: Agent readonly request: DecisionSegmentRequest readonly signal: AbortSignal }): Promise<DecisionSegmentOutcome>',
+        description: 'Route one explicitly declared work segment.\n\nThe parent calls this from a tool, so the declaration and the host\'s choice happen inside one step: when the Decision selects a candidate, the host suspends the tool call, runs the candidate in the shared repository, verifies the declared acceptance, and returns the outcome as the tool result. Otherwise the parent keeps the segment and is told to do it itself. This is the only path that can route a segment the parent has not started.',
+        parameters: [{ name: 'input', description: 'calling agent, declared segment, and call cancellation.' }],
+        returns: 'the effective outcome and its model-facing text.',
+      },
+      {
+        signature: 'signalsOf(session: Session): SessionSignals',
+        description: 'Read the bounded facts this service folds from one Session. The automatic execution trigger reads the same record as the loop stage, so both paths see one evidence trail and neither replays a model-visible body.',
+        parameters: [{ name: 'session', description: 'Session whose tracked facts to read.' }],
+        returns: 'the current bounded facts.',
+      },
+      {
+        signature: 'async routeGeneration(input: BoundaryInput): Promise<DecisionExecutionOutcome>',
+        description: 'Ask the Decision which executor should carry out the parent\'s next segment of work, before that work is generated.\n\nThe host calls this from its `agent/pre-step` listener, after the previous tool batch settled and before the step\'s tools, prompt, and request are fixed. Nothing the parent would generate for this step exists yet, so a `cheap` answer replaces work rather than a tool call: the host runs the configured executor on the current conversation state, then returns one settlement message that the loop includes in the resumed step. The parent Agent, Session, provider, model, and effort stay unchanged.',
+        parameters: [{ name: 'input', description: 'calling parent Agent, the claimed step messages, step position, and cancellation.' }],
+        returns: 'the mapped action; `cheap` carries the settlement text the listener hands to the step.',
+      },
+      {
+        signature: 'async routeExecution(input: BoundaryInput & { readonly batch: PendingBatchRequest readonly callId: string }): Promise<DecisionExecutionOutcome>',
+        description: 'Ask the Decision which executor should carry out one pending tool batch.\n\nThe host calls this from its `tools/pre-execute` listener for every direct call of a parent Agent, before any tool body would run. The first call of one parent model response opens the judgment for the whole batch; the calls that follow wait for that same judgment, so no tool of the batch starts before the Decision has answered. The parent model has no routing tool: it cannot enable, skip, or repeat a judgment, and a `cheap` answer keeps the parent request suspended while the configured executor runs the batch\'s work in the shared workspace.\n\nOnly objective execution constraints suppress a judgment: a disabled route, a delegated child Session, the configured decision budget, the configured cooldown, and a spent cheap-execution budget. Missing task facts never suppress one — absent reasoning, an unknown tool, and a call that names no path are serialized as `null` or as a minimal entry. Every failure, timeout, unknown label, or unavailable cheap execution keeps the parent on its own work and is recorded as a fault, never as a valid `strong` answer.',
+        parameters: [{ name: 'input', description: 'calling parent Agent, the undispatched batch, the call being prepared, step position, and cancellation.' }],
+        returns: 'the mapped action; `cheap` carries the handoff text the caller returns as every call\'s result.',
+      },
+      {
         signature: 'claimAdmissionBudget(input: DecisionStepAdmissionInput): StepAdmissionLease | undefined',
         description: 'Hand the admission budget for one changed route to the Agent Loop. The loop receives the budget\'s signal (fused with the turn signal) and a revalidation callback, and releases both when admission settles.',
         parameters: [{ name: 'input', description: 'the changed route\'s admission facts.' }],
@@ -5629,10 +5653,10 @@ export const EVENT_API: readonly EventApiEntry[] = [
   {
     name: 'agent/pre-step',
     mode: 'waterfall',
-    signature: '\'agent/pre-step\'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>',
+    signature: '\'agent/pre-step\'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; previewRequest?: PreStepRequestPreview }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>',
     summary: 'Reject a proposed step or replace the messages that enter it.',
     description: 'Reject a proposed step or replace the messages that enter it. Calling `next()` preserves the current messages.',
-    parameters: [{ name: 'payload', description: '.modelSelection - captured step selection, retained across retries; omitted effort uses adapter defaults. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+    parameters: [{ name: 'payload', description: '.previewRequest - optional read-only request input preview using this step\'s assembled prompt and tools. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
   },
   {
     name: 'agent/request-error',
@@ -7371,6 +7395,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DecisionAgentLoopOutcome {\n    readonly selection: Readonly<ModelSelection>;\n    readonly status: \'disabled\' | \'applied\' | \'shadow\' | \'fallback\';\n    readonly decisionId?: string;\n    readonly telemetry?: DecisionTelemetryRecord;\n    readonly suggestions: readonly DecisionSuggestion[];\n    readonly intent?: DecisionIntentClarity;\n    readonly delegation?: DecisionDelegationOutcome;\n    readonly blockingMs: number;\n}',
   },
   {
+    name: 'DecisionContinuation',
+    declaration: 'export interface DecisionContinuation {\n    readonly diffStat?: {\n        readonly files: number;\n        readonly insertions: number;\n        readonly deletions: number;\n    };\n    readonly tools: readonly DecisionContinuationToolFact[];\n    readonly unsettledCalls: number;\n    readonly quiesced: boolean;\n    readonly patchPath?: string;\n}',
+  },
+  {
+    name: 'DecisionContinuationToolFact',
+    declaration: 'export interface DecisionContinuationToolFact {\n    readonly name: string;\n    readonly target?: string;\n    readonly status: \'completed\' | \'failed\';\n    readonly result: string;\n    readonly truncated: boolean;\n}',
+  },
+  {
     name: 'DecisionDelegationOutcome',
     declaration: 'export interface DecisionDelegationOutcome {\n    readonly status: \'shadow\' | \'completed\' | \'blocked\';\n    readonly candidateId: string;\n    readonly provider: string;\n    readonly model: string;\n    readonly waitMs?: number;\n    readonly reason?: string;\n}',
   },
@@ -7379,12 +7411,60 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DecisionDiagnostic {\n    readonly check: \'effort\' | \'route\' | \'handoff\';\n    readonly status: \'suggested\' | \'abstained\' | \'unavailable\';\n    readonly optionId?: string | undefined;\n    readonly reason?: string | undefined;\n}',
   },
   {
+    name: 'DecisionExecutionOutcome',
+    declaration: 'export type DecisionExecutionOutcome = {\n    readonly status: \'strong\' | \'shadow\' | \'blocked\' | \'fallback\';\n    readonly reason?: string;\n    readonly decisionId?: string;\n    readonly label?: ExecutionLabel;\n} | {\n    readonly status: \'cheap\';\n    readonly decisionId: string;\n    readonly label: \'cheap\';\n    readonly message: string;\n    readonly settlement: DecisionSegmentSettlement;\n    readonly waitMs?: number;\n};',
+  },
+  {
     name: 'DecisionIntentClarity',
     declaration: 'export type DecisionIntentClarity = \'clear\' | \'unclear\' | \'unavailable\';',
   },
   {
     name: 'DecisionLoopAgent',
     declaration: 'export type DecisionLoopAgent = Agent;',
+  },
+  {
+    name: 'DecisionSegmentContext',
+    declaration: 'export interface DecisionSegmentContext {\n    readonly chars: number;\n    readonly limitChars: number;\n    readonly toolsAvailable: number;\n    readonly toolsIncluded: number;\n    readonly toolsOmitted: number;\n    readonly priorIncluded: number;\n    readonly conversationIncluded?: number;\n    readonly truncated: boolean;\n    readonly digest: string;\n}',
+  },
+  {
+    name: 'DecisionSegmentDelivery',
+    declaration: 'export interface DecisionSegmentDelivery {\n    readonly answer: string;\n    readonly answerTruncated: boolean;\n    readonly answerSource: \'final\' | \'wrap-up\' | \'last-message\' | \'none\';\n    readonly tools: readonly DecisionSegmentToolFact[];\n    readonly toolCalls: number;\n}',
+  },
+  {
+    name: 'DecisionSegmentOutcome',
+    declaration: 'export interface DecisionSegmentOutcome {\n    readonly status: \'delegated\' | \'kept\' | \'blocked\';\n    readonly message: string;\n    readonly reason?: string;\n    readonly decisionId?: string;\n    readonly candidateId?: string;\n    readonly files?: readonly string[];\n    readonly settlement?: DecisionSegmentSettlement;\n    readonly waitMs?: number;\n}',
+  },
+  {
+    name: 'DecisionSegmentPhaseUsage',
+    declaration: 'export interface DecisionSegmentPhaseUsage {\n    readonly requests: number;\n    readonly tokens: number;\n    readonly durationMs: number;\n}',
+  },
+  {
+    name: 'DecisionSegmentRequest',
+    declaration: 'export interface DecisionSegmentRequest {\n    readonly goal: string;\n    readonly scope: string;\n    readonly facts: string;\n    readonly direction: string;\n    readonly acceptance: string;\n    readonly stopIf: string;\n}',
+  },
+  {
+    name: 'DecisionSegmentSettlement',
+    declaration: 'export interface DecisionSegmentSettlement {\n    readonly kind: DecisionSegmentSettlementKind;\n    readonly stop: DecisionSegmentStop;\n    readonly files: readonly string[];\n    readonly delivery: DecisionSegmentDelivery;\n    readonly acceptance: {\n        readonly command: string;\n        readonly ran: boolean;\n        readonly passed: boolean;\n        readonly output: string;\n    };\n    readonly childSessionId?: string;\n    readonly failureType?: string;\n    readonly artifactDir?: string;\n    readonly patchSha256?: string;\n    readonly requests: number;\n    readonly tokens: number;\n    readonly unknownUsageRequests: number;\n    readonly durationMs: number;\n    readonly rolledBack: boolean;\n    readonly continuation?: DecisionContinuation;\n    readonly phases?: {\n        readonly work: DecisionSegmentPhaseUsage;\n        readonly wrapUp: DecisionSegmentPhaseUsage;\n    };\n    readonly wrapUp?: DecisionSegmentWrapUp;\n    readonly context?: DecisionSegmentContext;\n}',
+  },
+  {
+    name: 'DecisionSegmentSettlementKind',
+    declaration: 'export type DecisionSegmentSettlementKind = \'verified\' | \'partial_unverified\' | \'read_only_completed\' | \'no_change\' | \'unsafe_or_unknown\' | \'continued_workspace\';',
+  },
+  {
+    name: 'DecisionSegmentStop',
+    declaration: 'export interface DecisionSegmentStop {\n    readonly class: DecisionSegmentStopClass;\n    readonly reason: string;\n}',
+  },
+  {
+    name: 'DecisionSegmentStopClass',
+    declaration: 'export type DecisionSegmentStopClass = \'completed\' | \'budget\' | \'timeout\' | \'cancelled\' | \'error\';',
+  },
+  {
+    name: 'DecisionSegmentToolFact',
+    declaration: 'export interface DecisionSegmentToolFact {\n    readonly name: string;\n    readonly status: \'completed\' | \'failed\';\n    readonly target?: string;\n}',
+  },
+  {
+    name: 'DecisionSegmentWrapUp',
+    declaration: 'export interface DecisionSegmentWrapUp {\n    readonly entered: boolean;\n    readonly completed: boolean;\n    readonly reason?: string;\n}',
   },
   {
     name: 'DecisionStepAdmissionInput',
@@ -7617,6 +7697,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'EveryScheduleRecord',
     declaration: 'export interface EveryScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'every\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly everySeconds: number;\n    readonly scheduledAt: string;\n}',
+  },
+  {
+    name: 'ExecutionLabel',
+    declaration: 'export type ExecutionLabel = \'strong\' | \'cheap\';',
   },
   {
     name: 'FeedbackCategory',
@@ -9083,6 +9167,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PeerScope {\n    readonly id: PeerId;\n    readonly ctx: Context;\n    readonly principal: Principal;\n    readonly signal: AbortSignal;\n    readonly interactions: \'answer\' | \'none\';\n    dispose(): Promise<void>;\n}',
   },
   {
+    name: 'PendingBatchRequest',
+    declaration: 'export interface PendingBatchRequest {\n    readonly calls: readonly PendingCallRequest[];\n    readonly complete: boolean;\n}',
+  },
+  {
+    name: 'PendingCallRequest',
+    declaration: 'export interface PendingCallRequest {\n    readonly callId: string;\n    readonly tool: string;\n    readonly arguments: unknown;\n}',
+  },
+  {
     name: 'PendingModule',
     declaration: 'export interface PendingModule {\n    url: string;\n    reason: \'host-module\' | \'unmanaged-plugin\' | \'module-comparison\';\n}',
   },
@@ -9105,6 +9197,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PiAiRequestHeaderContext',
     declaration: 'export interface PiAiRequestHeaderContext extends Readonly<Pick<GenerateOptions<string>, \'provider\' | \'model\' | \'sessionId\' | \'purpose\'>> {\n    readonly baseURL: string;\n}',
+  },
+  {
+    name: 'PlanItem',
+    declaration: 'export interface PlanItem {\n    readonly content: string;\n    readonly status: \'pending\' | \'in_progress\' | \'completed\';\n}',
   },
   {
     name: 'PlatformSession',
@@ -9257,6 +9353,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PreStepDecision',
     declaration: 'export type PreStepDecision = {\n    kind: \'reject\';\n} | {\n    kind: \'enter\';\n    messages: UserMessage[];\n    startsRequestSeries?: true;\n};',
+  },
+  {
+    name: 'PreStepRequestPreview',
+    declaration: 'export type PreStepRequestPreview = (decision: Extract<PreStepDecision, {\n    kind: \'enter\';\n}>, capabilities: Pick<LlmResolvedModelInfo, \'systemPromptUpdate\' | \'toolUpdate\'>) => Pick<GenerateOptions, \'messages\' | \'tools\' | \'toolHistory\'>;',
   },
   {
     name: 'PreToolDecision',
@@ -10407,6 +10507,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionSeqCursor = SessionSeq | -1;',
   },
   {
+    name: 'SessionSignals',
+    declaration: 'export interface SessionSignals {\n    turn: number;\n    step: number;\n    batches: ToolBatch[];\n    changedFiles: string[];\n    plan: PlanItem[];\n    planStep: number;\n    lastAssistant: string;\n    lastReasoning: string;\n    claimStep: number;\n    lastTestOutcome: ToolOutcome | undefined;\n    lastError: {\n        readonly tool: string;\n        readonly code: string;\n    } | undefined;\n    repeatedErrors: number;\n}',
+  },
+  {
     name: 'SessionStartInput',
     declaration: 'export interface SessionStartInput {\n    cwd: string;\n    surface: string | null;\n    isInteractive: boolean;\n}',
   },
@@ -10868,7 +10972,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentCapabilities',
-    declaration: 'export interface SubagentCapabilities {\n    readonly agentOptions: boolean;\n    readonly agentPreset: boolean;\n    readonly outputSchema: boolean;\n    readonly depthLimit: boolean;\n}',
+    declaration: 'export interface SubagentCapabilities {\n    readonly agentOptions: boolean;\n    readonly agentPreset: boolean;\n    readonly outputSchema: boolean;\n    readonly depthLimit: boolean;\n    readonly toolFilter: boolean;\n}',
   },
   {
     name: 'SubagentCatalogRow',
@@ -10944,7 +11048,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentStartRequest',
-    declaration: 'export interface SubagentStartRequest {\n    readonly cwd?: string;\n    readonly agentPreset?: string;\n    readonly label?: string;\n    readonly prompt: ContentBlock[];\n    readonly parent: Agent;\n    readonly signal: AbortSignal;\n    readonly agentOptions?: AgentOptions;\n    readonly outputSchema?: ObjectJsonSchema;\n    readonly maxDepth?: number;\n}',
+    declaration: 'export interface SubagentStartRequest {\n    readonly cwd?: string;\n    readonly toolFilter?: ToolRestriction;\n    readonly agentPreset?: string;\n    readonly label?: string;\n    readonly prompt: ContentBlock[];\n    readonly parent: Agent;\n    readonly signal: AbortSignal;\n    readonly agentOptions?: AgentOptions;\n    readonly outputSchema?: ObjectJsonSchema;\n    readonly maxDepth?: number;\n}',
   },
   {
     name: 'SubagentStopReason',
@@ -11267,6 +11371,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ToolAdditionBlock {\n    type: \'tool-addition\';\n    toolName: string;\n    tool?: never;\n}',
   },
   {
+    name: 'ToolBatch',
+    declaration: 'export interface ToolBatch {\n    readonly step: number;\n    readonly outcomes: readonly ToolOutcome[];\n}',
+  },
+  {
     name: 'ToolBatchInput',
     declaration: 'export interface ToolBatchInput {\n    readonly calls: readonly ToolCallBlock[];\n    readonly signal: AbortSignal;\n    readonly maxParallelToolCalls?: number;\n    readonly agent?: Agent;\n    readonly toolSet?: ResolvedToolSet;\n    readonly log?: {\n        readonly turn: number;\n        readonly step: number;\n    };\n}',
   },
@@ -11361,6 +11469,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ToolModelInput',
     declaration: 'export type ToolModelInput = Pick<ToolProviderResult, \'schemas\' | \'knownNames\'>;',
+  },
+  {
+    name: 'ToolOutcome',
+    declaration: 'export interface ToolOutcome {\n    readonly tool: string;\n    readonly ok: boolean;\n    readonly errorCode?: string;\n    readonly commandClass?: \'test\' | \'build\' | \'install\' | \'git\' | \'other\';\n    readonly path?: string;\n    readonly paths?: readonly string[];\n    readonly operation?: string;\n    readonly tests?: {\n        readonly passed: number;\n        readonly failed: number;\n    };\n}',
   },
   {
     name: 'ToolOutputDefinition',

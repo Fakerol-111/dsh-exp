@@ -6,7 +6,7 @@
  * request.
  */
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,6 +21,7 @@ import LlmRuntime, {
   type GenerateOptions,
   type StreamChunk,
   type ToolCallId,
+  type ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
 import SessionStore, { type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -30,6 +31,8 @@ import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
 import { resolveConfig, type DecisionRoutingConfig } from '../src/config.ts'
+import { packageRequestMessage } from '../src/task-package.ts'
+import type { TaskPackageLimits } from '../src/task-package.ts'
 import type { DecisionDelegationConfig, DecisionExecutionConfig } from '../src/types.ts'
 import { startDecisionServer, type DecisionTestServer } from './fixtures/server.ts'
 
@@ -88,6 +91,7 @@ class ScriptedAdapter extends LlmAdapter {
   constructor(
     private readonly script: ((options: GenerateOptions) => StreamChunk[])[],
     private readonly onRequest: (options: GenerateOptions) => void = () => {},
+    private readonly packageStream?: (options: GenerateOptions) => AsyncIterable<StreamChunk>,
   ) {
     super()
   }
@@ -95,6 +99,10 @@ class ScriptedAdapter extends LlmAdapter {
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
     this.onRequest(options)
+    if (options.purpose === 'decision-task-package' && this.packageStream !== undefined) {
+      yield * this.packageStream(options)
+      return
+    }
     const entry = this.script.shift()
     if (entry === undefined) throw new Error('scripted adapter exhausted')
     for (const chunk of entry(options)) {
@@ -152,6 +160,8 @@ async function setup(options: {
   readonly labels: readonly string[]
   readonly maxRequests?: number
   readonly maxTokens?: number
+  readonly packageLimits?: Partial<TaskPackageLimits>
+  readonly packageStream?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
 }): Promise<Harness> {
   const workspace = mkdtempSync(join(tmpdir(), 'decision-routing-continuation-'))
   activeDir = workspace
@@ -159,7 +169,7 @@ async function setup(options: {
   activeAuditDir = auditDir
   writeFileSync(join(workspace, 'notes.txt'), 'alpha body\n')
   const order: string[] = []
-  const parentAdapter = new ScriptedAdapter(options.parentScript, () => { order.push('parent-request') })
+  const parentAdapter = new ScriptedAdapter(options.parentScript, () => { order.push('parent-request') }, options.packageStream)
   const childAdapter = new ScriptedAdapter(options.childScript, () => { order.push('child-request') })
   const childPrompts: string[] = []
   const activationSpecs: Record<string, unknown>[] = []
@@ -210,6 +220,15 @@ async function setup(options: {
   await ctx.plugin(AgentLoop, { agents: [] })
   ctx.llm.registerAdapter([PARENT_PROVIDER], parentAdapter)
   ctx.llm.registerAdapter([CHEAP_PROVIDER], childAdapter)
+  if (options.packageLimits !== undefined) {
+    vi.spyOn(parentAdapter, 'resolveModel').mockImplementation(async (provider, model) => ({
+      provider, id: model, name: model, inputModalities: ['text'],
+      reasoning: { efforts: [
+        { id: brandString<ReasoningEffortId>('low'), name: 'Low' },
+        { id: brandString<ReasoningEffortId>('high'), name: 'High' },
+      ] },
+    }))
+  }
   ctx.provide('subagents', {
     startActivation: async (spec: Record<string, unknown>) => {
       children += 1
@@ -309,7 +328,10 @@ async function setup(options: {
       auditPath: join(auditDir, 'delegation-audit.jsonl'),
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],
     },
-    execution: { mode: 'apply', maxDecisionsPerTask: 12, auditPath: executionAuditPath },
+    execution: {
+      package: options.packageLimits === undefined ? { enabled: false } : { enabled: true, ...options.packageLimits },
+      mode: 'apply', maxDecisionsPerTask: 12, auditPath: executionAuditPath,
+    },
   })
   const agent = await ctx.agentLoop.create(
     brandString<SessionId>('continuation-parent'),
@@ -353,6 +375,130 @@ function decisionState(server: DecisionTestServer): Record<string, unknown> {
     ? state as Record<string, unknown>
     : {}
 }
+
+describe('parent task packages', () => {
+  it('preserves the parent prefix and tools while handing over only the outcome and entry paths', async () => {
+    const h = await setup({
+      parentScript: [
+        () => messageChunks('PRIVATE PARENT CONVERSATION', { id: 'r0', name: 'read', args: { file_path: 'notes.txt' } }),
+        () => messageChunks('done'),
+      ],
+      childScript: [() => messageChunks('small outcome')], labels: ['strong', 'cheap'], packageLimits: {},
+      packageStream: async function * (options) {
+        expect(options).toMatchObject({
+          provider: PARENT_PROVIDER, model: PARENT_MODEL, reasoningEffort: 'low',
+          temperature: 0, maxTokens: 512, purpose: 'decision-task-package',
+          sessionId: 'continuation-parent',
+        })
+        const original = h.parentAdapter.requests[0]!
+        expect(options.system).toBe(original.system)
+        expect(options.tools).toEqual(original.tools)
+        expect(options.tools?.some(tool => tool.name === 'read')).toBe(true)
+        expect(options.toolHistory).toEqual(original.toolHistory)
+        expect(options.messages.slice(0, original.messages.length)).toEqual(original.messages)
+        expect(requestText(options)).toContain('PRIVATE PARENT CONVERSATION')
+        expect(requestText(options)).toContain('alpha body')
+        expect(options.messages.slice(0, -1)).toEqual(h.agent.session.deriveMessages())
+        expect(Object.isFrozen(options)).toBe(true)
+        const limits = { enabled: true, timeoutMs: 30_000, goalChars: 200, maxFiles: 8 }
+        expect(options.messages.at(-1)?.content).toEqual(packageRequestMessage(limits).content)
+        // A leading reasoning block must not hide the final JSON text.
+        yield { type: 'reasoning-delta', index: 0, text: 'Choose the next small outcome.' }
+        yield { type: 'text-delta', index: 1, text: '{"goal":"修复 notes 的空行处理。","files":["notes.txt"]}' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    })
+    send(h.agent, 'PRIVATE ORIGINAL TASK ' + 'x'.repeat(4_000))
+    await h.agent.whenIdle()
+    const brief = h.childPrompts[0]!
+    expect(brief).toContain('短期目的：修复 notes 的空行处理。')
+    expect(brief).toContain('值得先读的入口：notes.txt')
+    for (const text of ['PRIVATE ORIGINAL TASK', 'PRIVATE PARENT CONVERSATION', 'alpha body',
+      'Parent conversation', 'Parent tool results', 'Execution context']) expect(brief).not.toContain(text)
+    expect(brief.length).toBeLessThan(900)
+    expect(brief.length).toBeLessThan(readFileSync(new URL('./fixtures/legacy-continuation-brief.txt', import.meta.url), 'utf8').length / 2)
+    await expect(brief.replaceAll(h.workspace, '<cwd>')).toMatchFileSnapshot('./fixtures/task-package-brief.txt')
+    expect(h.activationSpecs[0]).toMatchObject({
+      toolFilter: { allow: ['read', 'grep', 'glob', 'edit', 'write', 'pwsh'] },
+    })
+    expect(h.activationSpecs[0]).not.toHaveProperty('seed')
+    expect(h.delegationAudit().find(line => line['kind'] === 'delegation/start')).toMatchObject({
+      package: { source: 'parent', goalChars: Array.from('修复 notes 的空行处理。').length, files: ['notes.txt'] },
+    })
+    expect(h.delegationAudit().find(line => line['kind'] === 'delegation/start')).not.toHaveProperty('context')
+    expect(h.executionAudit().find(line => line['kind'] === 'execution/cheap')).toMatchObject({ packageSource: 'parent' })
+    const events = h.agent.session.snapshotEvents()
+    expect(JSON.stringify(events)).not.toContain('Write the smallest handover that lets it start:')
+    expect(events.filter(event => event.type === 'assistant/message')).toHaveLength(2)
+  })
+
+  it('includes the pending original task and assembled system on the first cheap boundary', async () => {
+    let packaged: GenerateOptions | undefined
+    const h = await setup({
+      parentScript: [() => messageChunks('done')], childScript: [() => messageChunks('small outcome')],
+      labels: ['cheap'], packageLimits: {},
+      packageStream: async function * (options) {
+        packaged = options
+        expect(requestText(options)).toContain('FIRST PENDING ORIGINAL TASK')
+        expect(options.messages[0]?.role).toBe('system')
+        expect(options.system).toBeUndefined()
+        expect(options.tools?.some(tool => tool.name === 'read')).toBe(true)
+        expect(h.agent.session.deriveMessages()).toEqual([])
+        yield * messageChunks('{"goal":"Fix notes.","files":["notes.txt"]}')
+      },
+    })
+    send(h.agent, 'FIRST PENDING ORIGINAL TASK')
+    await h.agent.whenIdle()
+    expect(packaged).toBeDefined()
+    const normal = h.parentAdapter.requests.find(request => request.purpose === undefined)!
+    expect(packaged!.tools).toEqual(normal.tools)
+    expect(packaged!.toolHistory).toEqual(normal.toolHistory)
+    expect(packaged!.messages.slice(0, -1).map(message => ({ role: message.role, content: message.content })))
+      .toEqual(normal.messages.slice(0, -1).map(message => ({ role: message.role, content: message.content })))
+    expect(h.childPrompts[0]).toContain('短期目的：Fix notes.')
+  })
+
+  it.each(['disabled', 'json', 'empty', 'throw', 'timeout', 'reasoning-only', 'no-text', 'tool-only', 'no-preview'] as const)(
+    'keeps the exact legacy brief for %s', async (failure) => {
+      const h = await setup({
+        parentScript: [() => messageChunks('done')], childScript: [() => messageChunks('small outcome')],
+        labels: ['cheap'], packageLimits: { enabled: failure !== 'disabled', timeoutMs: failure === 'timeout' ? 30 : 2_000 },
+        packageStream: async function * () {
+          if (failure === 'throw') throw new Error('fixture stream failure')
+          if (failure === 'timeout') await new Promise(() => {})
+          if (failure === 'tool-only') {
+            yield * messageChunks('', { id: 'ignored', name: 'write', args: { file_path: 'unexpected.txt', content: 'not executed' } })
+            return
+          }
+          if (failure === 'reasoning-only') yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+          else if (failure !== 'no-text') yield { type: 'text-delta', index: 0, text: failure === 'empty' ? '{}' : 'broken JSON' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      })
+      if (failure === 'no-preview') {
+        const route = h.ctx.decisionRouting.routeGeneration.bind(h.ctx.decisionRouting)
+        vi.spyOn(h.ctx.decisionRouting, 'routeGeneration').mockImplementation(({ requestPrefix: _preview, ...input }) => route(input))
+      }
+      send(h.agent, 'Fix the abort path in FetchBodyUtility.ts.')
+      await h.agent.whenIdle()
+      await expect(h.childPrompts[0]!.replaceAll(h.workspace, '<cwd>'))
+        .toMatchFileSnapshot('./fixtures/legacy-continuation-brief.txt')
+      const reason = failure === 'json' || failure === 'empty' ? 'invalid_json'
+        : failure === 'throw' ? 'stream_error' : failure === 'reasoning-only' ? 'reasoning_only'
+          : failure === 'no-text' || failure === 'tool-only' ? 'no_text'
+            : failure === 'no-preview' ? 'request_prefix_unavailable' : failure
+      expect(existsSync(join(h.workspace, 'unexpected.txt'))).toBe(false)
+      expect(h.delegationAudit().find(line => line['kind'] === 'delegation/start')).toMatchObject({
+        package: { source: 'fallback', reason, goalChars: 0, files: [] },
+      })
+      expect(h.executionAudit().find(line => line['kind'] === 'execution/cheap')).toMatchObject({ packageSource: 'fallback' })
+      if (failure === 'disabled') {
+        expect(h.parentAdapter.requests.some(request => request.purpose === 'decision-task-package')).toBe(false)
+        expect(h.activationSpecs[0]).not.toHaveProperty('toolFilter')
+      }
+    },
+  )
+})
 
 describe('shared-workspace continuation', () => {
   it('delivers the original task at the first pre-generation boundary', async () => {

@@ -17,7 +17,7 @@ const DEFAULT_CAPABILITIES: SubagentCapabilities = {
   agentOptions: true,
   agentPreset: false,
   outputSchema: true,
-  depthLimit: true,
+  depthLimit: true, toolFilter: true,
 }
 
 /** Options for one scripted provider fixture. */

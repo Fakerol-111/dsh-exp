@@ -73,6 +73,8 @@ The root is always `lead`. A descendant's full name is the slash-separated path 
 
 In-process spawn accepts an independent `agentPreset`; fork and external backends reject this option. Without a selection, a local child joins the parent's current preset revision. An explicit id mounts the currently available revision, even when that id matches the parent's. Configure model choices through [`dsh-tool-subagent`](../tool-subagent/README.md#selecting-a-child-preset) and persona and tools in the [preset composition](../../preset/agent-preset-registry/README.md). Cold resume preserves persona and tool restrictions recorded in historical child descriptors.
 
+`SubagentStartRequest.toolFilter` restricts a child's tool composition. Omission inherits the parent set. In-process spawn and fork advertise `SubagentCapabilities.toolFilter: true`; ACP, DSH SDK, Codex, Claude Code, and OAR advertise false and reject a requested filter before startup. Local creation snapshots the restriction in the existing continuable descriptor and applies it both at first creation and cold resume. External one-shot requests forward the field only to providers that advertise support. Tool restrictions narrow registered tools; they do not sandbox shell commands.
+
 ### Messaging, interrupting, and discovering
 
 `sendMessage()` lets the live root and resident continuable subagents contact any other root or continuable member in the same tree by Session id. The target receives Steer input at its next step or starts an idle turn. Only the cold target resumes, under the subagent tree root; its creation ancestors stay offline and the message retains its actual sender. `rootOf()` resolves the caller’s live root. Agent interruption requires ancestor authority. Browser prompts and user interrupts address only the child Session; the Gateway checks the corresponding action on that Session before any side effect. Parent or global grants do not imply child access. Prompts require a live subagent tree root; the creator may be offline. User interrupts perform no restoration and accept absent targets as no-ops. They select Queue or Steer and admit image batches through the attachment store; incompatible target models reject images. `listDescendants()` discovers members recursively through parent-owned `subagentCatalog` projections. It preserves catalog order, reads each reachable Session once, skips external leaves, and reports unreadable branches without activating Agents.
@@ -217,6 +219,20 @@ One fixed guidance block per local parent-delivered child's initial task; caller
 #### KV Cache effect
 
 The guidance remains in the child's retained task history. It does not change the parent's system prompt.
+
+### Child tool restriction
+
+#### What the model sees
+
+An explicit `toolFilter` removes disallowed tool schemas and execution access from the child's composition at startup and resume; parent tools remain available to the parent. Omission adds no restriction.
+
+#### Token effect
+
+Filtered children send fewer tool declarations when the restriction excludes tools. The runtime adds no model call or task message for this field.
+
+#### KV Cache effect
+
+A child's restricted tool prefix can differ from the parent's. Cold resume reapplies the stored restriction; it does not rewrite retained messages.
 
 ### Child delegation-scope statement
 

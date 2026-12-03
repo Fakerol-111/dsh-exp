@@ -570,7 +570,7 @@ describe('SubagentRuntime.startActivation', () => {
     const start = vi.fn(async () => { throw new Error('must not dispatch') })
     ctx.subagents.registerProvider({
       name: 'one-shot',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false },
       inheritsParentContext: false,
       start,
     })
@@ -612,6 +612,37 @@ describe('SubagentRuntime.startActivation', () => {
     expect(loaded.meta.id).toBe(started.childId)
     expect(loaded.meta.parentSession).toBe(brandString<SessionId>('parent'))
     expect(loaded.meta.origin).toBe('subagent')
+  })
+
+  it('restricts the first child request and cold resume to the six allowed tools', async () => {
+    const { ctx, parent, adapter } = await setup([textResponse('first'), textResponse('resumed')])
+    parkParent(ctx, parent)
+    const allow = ['read', 'grep', 'glob', 'edit', 'write', 'pwsh']
+    const excluded = ['todo_write', 'create_goal', 'job_list', 'update_goal']
+    for (const name of [...allow, ...excluded]) {
+      ctx.tools.register(defineTool({
+        name, description: name, parameters: {},
+        output: {
+          schema: { type: 'object', additionalProperties: false, properties: {} },
+          render: () => [{ type: 'text', text: 'done' }],
+        },
+        execute: () => Promise.resolve({}),
+      }))
+    }
+    const started = await ctx.subagents.startActivation({
+      ...startSpec(parent), delivery: 'parent', toolFilter: { allow },
+    })
+    await waitNoActivation(ctx, started.childId)
+    const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+    expect(loaded.events.find(event => event.type === 'subagent/descriptor')?.data)
+      .toMatchObject({ toolFilter: { allow } })
+    await queuePrompt(ctx, started.childId, message('resume'))
+    await waitNoActivation(ctx, started.childId)
+    expect(adapter.requests).toHaveLength(2)
+    for (const request of adapter.requests) {
+      expect(request.tools?.map(tool => tool.name).sort()).toEqual([...allow].sort())
+    }
+    for (const name of [...allow, ...excluded]) expect(ctx.tools.get(name)).toBeDefined()
   })
 
   it('persists a selected reasoning effort and reapplies it on cold resume', async () => {
@@ -1065,7 +1096,7 @@ describe('target-only Queue residency routing', () => {
     const { ctx, parent } = await setup([textResponse('first'), textResponse('after resume')])
     const disposeProvider = ctx.subagents.registerProvider({
       name: 'retired',
-      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false },
       inheritsParentContext: false,
       start: async () => { throw new Error('one-shot start is not used') },
       prepareContinuable: () => Promise.resolve({}),
@@ -3823,7 +3854,7 @@ describe('continuable errors', () => {
       ctx.subagents.registerProvider({
         name: 'external', inheritsParentContext: false,
         capabilities: {
-          agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false,
+          agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false,
         },
         start: async ({ signal }) => {
           entered.resolve(signal)

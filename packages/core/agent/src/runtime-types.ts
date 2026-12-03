@@ -8,7 +8,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
 import type {
-  LlmAttemptId, LlmCallConfig, LlmFailure, MessageId, ReasoningEffortId, ResolvedRetryPolicy, StreamChunk,
+  GenerateOptions, LlmAttemptId, LlmCallConfig, LlmFailure, LlmResolvedModelInfo, MessageId,
+  ReasoningEffortId, ResolvedRetryPolicy, StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AgentCancelCause, Session, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
 export type { AgentCancelCause } from '@deepseek-ai/dsh-session'
@@ -158,6 +159,19 @@ export type PreStepDecision =
     /** Start a distinct model-message series before this step's admitted messages. */
     startsRequestSeries?: true
   }
+
+/**
+ * Preview the assembled request input without committing Session events. The
+ * result includes pending users, system admission, and tool declaration updates.
+ * Later listener rewrites or changed runtime facts require another preview.
+ * @param decision - accepted input and request-series declaration from `next()`.
+ * @param capabilities - exact route's system and tool update support.
+ * @returns the request prefix for an auxiliary call; no system override is needed.
+ */
+export type PreStepRequestPreview = (
+  decision: Extract<PreStepDecision, { kind: 'enter' }>,
+  capabilities: Pick<LlmResolvedModelInfo, 'systemPromptUpdate' | 'toolUpdate'>,
+) => Pick<GenerateOptions, 'messages' | 'tools' | 'toolHistory'>
 
 /** Action returned by a listener that owns model-request recovery. */
 export type RequestErrorAction = { kind: 'retry' } | undefined
@@ -390,10 +404,11 @@ declare module '@deepseek-ai/cordis' {
      * @param payload.step - the step proposed by the loop.
      * @param payload.signal - the current turn's cancellation signal.
      * @param payload.modelSelection - captured step selection, retained across retries; omitted effort uses adapter defaults.
+     * @param payload.previewRequest - optional read-only request input preview using this step's assembled prompt and tools.
      * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
      * @mode waterfall
      */
-    'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
+    'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; previewRequest?: PreStepRequestPreview }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
     /**
      * Resolve the complete model selection a proposed step will use. The loop
      * calls this after claiming the step's input and before resolving tools,

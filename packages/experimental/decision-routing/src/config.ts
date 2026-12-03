@@ -13,6 +13,7 @@ import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cosmokit'
 import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
 import type { HandoffLimits } from './handoff.ts'
+import type { TaskPackageLimits } from './task-package.ts'
 import type {
   DecisionCandidateConfig,
   DecisionContinuationMode,
@@ -194,6 +195,9 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
       reserveTokens: z.number().step(1).min(1),
       reserveMs: z.number().step(1).min(1),
     }),
+    childTools: z.object({
+      allow: z.array(z.string()).default(['read', 'grep', 'glob', 'edit', 'write', 'pwsh']),
+    }),
     handoff: z.object({
       maxChars: z.number().step(1).min(1),
       perToolChars: z.number().step(1).min(1),
@@ -215,6 +219,12 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   execution: z.object({
     mode: modeSchema,
     trigger: z.union(['pre_generation', 'tool_batch']),
+    package: z.object({
+      enabled: z.boolean(),
+      timeoutMs: z.number().step(1).min(1),
+      goalChars: z.number().step(1).min(1),
+      maxFiles: z.number().step(1).min(1),
+    }),
     maxDecisionsPerTask: z.number().step(1).min(1),
     cooldownSteps: z.number().step(1).min(0),
     labels: z.object({
@@ -266,6 +276,7 @@ export interface ResolvedDelegationConfig {
   readonly wrapUp: ResolvedWrapUpConfig | undefined
   /** Explicit handoff text limits. */
   readonly handoff: HandoffLimits
+  readonly childTools: { readonly allow: readonly string[] }
   readonly artifactDir: string | undefined
   readonly candidates: readonly DecisionCandidateConfig[]
   readonly auditPath: string | undefined
@@ -294,6 +305,7 @@ export interface ResolvedWrapUpConfig {
 export interface ResolvedExecutionConfig {
   readonly mode: DecisionMode
   readonly trigger: 'pre_generation' | 'tool_batch'
+  readonly package: TaskPackageLimits
   readonly maxDecisionsPerTask: number
   readonly cooldownSteps: number
   readonly labels: ExecutionLabels
@@ -406,10 +418,11 @@ function resolveDelegation(
   if (config === undefined) return undefined
   // Schemastery materializes an omitted nested object as `{}`; that is the
   // absence of a policy, not an invalid one.
-  if ((config.provider?.trim() ?? '') === '' && (config.candidates?.length ?? 0) === 0) {
+  const configured: Partial<DecisionDelegationConfig> = config
+  if ((configured.provider?.trim() ?? '') === '' && (configured.candidates?.length ?? 0) === 0) {
     return undefined
   }
-  const mode = config.mode ?? 'shadow'
+  const mode = configured.mode ?? 'shadow'
   if (mode === 'off') return undefined
   const continuation = config.continuation ?? 'legacy'
   const provider = requiredString('delegation.provider', config.provider)
@@ -468,6 +481,7 @@ function resolveDelegation(
     budget,
     wrapUp,
     handoff,
+    childTools: { allow: config.childTools?.allow ?? ['read', 'grep', 'glob', 'edit', 'write', 'pwsh'] },
     artifactDir: config.artifactDir?.trim() || undefined,
     candidates: delegationCandidates,
     auditPath: config.auditPath?.trim() || undefined,
@@ -611,6 +625,12 @@ function resolveExecution(
   return {
     mode,
     trigger,
+    package: {
+      enabled: config?.package?.enabled ?? true,
+      timeoutMs: positiveInteger('execution.package.timeoutMs', config?.package?.timeoutMs ?? 30_000),
+      goalChars: positiveInteger('execution.package.goalChars', config?.package?.goalChars ?? 200),
+      maxFiles: positiveInteger('execution.package.maxFiles', config?.package?.maxFiles ?? 8),
+    },
     maxDecisionsPerTask,
     cooldownSteps,
     labels,

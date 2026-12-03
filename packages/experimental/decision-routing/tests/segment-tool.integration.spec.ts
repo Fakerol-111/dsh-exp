@@ -289,7 +289,7 @@ function send(agent: Agent): void {
 
 describe('explicit segment routing through the real Agent Loop', () => {
   it('delegates the declared segment and reports the verified result in the tool result', async () => {
-    const harness = await setup({ childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n') })
+    const harness = await setup({ childEffect: (workspace) => { writeFileSync(join(workspace, 'sub.txt'), 'child\n') } })
     send(harness.agent)
     await harness.started.promise
     await Promise.resolve()
@@ -322,7 +322,7 @@ describe('explicit segment routing through the real Agent Loop', () => {
         facts: 'Request.arrayBuffer() starts a task at line 296\nResponse.buffer() reads a stored buffer at line 162',
         direction: 'reject with AbortError\nkeep successful reads unchanged',
       },
-      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n'),
+      childEffect: (workspace) => { writeFileSync(join(workspace, 'sub.txt'), 'child\n') },
     })
     send(harness.agent)
     await harness.started.promise
@@ -381,7 +381,7 @@ describe('explicit segment routing through the real Agent Loop', () => {
   it('keeps a scoped partial change when acceptance still fails', async () => {
     const harness = await setup({
       acceptance: FAILING_ACCEPTANCE,
-      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'partial\n'),
+      childEffect: (workspace) => { writeFileSync(join(workspace, 'sub.txt'), 'partial\n') },
     })
     send(harness.agent)
     await harness.started.promise
@@ -447,7 +447,7 @@ describe('explicit segment routing through the real Agent Loop', () => {
     const dir = artifactDir()
     const harness = await setup({
       artifactDir: dir,
-      childEffect: workspace => writeFileSync(join(workspace, 'sub.txt'), 'child\n'),
+      childEffect: (workspace) => { writeFileSync(join(workspace, 'sub.txt'), 'child\n') },
     })
     send(harness.agent)
     await harness.started.promise

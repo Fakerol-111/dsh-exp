@@ -130,7 +130,7 @@ async function settleSubagent(
   const result = Promise.withResolvers<SubagentResult>()
   const disposeProvider = ctx.subagents.registerProvider({
     name: info.provider,
-    capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+    capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false, toolFilter: false },
     inheritsParentContext: false,
     async start() {
       return {
@@ -766,7 +766,7 @@ describe('HarnessSdkJsonRpcServer', () => {
         name: 'reused',
         capabilities: {
           agentOptions: false, agentPreset: false, outputSchema: false,
-          depthLimit: false,
+          depthLimit: false, toolFilter: false,
         },
         inheritsParentContext: false,
         start() {
@@ -863,7 +863,7 @@ describe('HarnessSdkJsonRpcServer', () => {
         name: 'reused-provider',
         capabilities: {
           agentOptions: false, agentPreset: false, outputSchema: false,
-          depthLimit: false,
+          depthLimit: false, toolFilter: false,
         },
         inheritsParentContext: false,
         start: () => Promise.resolve({
@@ -883,7 +883,7 @@ describe('HarnessSdkJsonRpcServer', () => {
         name: 'reused-provider',
         capabilities: {
           agentOptions: false, agentPreset: false, outputSchema: false,
-          depthLimit: false,
+          depthLimit: false, toolFilter: false,
         },
         inheritsParentContext: false,
         start: () => Promise.resolve({
@@ -965,7 +965,7 @@ describe('HarnessSdkJsonRpcServer', () => {
         name: 'fork',
         capabilities: {
           agentOptions: false, agentPreset: false, outputSchema: false,
-          depthLimit: false,
+          depthLimit: false, toolFilter: false,
         },
         inheritsParentContext: true,
         start: () => Promise.resolve({

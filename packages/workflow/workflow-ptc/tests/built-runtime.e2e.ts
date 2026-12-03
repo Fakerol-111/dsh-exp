@@ -41,7 +41,7 @@ try {
   let selectedStarts = 0
   ctx.subagents.registerProvider({
     name: 'built-selected',
-    capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: false },
+    capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: false, toolFilter: false },
     inheritsParentContext: false,
     async start() {
       selectedStarts += 1

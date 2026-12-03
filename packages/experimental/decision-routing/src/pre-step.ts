@@ -2,7 +2,7 @@
  * Pre-generation execution routing.
  *
  * The listener runs inside `agent/pre-step`, after the previous tool batch
- * settled and before the step's tools, prompt, and request are fixed. That is
+ * settled and after tools and prompt assembly, before request admission. That is
  * the closest existing boundary that guarantees ordering: a `cheap` answer runs
  * the executor before the parent generates anything for this step, then hands
  * the settlement back as one additional claimed message. A `strong` answer
@@ -31,11 +31,14 @@ import type { DecisionRoutingService } from './service.ts'
  * @param service - mounted Decision routing service.
  */
 export function registerPreStepExecution(ctx: Context, service: DecisionRoutingService): void {
-  ctx.on('agent/pre-step', async ({ agent, messages, turn, step, signal }, next): Promise<PreStepDecision> => {
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step, signal, previewRequest }, next): Promise<PreStepDecision> => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     if (agent.session.header.origin === 'subagent') return decision
-    const outcome = await service.routeGeneration({ agent, messages, turn, step, signal })
+    const outcome = await service.routeGeneration({
+      agent, messages, turn, step, signal,
+      ...previewRequest === undefined ? {} : { requestPrefix: capabilities => previewRequest(decision, capabilities) },
+    })
     if (outcome.status !== 'cheap') return decision
     // One settlement, one delivery: the loop appends these as this step's own
     // user messages before it dispatches the request.

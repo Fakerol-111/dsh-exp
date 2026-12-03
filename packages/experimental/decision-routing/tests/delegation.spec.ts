@@ -24,6 +24,7 @@ function config(overrides: Partial<ResolvedDelegationConfig> = {}): ResolvedDele
       maxChars: 16_000, perToolChars: 1_500, maxTools: 12, perAnswerChars: 2_000,
       maxConversation: 8, perConversationChars: 4_000,
     },
+    childTools: { allow: ['read', 'grep', 'glob', 'edit', 'write', 'pwsh'] },
     candidates: [{ id: 'flash', provider: 'mock', model: 'flash-model' }],
     artifactDir: undefined, auditPath: undefined, ...overrides,
   }
@@ -106,7 +107,7 @@ describe('shared workspace execution', () => {
     expect(outcome.status).toBe('completed')
     expect(done).toBe(true)
     expect(specSeen).toMatchObject({ delivery: 'caller', privateFromParent: true, cwd: h.cwd })
-    expect(String(JSON.stringify(specSeen?.['prompt']))).toContain('Already changed files: src/existing.ts')
+    expect(JSON.stringify(specSeen?.['prompt'])).toContain('Already changed files: src/existing.ts')
     expect(readFileSync(join(h.cwd, 'src', 'parser.ts'), 'utf8')).toContain('fixed')
     expect(existsSync(join(h.cwd, '.dsh-delegation'))).toBe(false)
     // The segment finishes between steps, so the notice waits for its step.

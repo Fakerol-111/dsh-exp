@@ -420,6 +420,23 @@ type PreStepDecision =
   }
 ```
 
+The optional `agent/pre-step.previewRequest` callback previews the accepted decision with the assembled system and tools, including pending input and declaration history. It appends no Session events; callers append auxiliary instructions after this prefix.
+
+```ts type-equiv
+/**
+ * Preview the assembled request input without committing Session events. The
+ * result includes pending users, system admission, and tool declaration updates.
+ * Later listener rewrites or changed runtime facts require another preview.
+ * @param decision - accepted input and request-series declaration from `next()`.
+ * @param capabilities - exact route's system and tool update support.
+ * @returns the request prefix for an auxiliary call; no system override is needed.
+ */
+type PreStepRequestPreview = (
+  decision: Extract<PreStepDecision, { kind: 'enter' }>,
+  capabilities: Pick<LlmResolvedModelInfo, 'systemPromptUpdate' | 'toolUpdate'>,
+) => Pick<GenerateOptions, 'messages' | 'tools' | 'toolHistory'>
+```
+
 `agent/request-error` runs after a failed model step closes and before its turn closes. Listeners can repair durable state or await policy work while the failed turn's signal is still live. A handling listener returns `{ kind: 'retry' }` without calling `next()`; the default `undefined` leaves the failure terminal.
 
 ```ts type-equiv
@@ -896,6 +913,69 @@ async resolveTaskStart(input: DecisionTaskStartInput): Promise<DecisionTaskStart
 async resolveAgentLoopStep(input: DecisionAgentLoopInput): Promise<DecisionAgentLoopOutcome>
 
 /**
+ * Route one explicitly declared work segment.
+ *
+ * The parent calls this from a tool, so the declaration and the host's choice
+ * happen inside one step: when the Decision selects a candidate, the host
+ * suspends the tool call, runs the candidate in the shared repository,
+ * verifies the declared acceptance, and returns the outcome as the tool
+ * result. Otherwise the parent keeps the segment and is told to do it itself.
+ * This is the only path that can route a segment the parent has not started.
+ * @param input - calling agent, declared segment, and call cancellation.
+ * @returns the effective outcome and its model-facing text.
+ */
+async requestSegment(input: { readonly agent: Agent readonly request: DecisionSegmentRequest readonly signal: AbortSignal }): Promise<DecisionSegmentOutcome>
+
+/**
+ * Read the bounded facts this service folds from one Session. The automatic
+ * execution trigger reads the same record as the loop stage, so both paths see
+ * one evidence trail and neither replays a model-visible body.
+ * @param session - Session whose tracked facts to read.
+ * @returns the current bounded facts.
+ */
+signalsOf(session: Session): SessionSignals
+
+/**
+ * Ask the Decision which executor should carry out the parent's next segment
+ * of work, before that work is generated.
+ *
+ * The host calls this from its `agent/pre-step` listener, after the previous
+ * tool batch settled and before the step's tools, prompt, and request are
+ * fixed. Nothing the parent would generate for this step exists yet, so a
+ * `cheap` answer replaces work rather than a tool call: the host runs the
+ * configured executor on the current conversation state, then returns one
+ * settlement message that the loop includes in the resumed step. The parent
+ * Agent, Session, provider, model, and effort stay unchanged.
+ * @param input - calling parent Agent, the claimed step messages, step position, and cancellation.
+ * @returns the mapped action; `cheap` carries the settlement text the listener hands to the step.
+ */
+async routeGeneration(input: BoundaryInput): Promise<DecisionExecutionOutcome>
+
+/**
+ * Ask the Decision which executor should carry out one pending tool batch.
+ *
+ * The host calls this from its `tools/pre-execute` listener for every direct
+ * call of a parent Agent, before any tool body would run. The first call of one
+ * parent model response opens the judgment for the whole batch; the calls that
+ * follow wait for that same judgment, so no tool of the batch starts before the
+ * Decision has answered. The parent model has no routing tool: it cannot
+ * enable, skip, or repeat a judgment, and a `cheap` answer keeps the parent
+ * request suspended while the configured executor runs the batch's work in the
+ * shared workspace.
+ *
+ * Only objective execution constraints suppress a judgment: a disabled route, a
+ * delegated child Session, the configured decision budget, the configured
+ * cooldown, and a spent cheap-execution budget. Missing task facts never
+ * suppress one — absent reasoning, an unknown tool, and a call that names no
+ * path are serialized as `null` or as a minimal entry. Every failure, timeout,
+ * unknown label, or unavailable cheap execution keeps the parent on its own
+ * work and is recorded as a fault, never as a valid `strong` answer.
+ * @param input - calling parent Agent, the undispatched batch, the call being prepared, step position, and cancellation.
+ * @returns the mapped action; `cheap` carries the handoff text the caller returns as every call's result.
+ */
+async routeExecution(input: BoundaryInput & { readonly batch: PendingBatchRequest readonly callId: string }): Promise<DecisionExecutionOutcome>
+
+/**
  * Hand the admission budget for one changed route to the Agent Loop. The
  * loop receives the budget's signal (fused with the turn signal) and a
  * revalidation callback, and releases both when admission settles.
@@ -937,6 +1017,8 @@ forgetAgent(agent: DecisionLoopAgent): void
  */
 fallbackStepSelection(input: DecisionStepFallbackInput): Readonly<ModelSelection> | undefined
 ```
+
+Types: [Session](session.md)
 
 Source: [`packages/experimental/decision-routing/src/service.ts`](../../packages/experimental/decision-routing/src/service.ts)
 
@@ -1122,10 +1204,11 @@ Reject a proposed step or replace the messages that enter it. Calling `next()` p
  * @param payload.step - the step proposed by the loop.
  * @param payload.signal - the current turn's cancellation signal.
  * @param payload.modelSelection - captured step selection, retained across retries; omitted effort uses adapter defaults.
+ * @param payload.previewRequest - optional read-only request input preview using this step's assembled prompt and tools.
  * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
  * @mode waterfall
  */
-'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
+'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection>; previewRequest?: PreStepRequestPreview }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
 ```
 
 Types: [Scoped](scope.md) · [UserMessage](session.md)

@@ -254,6 +254,7 @@ async function setup(options: {
       candidates: [{ id: 'small', provider: CHEAP_PROVIDER, model: CHEAP_MODEL }],
     },
     execution: {
+      package: { enabled: false },
       mode: 'apply',
       maxDecisionsPerTask: 12,
       auditPath: executionAuditPath,
