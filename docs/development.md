@@ -219,3 +219,11 @@ The [subsystems](subsystems/README.md) pages paste source-equivalent declaration
 ```
 
 `pnpm run verify-type-equiv` (part of `doc-sync`) then extracts that symbol's declaration and attached JSDoc from source via the TypeScript parser and asserts the block matches both. For a class whose implementation bodies do not belong in the catalog, use ` ```ts public-api ` and set `"projection": "public-api"`; the checked projection retains the public fields, constructor, accessors, methods, and original class/member JSDoc while omitting bodies and private or protected members. Comparison ignores whitespace and non-JSDoc comments but requires every original JSDoc comment, including member documentation, so readers see the source contract beside the exact type definition. The gate enforces a 1:1 correspondence by document, symbol, and projection between primary blocks and manifest entries; a paired `.zh.md` block reuses its unsuffixed sibling's entry only when the whole tracked fence sequence is byte-identical and ordered identically. `doc-typecheck` applies the same derivative rule to compilable fences, while skipping both source-equivalence fence kinds from compilation and its opt-out ratio. Upgrade guides in version directories older than the root package version are frozen; their examples are excluded from current-API compilation. When you change a documented declaration or its JSDoc, the gate fails until you update the paste; when you add or remove a primary block, update the manifest in the same change.
+
+## This repository
+
+This checkout pins upstream at `2e39e704` and adds our own commits on top; it does not track upstream, and `main` is the only long-lived branch. Branch as `feature/<topic>` or `fix/<topic>`, open a pull request, and squash-merge; `main` requires one approval.
+
+Experiment secrets (`OPENCODE_GO_API_KEY`, `QWEN_TOKEN_PLAN_CN_API_KEY`, `DASHSCOPE_API_KEY`) belong in the gitignored `.env` at the repository root, never in a commit.
+
+Run traces live in the gitignored `.artifacts/` directory, with readable summaries in `.artifacts/decision-routing-eval`. The benchmark harness hardcodes absolute Windows paths, our sandbox layout, and Docker images, so the repository owner runs experiments until that harness is parameterised.
