@@ -1210,6 +1210,37 @@ describe('DeepSeek e2e workflow', () => {
     const step = e2e.steps.filter(isRecord).find(candidate => candidate.name === 'E2E tests (real DeepSeek API)')
     expect(step).toMatchObject({ env: { DSH_E2E_MAX_WORKERS: 6 } })
   })
+
+  it('keeps a repository without the key secret green by skipping the real-API steps', () => {
+    const workflow = loadWorkflow('.github/workflows/e2e.yml')
+    const e2e = workflowJob(workflow, 'e2e')
+    if (!Array.isArray(e2e.steps)) throw new TypeError('DeepSeek e2e workflow must define steps')
+
+    const steps = e2e.steps.filter(isRecord)
+    const preflight = steps.find(step => step.id === 'preflight')
+    if (!isRecord(preflight) || typeof preflight.run !== 'string') {
+      throw new TypeError('DeepSeek e2e workflow must define the preflight step')
+    }
+    expect(preflight).toMatchObject({
+      name: 'Preflight (require DEEPSEEK_API_KEY)',
+      env: { DEEPSEEK_API_KEY: '${{ secrets.DEEPSEEK_API_KEY_EXTERNAL }}' },
+    })
+    expect(preflight.run).toContain('echo "skip=true" >> "$GITHUB_OUTPUT"')
+    expect(preflight.run).toContain('echo "skip=false" >> "$GITHUB_OUTPUT"')
+    expect(preflight.run).toContain('::warning')
+    // A keyless repository must stay green: the preflight reports the gap and
+    // defers, so no run fails merely because the secret was never provisioned.
+    expect(preflight.run).not.toContain('exit 1')
+
+    // Every step behind the preflight follows its decision, so a keyless run
+    // never builds, prepares, or calls the API and a keyed run still does.
+    const skip = "steps.preflight.outputs.skip != 'true'"
+    expect(steps.slice(steps.indexOf(preflight) + 1).map(step => [step.name, step.if])).toEqual([
+      ['Build (lib for the e2e example bins)', skip],
+      ['Prepare Office runtime', skip],
+      ['E2E tests (real DeepSeek API)', skip],
+    ])
+  })
 })
 
 describe('Python release workflows', () => {

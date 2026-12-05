@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-05-keyless-real-api-e2e-skip.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/testing/2026-12-05-keyless-real-api-e2e-skip.md
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing:
+  en: 5089223539091d3f
+  zh: 2caf8a260f924ea2
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing/problem:
+  en: 5865cb001c7eccb5
+  zh: 23d82fd7d2918a60
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing/decision:
+  en: 9b21b8a57eb3f01b
+  zh: 23ed1cd9678ffaf0
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing/decision/what-a-green-run-means:
+  en: 30047a1e31b4d04c
+  zh: e8c5ae31c6e44dfa
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing/alternatives-considered:
+  en: 0c54f865e6231a56
+  zh: 055dae2b21a28cb4
+/agent-note-keyless-real-api-e2e-runs-skip-instead-of-failing/consequences:
+  en: 19f1fc2595401d7a
+  zh: 05309582818e5e5b
