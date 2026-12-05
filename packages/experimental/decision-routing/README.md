@@ -164,6 +164,18 @@ pnpm run test:e2e packages/experimental/decision-routing/tests/aixdecision-conte
 
 The pilot compares the newest result against aiXdecision selection with the same two synthetic candidates and a one-result allowance. It reads the actual child model input and reports the selected path, added characters, and the live selection call's input tokens and elapsed time. The parent and child responses and executor choices are scripted. For real tasks, hold the task, starting workspace, models, and handoff allowance fixed, then compare verified outcomes, repeated reads, and total turn cost.
 
+##### Run a Headless agent task
+
+From a built source checkout, export `DEEPSEEK_API_KEY`, `AIXDECISION_ENDPOINT`, and `AIXDECISION_API_KEY`, then run the example from the repository root.
+
+```bash
+bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh
+```
+
+The example starts a Headless turn in a temporary workspace. The configured DeepSeek parent and child perform a read-only caller lookup, while aiXdecision handles executor selection and evidence selection. The script checks the two final caller locations and inspects the recorded child Session for the selected interface evidence. If the parent completes the task directly, the task can pass while the context check reports that delegation did not run. The printed run directory holds `answer.txt`, `home/execution.jsonl`, `home/delegation.jsonl`, and the Session logs.
+
+To submit a different task, run the built `apps/cli/lib/bin.js` from the target workspace with `--profile headless` and the absolute path to [the example patch](examples/aixdecision-headless/cordis.patch.yml).
+
 The legacy handoff, used when packages are disabled or fail and on explicit tool delegation, carries:
 
 - the original task and host constraints, the parent's latest completed reasoning, and its latest assistant text;

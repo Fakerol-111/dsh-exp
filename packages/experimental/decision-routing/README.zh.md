@@ -166,6 +166,18 @@ pnpm run test:e2e packages/experimental/decision-routing/tests/aixdecision-conte
 
 联测用同一对合成证据和单条交接额度对照「保留最新结果」与「aiXdecision 选材」。它核对子 Agent 实际收到的输入，报告入选路径、增加的字符数，以及真实选材调用的输入 token 和耗时。父子模型回应和执行者选择由脚本固定。做真实任务实验时，固定任务、初始工作区、模型和交接预算，再比较可独立验证的任务结果、重复读取和整轮成本。
 
+##### 运行一个 Headless Agent 任务
+
+在已构建的源码仓库中设置 `DEEPSEEK_API_KEY`、`AIXDECISION_ENDPOINT` 和 `AIXDECISION_API_KEY`，然后在仓库根目录运行示例。
+
+```bash
+bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh
+```
+
+示例在临时工作区启动一次 Headless 任务。DeepSeek 父子 Agent 查找接口调用方，aiXdecision 判断是否委派、向子 Agent 传哪些证据。脚本核对最终答案里的两个调用位置，并检查记录中的子 Agent 输入是否带上所选接口证据。父 Agent 直接完成时，任务可能通过，而分发选材这一项尚未触发。脚本打印的运行目录保存 `answer.txt`、`home/execution.jsonl`、`home/delegation.jsonl` 和会话日志。
+
+提交自己的任务时，从目标工作区运行已构建的 `apps/cli/lib/bin.js`，指定 `--profile headless`，并用 `--patch` 传入[示例配置](examples/aixdecision-headless/cordis.patch.yml)的绝对路径。
+
 关闭出包、出包失败和显式工具委派使用的旧交接携带：
 
 - 原始任务与宿主约束、父 Agent 最近一次已完成的推理，以及它最新的助手文本；

@@ -1,0 +1,58 @@
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-v4-pro
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions')
+    compression: none
+- insert:
+    - id: decision-routing
+      name: '../../lib/index.js'
+      config:
+        enabled: true
+        mode: apply
+        stages:
+          taskStart: false
+          agentLoop: false
+        decision:
+          provider: aixdecision
+          protocol: aixdecision
+          model: aiXdecision-261115
+          endpoint: !!js process.env.AIXDECISION_ENDPOINT
+          apiKeyEnv: AIXDECISION_API_KEY
+          timeoutMs: 12000
+        maxStateBytes: 8192
+        maxToolSummaryBytes: 1024
+        effortSelection: off
+        modelSwitch: off
+        execution:
+          mode: apply
+          trigger: pre_generation
+          maxDecisionsPerTask: 6
+          labels:
+            strong: Before the first tool result, let the parent collect evidence. Use the parent for final synthesis.
+            cheap: After a successful read of the interface or search for its callers, delegate a bounded read-only caller lookup.
+          auditPath: !!js dshHomePath('execution.jsonl')
+          package:
+            contextSelection:
+              enabled: true
+              maxCandidates: 8
+              minProbability: 0.7
+        delegation:
+          mode: apply
+          continuation: shared_workspace
+          provider: spawn
+          maxPerTask: 1
+          maxRequests: 6
+          maxTokens: 32000
+          timeoutMs: 90000
+          childTools:
+            allow: [read, grep, glob]
+          handoff:
+            maxTools: 1
+          auditPath: !!js dshHomePath('delegation.jsonl')
+          candidates:
+            - id: caller-scout
+              provider: deepseek-official
+              model: deepseek-flash
