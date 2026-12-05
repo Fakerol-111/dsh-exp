@@ -27,16 +27,18 @@ import type {
 } from './types.ts'
 
 /**
- * Native Alibaba Decision route; `provider`, `model`, and `endpoint` are required
+ * Native Decision route; `provider`, `model`, and `endpoint` are required
  * when routing is enabled. Schemastery materializes an omitted nested object as
  * `{}`, so they stay optional here and are validated where the route is resolved.
  */
 export interface DecisionRouteConfig {
   /** Service identity recorded in Decision telemetry. */
   readonly provider?: string
+  /** Wire protocol; defaults to System One. */
+  readonly protocol?: 'system_one' | 'aixdecision'
   /** Native model id submitted as the request `model`. */
   readonly model?: string
-  /** Complete `POST /compatible-mode/v1/systemone` URL. */
+  /** Complete HTTPS or HTTP URL of the selected Decision endpoint. */
   readonly endpoint?: string
   /** Environment variable holding the bearer credential; defaults to `DASHSCOPE_API_KEY`. */
   readonly apiKeyEnv?: string
@@ -152,6 +154,7 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   }),
   decision: z.object({
     provider: z.string(),
+    protocol: z.union(['system_one', 'aixdecision']),
     model: z.string(),
     endpoint: z.string(),
     apiKeyEnv: z.string(),
@@ -331,6 +334,7 @@ export interface ResolvedModelSwitchLimits {
 /** Native route after validation. */
 export interface ResolvedDecisionRoute {
   readonly provider: string
+  readonly protocol?: 'system_one' | 'aixdecision'
   readonly model: string
   readonly endpoint: string
   readonly apiKeyEnv: string
@@ -787,6 +791,7 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     agentLoop,
     decision: {
       provider: requiredString('decision.provider', decision.provider),
+      ...decision.protocol === undefined ? {} : { protocol: decision.protocol },
       model: requiredString('decision.model', decision.model),
       endpoint: endpointUrl(requiredString('decision.endpoint', decision.endpoint)),
       apiKeyEnv: decision.apiKeyEnv?.trim() || DEFAULT_API_KEY_ENV,

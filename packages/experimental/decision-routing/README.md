@@ -138,7 +138,31 @@ delegation:
     allow: [read, grep, glob, edit, write]
 ```
 
-The host retains up to `maxCandidates` distinct successful read, search, or test excerpts from the parent's current turn. It sends a bounded task excerpt, the subtask goal, entry paths, and candidate excerpts in one separate native Noul request under `maxStateBytes` and the configured Decision deadline. This request can contain source excerpts and test output. The child receives the original task and the highest-scored eligible results under `delegation.handoff.maxChars` and `maxTools`. An unavailable answer keeps the task-only handover. If the original task cannot fit, the host uses the short package. `delegation/start.contextSelection` records how many candidates were submitted, which result sequences and paths reached the child, the added size, and any fallback reason.
+The host retains up to `maxCandidates` distinct successful read, search, or test excerpts from the parent's current turn. It sends a bounded task excerpt, the subtask goal, entry paths, and candidate excerpts in one relevance batch under `maxStateBytes` and the configured Decision deadline. This request can contain source excerpts and test output. The child receives the original task and the highest-scored eligible results under `delegation.handoff.maxChars` and `maxTools`. An unavailable answer keeps the task-only handover. If the original task cannot fit, the host uses the short package. `delegation/start.contextSelection` records how many candidates were submitted, which result sequences and paths reached the child, the added size, and any fallback reason.
+
+#### aiXdecision handover pilot
+
+Set these route fields in the active execution-routing configuration. `AIXDECISION_ENDPOINT` is the complete gateway URL ending in `/v1/decisions`.
+
+```yaml
+decision:
+  provider: aixdecision
+  protocol: aixdecision
+  model: aiXdecision-261115
+  endpoint: !!js process.env.AIXDECISION_ENDPOINT
+  apiKeyEnv: AIXDECISION_API_KEY
+  timeoutMs: 10000
+```
+
+The gateway receives JSON text in `input` and an array of named Choice questions. For a relevance check, the host submits yes/no choices and uses the returned yes probability against `minProbability`.
+
+After building the Headless test prerequisites, set `AIXDECISION_ENDPOINT` and `AIXDECISION_API_KEY` in the environment. The pilot defaults to `aiXdecision-261115`. Use `AIXDECISION_MODEL` to select another deployment.
+
+```bash
+pnpm run test:e2e packages/experimental/decision-routing/tests/aixdecision-context.e2e.ts --retry 0 --reporter verbose --silent=false --disableConsoleIntercept
+```
+
+The pilot compares the newest result against aiXdecision selection with the same two synthetic candidates and a one-result allowance. It reads the actual child model input and reports the selected path, added characters, and the live selection call's input tokens and elapsed time. The parent and child responses and executor choices are scripted. For real tasks, hold the task, starting workspace, models, and handoff allowance fixed, then compare verified outcomes, repeated reads, and total turn cost.
 
 The legacy handoff, used when packages are disabled or fail and on explicit tool delegation, carries:
 
@@ -202,7 +226,7 @@ This is a soft constraint. The host neither verifies that the statement is true 
 
 ### Native request and answer mapping
 
-The plugin always submits the native `model`, `state`, and `questions` fields and never asks the model for plugin-defined JSON. `effort` is a Choice whose criteria are exactly the baseline model's declared `ReasoningEffortId` values plus `keep_current`; `route` is a Choice whose criteria are `current` plus each submitted candidate id. The optional `route_fit` question is a native Noul. When the evidence state is enabled, `intent` is a Choice over `clear` and `unclear` that classifies `progress.lastAssistantClaim`; it is an observation, not an action. A missing or malformed answer makes only that judgment unavailable; the other judgments can still map.
+System One sends `model`, `state`, and keyed `questions`. The [aiXdecision route](#aixdecision-handover-pilot) encodes the same checks for the text Decisions endpoint. `effort` is a Choice whose criteria are exactly the baseline model's declared `ReasoningEffortId` values plus `keep_current`. `route` is a Choice whose criteria are `current` plus each submitted candidate id. The optional `route_fit` is a binary check. When the evidence state is enabled, `intent` records the `clear` or `unclear` classification of `progress.lastAssistantClaim`. A missing or malformed answer makes only that judgment unavailable.
 
 | Native result | Effective result |
 |---|---|

@@ -30,10 +30,11 @@
           agentLoop: false
         decision:
           provider: alibaba
-          model: decision-model-preview
+          protocol: !!js "process.env.DECISION_ROUTING_PROTOCOL || 'system_one'"
+          model: !!js "process.env.DECISION_ROUTING_MODEL || 'decision-model-preview'"
           endpoint: !!js process.env.DECISION_ROUTING_ENDPOINT
           apiKeyEnv: DECISION_ROUTING_API_KEY
-          timeoutMs: 2000
+          timeoutMs: !!js "Number(process.env.DECISION_ROUTING_TIMEOUT_MS || 2000)"
         effortSelection: off
         modelSwitch: off
         maxStateBytes: 8192

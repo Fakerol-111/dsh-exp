@@ -140,7 +140,31 @@ delegation:
     allow: [read, grep, glob, edit, write]
 ```
 
-宿主最多保留 `maxCandidates` 条父 Agent 本轮成功读取、搜索或测试的去重摘录。任务摘录、子任务目标、入口路径和候选片段通过一次独立的原生 Noul 请求发送，受 `maxStateBytes` 和已配置的 Decision 超时约束。请求可以包含代码片段和测试输出。宿主给子 Agent 保留原始任务，并按相关性从高到低加入符合阈值的证据，整体受 `delegation.handoff.maxChars` 与 `maxTools` 限制。回答不可用时交接只携带原始任务。原始任务超出上限时使用短任务包。`delegation/start.contextSelection` 记录候选数、实际传递的结果序号和路径、交接大小以及回退原因。
+宿主最多保留 `maxCandidates` 条父 Agent 本轮成功读取、搜索或测试的去重摘录。任务摘录、子任务目标、入口路径和候选片段通过一次相关性判断发送，受 `maxStateBytes` 和已配置的 Decision 超时约束。请求可以包含代码片段和测试输出。宿主给子 Agent 保留原始任务，并按相关性从高到低加入符合阈值的证据，整体受 `delegation.handoff.maxChars` 与 `maxTools` 限制。回答不可用时交接只携带原始任务。原始任务超出上限时使用短任务包。`delegation/start.contextSelection` 记录候选数、实际传递的结果序号和路径、交接大小以及回退原因。
+
+#### aiXdecision 联测
+
+在已启用的执行路由配置中设置下列 Decision 字段。`AIXDECISION_ENDPOINT` 是以 `/v1/decisions` 结尾的完整网关地址。
+
+```yaml
+decision:
+  provider: aixdecision
+  protocol: aixdecision
+  model: aiXdecision-261115
+  endpoint: !!js process.env.AIXDECISION_ENDPOINT
+  apiKeyEnv: AIXDECISION_API_KEY
+  timeoutMs: 10000
+```
+
+网关的 `input` 接收 JSON 文本，`questions` 接收带名称的 Choice 数组。选材时，宿主提交 yes/no 两个选项，用返回的 yes 概率与 `minProbability` 比较。
+
+构建 Headless 测试依赖后，在环境中设置 `AIXDECISION_ENDPOINT` 和 `AIXDECISION_API_KEY`。联测默认使用 `aiXdecision-261115`，可用 `AIXDECISION_MODEL` 选择另一部署。
+
+```bash
+pnpm run test:e2e packages/experimental/decision-routing/tests/aixdecision-context.e2e.ts --retry 0 --reporter verbose --silent=false --disableConsoleIntercept
+```
+
+联测用同一对合成证据和单条交接额度对照「保留最新结果」与「aiXdecision 选材」。它核对子 Agent 实际收到的输入，报告入选路径、增加的字符数，以及真实选材调用的输入 token 和耗时。父子模型回应和执行者选择由脚本固定。做真实任务实验时，固定任务、初始工作区、模型和交接预算，再比较可独立验证的任务结果、重复读取和整轮成本。
 
 关闭出包、出包失败和显式工具委派使用的旧交接携带：
 
@@ -205,7 +229,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 
 ### 原生请求与回答映射
 
-插件始终提交原生 `model`、`state` 与 `questions` 字段，绝不要求模型输出插件自定义 JSON。`effort` Choice 的 criteria 恰好是基线模型声明的 `ReasoningEffortId` 加 `keep_current`；`route` Choice 的 criteria 是 `current` 加每个已提交候选 ID。可选的 `route_fit` 问题是原生 Noul。启用 evidence state 时，`intent` 是一个在 `clear` 与 `unclear` 之间分类 `progress.lastAssistantClaim` 的 Choice；它是观察结果，不是动作。回答缺失或格式错误只会让对应判断不可用；其它判断仍可映射。
+System One 请求提交 `model`、`state` 和按名称索引的 `questions`。[aiXdecision 路由](#aixdecision-联测)按文本 Decisions 协议编码同一组判断。`effort` 的候选是基线模型声明的 `ReasoningEffortId` 加 `keep_current`。`route` 的候选是 `current` 加每个已提交候选 ID。可选的 `route_fit` 是二元判断。启用 evidence state 时，`intent` 记录对 `progress.lastAssistantClaim` 的 `clear` 或 `unclear` 分类。回答缺失或格式错误只会让对应判断不可用。
 
 | 原生结果 | 生效结果 |
 |---|---|

@@ -1092,16 +1092,18 @@ export type Live<T> = T | Volatile<T | undefined>
 export type DecisionMode = 'off' | 'shadow' | 'apply'
 
 /**
- * Native Alibaba Decision route; `provider`, `model`, and `endpoint` are required
+ * Native Decision route; `provider`, `model`, and `endpoint` are required
  * when routing is enabled. Schemastery materializes an omitted nested object as
  * `{}`, so they stay optional here and are validated where the route is resolved.
  */
 export interface DecisionRouteConfig {
   /** Service identity recorded in Decision telemetry. */
   readonly provider?: string
+  /** Wire protocol; defaults to System One. */
+  readonly protocol?: 'system_one' | 'aixdecision'
   /** Native model id submitted as the request `model`. */
   readonly model?: string
-  /** Complete `POST /compatible-mode/v1/systemone` URL. */
+  /** Complete HTTPS or HTTP URL of the selected Decision endpoint. */
   readonly endpoint?: string
   /** Environment variable holding the bearer credential; defaults to `DASHSCOPE_API_KEY`. */
   readonly apiKeyEnv?: string

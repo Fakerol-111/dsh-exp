@@ -21,8 +21,11 @@
   en: 1d1a1d6bc57a4c83
   zh: b006fbcab09ef0b5
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff:
-  en: 1b8e5880064b4a29
-  zh: 3d3f11c0d7beffd4
+  en: 614b1c54d7f60a77
+  zh: 246a24b8b3a730f0
+/deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff/aixdecision-handover-pilot:
+  en: bd2a29810d4d40ce
+  zh: 0e2686fe259b6b07
 /deepseek-ai-dsh-decision-routing/use-this-package/budget-wrap-up:
   en: 66d7166985aa3f6f
   zh: 793df1d37d4c9439
@@ -36,8 +39,8 @@
   en: d222011a3d1083af
   zh: 3beeee450696f250
 /deepseek-ai-dsh-decision-routing/use-this-package/native-request-and-answer-mapping:
-  en: f6c4d9cea600a02b
-  zh: aee7890beee71043
+  en: 5a3637bc8e77cec1
+  zh: 38a9fabe73af74b8
 /deepseek-ai-dsh-decision-routing/use-this-package/agent-loop-integration:
   en: d6960fa9a8340f99
   zh: bd656d228e01b4db

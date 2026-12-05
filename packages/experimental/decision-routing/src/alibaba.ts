@@ -1,10 +1,8 @@
 /**
- * Native Alibaba Model Studio `decision-model-preview` client.
+ * Native client for System One and aiXdecision.
  *
- * The request and response fields follow the System One compatible protocol
- * (`POST /compatible-mode/v1/systemone`). The adapter never asks the model for
- * plugin-defined JSON and never fabricates usage: Alibaba reports only
- * `usage.input_tokens`, so every other bucket stays absent.
+ * The configured protocol encodes the request and normalizes the response.
+ * Routing telemetry retains a reported `usage.input_tokens` value.
  *
  * @module @deepseek-ai/dsh-decision-routing/alibaba
  */
@@ -12,6 +10,7 @@
 import { appendFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { encodeAixDecision, normalizeAixDecision } from './aixdecision.ts'
 import type { ResolvedDecisionRoute } from './config.ts'
 
 /** One native Choice question. Criterion keys are the only accepted answer values. */
@@ -195,7 +194,7 @@ export function boundedState(
 }
 
 /**
- * Native client for one configured Alibaba Decision route.
+ * Native client for one configured Decision route.
  */
 export class AlibabaDecisionClient {
   readonly #route: ResolvedDecisionRoute
@@ -239,8 +238,7 @@ export class AlibabaDecisionClient {
   }
 
   /**
-   * Append one bounded record of the exact call the Decision saw and answered.
-   * Recording never changes routing behavior.
+   * Record the logical request, normalized answers, and mapping facts.
    */
   #audit(
     request: NativeDecisionRequest,
@@ -254,6 +252,7 @@ export class AlibabaDecisionClient {
     try {
       appendFileSync(path, `${JSON.stringify({
         time: Date.now(),
+        ...this.#route.protocol === undefined ? {} : { protocol: this.#route.protocol },
         ...correlation === undefined ? {} : { decisionId: correlation.decisionId, stage: correlation.stage },
         stateHash: createHash('sha256').update(state).digest('hex'),
         stateBytes: utf8Length(state),
@@ -291,7 +290,8 @@ export class AlibabaDecisionClient {
     if (apiKey === undefined || apiKey.trim() === '') {
       return { kind: 'failure', reason: 'missing_credential' }
     }
-    const body = JSON.stringify(request)
+    const aixDecision = this.#route.protocol === 'aixdecision'
+    const body = JSON.stringify(aixDecision ? encodeAixDecision(request) : request)
     let response: Response
     try {
       response = await fetch(this.#route.endpoint, {
@@ -342,7 +342,7 @@ export class AlibabaDecisionClient {
     } catch {
       return { kind: 'failure', reason: 'malformed_response', status: response.status }
     }
-    const parsed = answerEnvelopeSchema.safeParse(value)
+    const parsed = answerEnvelopeSchema.safeParse(aixDecision ? normalizeAixDecision(value, request.questions) : value)
     if (!parsed.success) {
       return { kind: 'failure', reason: 'malformed_response', status: response.status }
     }
