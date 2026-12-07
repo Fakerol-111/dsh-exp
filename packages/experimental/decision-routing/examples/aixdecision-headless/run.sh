@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
-# Run a read-only caller lookup through the built Headless profile.
+# Capture or replay a read-only caller lookup through the built Headless profile.
 set -euo pipefail
 
-: "${DEEPSEEK_API_KEY:?Export the credential for the parent and child models}"
+: "${DEEPSEEK_API_KEY:?Export the credential for deepseek-flash}"
+: "${QWEN_TOKEN_PLAN_CN_API_KEY:?Export the credential for qwen3.6-flash}"
 : "${AIXDECISION_ENDPOINT:?Export the aiXdecision /v1/decisions URL}"
-: "${AIXDECISION_API_KEY:?Export the aiXdecision credential}"
+
+replay=''
+if [[ $# -ne 0 ]]; then
+  if [[ $# -ne 2 || "$1" != replay ]]; then
+    printf 'Usage: %s [replay /path/to/dispatch.json]\n' "$0" >&2
+    exit 64
+  fi
+  replay="$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
+fi
+if [[ -z "$replay" || "${DSH_CONTEXT_SELECTOR:-jev}" == jev ]]; then
+  : "${AIXDECISION_API_KEY:?Export the aiXdecision credential}"
+fi
+export DSH_CONTEXT_REPLAY_FROM="$replay"
 
 example_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_dir="$(cd -- "$example_dir/../../../../.." && pwd -P)"
@@ -13,9 +26,25 @@ if [[ ! -f "$repo_dir/apps/cli/lib/bin.js" || ! -f "$example_dir/../../lib/index
   exit 1
 fi
 
-run_dir="$(mktemp -d "${TMPDIR:-/tmp}/dsh-aixdecision-task.XXXXXX")"
+umask 077
+run_base="$repo_dir/.artifacts/decision-routing-eval"
+mkdir -p "$run_base"
+run_dir="$(mktemp -d "$run_base/context-task.XXXXXX")"
 workspace="$run_dir/workspace"
-mkdir -p "$workspace/src" "$workspace/notes" "$run_dir/home"
+mkdir -p "$run_dir/home"
+printf 'Run directory %s\n' "$run_dir"
+
+if [[ -n "$replay" ]]; then
+  cp -R -- "$(dirname -- "$replay")/workspace" "$workspace"
+  python3 - "$replay" > "$run_dir/task.txt" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+print(json.loads(Path(sys.argv[1]).read_text())['task'])
+PY
+else
+mkdir -p "$workspace/src" "$workspace/notes"
 
 cat > "$workspace/src/parse.ts" <<'TS'
 export function parseRecord(input: string): string {
@@ -43,8 +72,8 @@ cat > "$run_dir/task.txt" <<'TASK'
 保留 parseRecord 的现有签名，不修改任何文件。只列实际调用，不列定义或导入。
 最终每行输出一个 path:line。
 TASK
+fi
 
-printf 'Run directory %s\n' "$run_dir"
 (
   cd -- "$workspace"
   DSH_HOME="$run_dir/home" DSH_TELEMETRY_DISABLED=1 \
@@ -74,25 +103,12 @@ if not starts:
     print('Context selection not exercised. See home/execution.jsonl.')
     sys.exit(2 if actual == expected else 1)
 
-selections = [record['contextSelection'] for record in starts if 'contextSelection' in record]
-for selection in selections:
-    print('Context selection', json.dumps(selection, ensure_ascii=False))
-
-selected_paths = {path for selection in selections for item in selection.get('selected', []) for path in item['paths']}
-child_saw_interface = False
-for path in (root / 'home' / 'sessions').rglob('session*.jsonl'):
-    events = rows(path)
-    if not events or events[0].get('origin') != 'subagent':
-        continue
-    for event in events[1:]:
-        data = event.get('data', {})
-        if event.get('type') != 'user/message' or data.get('source', {}).get('kind') != 'agent-message':
-            continue
-        text = ''.join(block.get('text', '') for block in data.get('content', []))
-        if '保留 parseRecord 的现有签名' in text and 'export function parseRecord(input: string)' in text:
-            child_saw_interface = True
-
-verified_context = 'src/parse.ts' in selected_paths and 'notes/theme.txt' not in selected_paths and child_saw_interface
-print(f'Child context verified {verified_context}, selected paths {sorted(selected_paths)}')
+artifact = Path(starts[-1]['contextExperimentDir'])
+selection = json.loads((artifact / 'selection.json').read_text())
+delivery = json.loads((artifact / 'delivery.json').read_text())
+verified_context = delivery['handoffMatches']
+print(f'Dispatch snapshot {artifact / "dispatch.json"}')
+print(f'Child context verified {verified_context}, selected units {selection["selectedIds"]}')
+print(f'Child tools {delivery["toolCalls"]}, child tokens {delivery["tokens"]}, Jev selection input tokens {selection.get("decisionInputTokens", "unreported")}')
 sys.exit(0 if actual == expected and verified_context else 2 if actual == expected else 1)
 PY

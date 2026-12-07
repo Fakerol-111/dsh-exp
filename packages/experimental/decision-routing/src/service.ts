@@ -10,13 +10,18 @@ import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { selectTaskContext } from './task-context.ts'
-import { requestTaskPackage } from './task-package.ts'
+import { parseTaskPackage, requestTaskPackage } from './task-package.ts'
 import type { TaskPackagePrefix } from './task-package.ts'
+import { chunkContext } from './context-chunker.ts'
+import { scoreContext, type ContextDecision } from './context-selector.ts'
+import { buildChildContext } from './context-builder.ts'
+import { ContextExperimentRun, readContextDispatch, type CapturedExecutor, type ContextDispatchSnapshot } from './context-experiment.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, ModelSelection, StepAdmissionLease, StepAdmissionUpdate } from '@deepseek-ai/dsh-agent'
-import { type ContentBlock, type ReasoningEffortId, type ToolSchema } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError, type ContentBlock, type ReasoningEffortId, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { Session, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import type { DecisionDiagnostic, DecisionTelemetryRecord } from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-token-meter'
@@ -29,6 +34,7 @@ import {
   type NativeAuditMapping,
   type NativeChoiceQuestion,
   type NativeDecisionResult,
+  type NativeDecisionExchange,
   type NativeNoulQuestion,
   type NativeQuestion,
 } from './alibaba.ts'
@@ -260,6 +266,8 @@ export class DecisionRoutingService extends Service {
   private readonly executionBoundaries = new WeakMap<Session, ExecutionBoundary>()
   /** Bounded structured evidence read from Session events. */
   private readonly signals: SessionSignalTracker
+  private readonly contextReplay: ContextDispatchSnapshot | undefined
+  private readonly replayedSessions = new WeakSet<Session>()
   /** Private work-segment execution; absent when delegation is off. */
   private readonly delegation: DelegationController | undefined
 
@@ -275,9 +283,13 @@ export class DecisionRoutingService extends Service {
       ? undefined
       : new DelegationController(ctx, config.delegation)
     const contextSelection = config.execution?.contextSelection
+    const pipeline = config.execution?.contextPipeline
+    const replayFrom = pipeline?.experiment?.replayFrom
+    this.contextReplay = replayFrom === undefined ? undefined : readContextDispatch(replayFrom)
     this.signals = new SessionSignalTracker(contextSelection === undefined || config.delegation === undefined
       ? undefined
-      : { maxCandidates: contextSelection.maxCandidates, perToolChars: config.delegation.handoff.perToolChars })
+      : { maxCandidates: contextSelection.maxCandidates, perToolChars: config.delegation.handoff.perToolChars },
+    pipeline?.maxTrajectoryBytes)
     ctx.on('session/event', (session, event) => {
       this.signals.observe(session, event)
       if (event.type === 'model/selection') {
@@ -806,14 +818,27 @@ export class DecisionRoutingService extends Service {
       turn: input.turn,
       step: input.step,
     }
-    return this.decideBoundary(input, position, undefined, {
+    const resolved = {
       execution,
       route,
       client,
       maxStateBytes,
       summaryBytes,
       delegation: config.delegation,
-    }).catch((error: unknown) => {
+    }
+    if (this.contextReplay !== undefined) {
+      if (this.replayedSessions.has(session)) return { status: 'blocked', reason: 'context_replay_finished' }
+      this.replayedSessions.add(session)
+      const decisionId = `context-replay:${randomUUID()}`
+      const outcome = await this.delegateBoundary(input, undefined, resolved, {
+        ...position, replay: true, decisionId,
+      }, decisionId, this.contextReplay)
+      if (outcome.status !== 'cheap') {
+        throw new HarnessError(`Context replay could not dispatch: ${outcome.reason ?? outcome.status}`, 'CONTEXT_REPLAY_DISPATCH')
+      }
+      return outcome
+    }
+    return this.decideBoundary(input, position, undefined, resolved).catch((error: unknown) => {
       const reason = error instanceof Error ? error.name : 'host_error'
       this.executionAudit({ kind: 'execution/fallback', ...position, reason, action: 'parent' })
       return { status: 'fallback', reason }
@@ -1022,6 +1047,23 @@ export class DecisionRoutingService extends Service {
       this.executionAudit({ kind: 'execution/shadow', ...answered, label, action: 'parent' })
       return { status: 'shadow', decisionId, label }
     }
+    return await this.delegateBoundary(input, pending, resolved, answered, decisionId)
+  }
+
+  private async delegateBoundary(
+    input: BoundaryInput,
+    pending: PendingBatch | undefined,
+    { execution, route, client, maxStateBytes, delegation }: BoundaryContext,
+    answered: Readonly<Record<string, unknown>>,
+    decisionId: string,
+    replay?: ContextDispatchSnapshot,
+  ): Promise<DecisionExecutionOutcome> {
+    const label = CHEAP_LABEL
+    const session = input.agent.session
+    const signals = this.signals.of(session)
+    const recentReasoning = signals.lastReasoning === '' ? null : signals.lastReasoning
+    const settled = signals.batches.at(-1)
+    const recent = settled === undefined ? [] : settledToolMeta(settled.outcomes)
     const delegationController = this.delegation
     const option = delegationController?.availableFor(session)[0]
     if (delegationController === undefined || delegation === undefined || option === undefined) {
@@ -1030,7 +1072,36 @@ export class DecisionRoutingService extends Service {
       })
       return { status: 'fallback', reason: 'delegation_unavailable', decisionId, label }
     }
-    const task = currentTask(session, input.messages ?? [])
+    const pipeline = execution.contextPipeline
+    const baseTask = currentTask(session, input.messages ?? [])
+    const trace = pipeline === undefined ? undefined : this.signals.contextTrajectory(session)
+    const userMessages = replay?.userMessages ?? [
+      ...trace?.userMessages ?? [],
+      ...claimedConversation(input.messages ?? []).map(entry => entry.text),
+    ]
+    const task = replay?.task ?? (pipeline === undefined || userMessages.length === 0 ? baseTask : userMessages.join('\n\n'))
+    const cwd = resolve(session.header.cwd ?? process.cwd())
+    const changedFiles = [...replay?.changedFiles ?? signals.changedFiles]
+    if (pipeline !== undefined && (task.trim() === '' || task.length > delegation.handoff.maxChars)) {
+      this.executionAudit({ kind: 'execution/fallback', ...answered, label, reason: 'context_task_unavailable', action: 'parent' })
+      return { status: 'fallback', reason: 'context_task_unavailable', decisionId, label }
+    }
+    const executor: CapturedExecutor = {
+      provider: option.candidate.provider, model: option.candidate.model,
+      ...option.candidate.effort === undefined ? {} : { effort: option.candidate.effort },
+      allowedTools: [...delegation.childTools.allow].sort(),
+      runtime: delegation.provider, continuation: delegation.continuation,
+      maxRequests: delegation.budget.maxRequests, maxTokens: delegation.budget.maxTokens,
+      timeoutMs: delegation.timeoutMs,
+      plan: JSON.stringify({ budget: delegation.budget, wrapUp: delegation.wrapUp }),
+    }
+    const replayPackage = replay === undefined ? undefined : parseTaskPackage(JSON.stringify(replay.package), cwd, execution.package)
+    if (replay !== undefined && (baseTask.trim() !== task.trim() || !isDeepStrictEqual(executor, replay.executor)
+      || !isDeepStrictEqual(replayPackage, replay.package))) {
+      throw new HarnessError('Replay requires the captured task, task package, and executor settings', 'CONTEXT_REPLAY_MISMATCH')
+    }
+    const experiment = pipeline?.experiment === undefined ? undefined
+      : ContextExperimentRun.capture(cwd, pipeline.experiment, replay?.workspaceDigest)
     const packageForChild = delegation.continuation === 'shared_workspace'
       ? continuationPackage({ step: input.step })
       : pending === undefined
@@ -1039,7 +1110,7 @@ export class DecisionRoutingService extends Service {
           recentReasoning,
           lastAssistant: signals.lastAssistant,
           recent,
-          changedFiles: signals.changedFiles,
+          changedFiles,
           step: input.step,
         })
         : executionPackage({ recentReasoning, recent, batch: pending })
@@ -1049,15 +1120,25 @@ export class DecisionRoutingService extends Service {
         conversation: claimedConversation(input.messages ?? []),
       }
       : undefined
-    const taskPackage = pending === undefined
-      ? await requestTaskPackage(this.ctx, input.agent, execution.package,
-        resolve(session.header.cwd ?? process.cwd()), input.signal, input.requestPrefix)
-      : undefined
+    const taskPackage = replayPackage !== undefined
+      ? {
+        package: replayPackage,
+        audit: { source: 'replay' as const, goalChars: Array.from(replayPackage.goal).length, files: replayPackage.files, requestMs: 0 },
+      }
+      : pending === undefined
+        ? await requestTaskPackage(this.ctx, input.agent, execution.package,
+          cwd, input.signal, input.requestPrefix)
+        : undefined
     const selection = execution.contextSelection
     const pkg = taskPackage?.package
-    const taskContext = selection === undefined || pkg === undefined ? undefined : await selectTaskContext({
-      task, pkg, evidence: this.signals.taskEvidence(session), selection, limits: delegation.handoff, maxStateBytes,
-    }, async (request) => {
+    if (pipeline !== undefined && pkg === undefined) {
+      const reason = taskPackage?.audit.reason ?? 'context_package_unavailable'
+      experiment?.write('selection.json', { decisionId, failure: reason })
+      this.executionAudit({ kind: 'execution/fallback', ...answered, label, reason, action: 'parent' })
+      return { status: 'fallback', reason, decisionId, label }
+    }
+    let exchange: NativeDecisionExchange | undefined
+    const decideContext: ContextDecision = async (request) => {
       const contextDeadline = startDeadline(route.timeoutMs)
       try {
         return await client.decide(
@@ -1066,7 +1147,8 @@ export class DecisionRoutingService extends Service {
           input.signal,
           contextDeadline.signal,
           undefined,
-          { decisionId, stage: 'subagent_context' },
+          { decisionId, stage: 'subagent_context',
+            ...experiment === undefined ? {} : { capture: (value) => { exchange = value } } },
         )
       } catch (error: unknown) {
         if (input.signal.aborted) return { kind: 'failure', reason: 'cancelled' }
@@ -1074,7 +1156,51 @@ export class DecisionRoutingService extends Service {
       } finally {
         contextDeadline.dispose()
       }
-    })
+    }
+    let taskContext
+    if (pipeline !== undefined && trace !== undefined && pkg !== undefined) {
+      const trajectory = replay?.trajectory ?? trace.records
+      experiment?.write('dispatch.json', replay ?? {
+        version: 1, task, userMessages: userMessages.length === 0 ? [task] : userMessages,
+        cutSeq: trace.cutSeq, parentSessionId: String(session.id), turn: input.turn, step: input.step,
+        package: pkg, trajectory, omittedRecords: trace.omittedRecords, changedFiles,
+        workspaceDigest: experiment.workspaceDigest, executor,
+      } satisfies ContextDispatchSnapshot)
+      const chunked = chunkContext(trajectory, pipeline.chunker)
+      const scoring = await scoreContext({
+        task, package: pkg, allowedTools: executor.allowedTools, units: chunked.units, maxStateBytes,
+      }, pipeline.selector, decideContext)
+      const meter = this.ctx.get('tokenMeter')
+      if (meter === undefined && pipeline.builder.tokenizer === undefined) {
+        throw new HarnessError('Context evidence budgets require tokenMeter or configured tokenizer files', 'CONTEXT_TOKEN_METER_UNAVAILABLE')
+      }
+      const built = buildChildContext(task, scoring, pipeline.builder, (text) => {
+        if (meter === undefined) throw new Error('Context tokenizer was resolved before building')
+        return meter.estimateMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+      })
+      taskContext = built.context
+      experiment?.write('selection.json', {
+        decisionId, replay: replay !== undefined,
+        chunker: pipeline.chunker.strategy,
+        includeAssistant: pipeline.chunker.includeAssistant,
+        ...pipeline.chunker.strategy !== 'fixed_tokens' ? {} : { tokensPerUnit: pipeline.chunker.tokensPerUnit },
+        selector: pipeline.selector,
+        builder: {
+          maxEvidenceTokens: pipeline.builder.maxEvidenceTokens, maxUnits: pipeline.builder.maxUnits,
+          tokenizer: pipeline.builder.tokenizer?.fingerprint ?? 'dsh_estimate',
+        },
+        maxStateBytes, maxTrajectoryBytes: pipeline.maxTrajectoryBytes, units: chunked.units, omitted: chunked.omitted,
+        scores: scoring.scores, request: scoring.request, exchange, failure: scoring.failure, decisionInputTokens: scoring.inputTokens,
+        attempts: built.attempts, selectedIds: built.selectedIds, evidenceTokens: built.evidenceTokens, evidenceText: built.evidenceText,
+        parentPackageRequestMs: taskPackage?.audit.requestMs,
+        parentPackageUsage: taskPackage?.audit.usage,
+      })
+      experiment?.verifyWorkspace(cwd)
+    } else if (selection !== undefined && pkg !== undefined) {
+      taskContext = await selectTaskContext({
+        task, pkg, evidence: this.signals.taskEvidence(session), selection, limits: delegation.handoff, maxStateBytes,
+      }, decideContext)
+    }
     if (taskContext !== undefined && input.signal.aborted) {
       this.executionAudit({
         kind: 'execution/cancelled', ...answered, label, reason: 'cancelled', contextSelection: taskContext.audit,
@@ -1083,7 +1209,7 @@ export class DecisionRoutingService extends Service {
     }
     const outcome = await delegationController.spawn(
       input.agent, option, decisionId, input.turn, input.step, input.signal,
-      undefined, recentReasoning ?? '', signals.changedFiles, 'inline',
+      undefined, recentReasoning ?? '', changedFiles, 'inline',
       {
         request: packageForChild.request,
         scopePrefixes: packageForChild.scopePrefixes,
@@ -1094,6 +1220,7 @@ export class DecisionRoutingService extends Service {
           package: taskPackage.package, packageAudit: taskPackage.audit, restrictTools: execution.package.enabled,
         },
         ...taskContext === undefined ? {} : { taskContext },
+        ...experiment === undefined ? {} : { contextExperiment: experiment },
         ...seed === undefined || taskPackage?.package !== undefined ? {} : { seed },
       },
     )
@@ -1112,7 +1239,9 @@ export class DecisionRoutingService extends Service {
       ? ''
       : [...new Set(pending.calls.flatMap(call => call.paths))].join(', ')
     const handoff = pending === undefined
-      ? '宿主在下一次父模型生成之前接手了接下来的一段工作；这段工作没有由父模型生成。'
+      ? replay === undefined
+        ? '宿主在下一次父模型生成之前接手了接下来的一段工作；这段工作没有由父模型生成。'
+        : '宿主从实验快照重放了这段委派任务，以下是子 Agent 的结果。'
       : pending.calls.length === 1
         ? `宿主在派发前接手了这次工具调用（工具：${tools}；目标：${scope === '' ? '未声明路径' : scope}）。`
           + '该调用本身没有执行。'
@@ -1122,6 +1251,7 @@ export class DecisionRoutingService extends Service {
     this.executionAudit({
       kind: 'execution/cheap',
       packageSource: taskPackage?.audit.source ?? 'fallback',
+      ...experiment === undefined ? {} : { contextExperimentDir: experiment.directory },
       ...answered,
       label,
       action: 'delegated',

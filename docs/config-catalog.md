@@ -1232,6 +1232,8 @@ export interface DecisionExecutionConfig {
       /** Minimum Noul probability required to include one result. */
       readonly minProbability?: number
     }
+    /** Configurable construction and replay of child evidence. */
+    readonly contextPipeline?: ContextPipelineConfig
   }
   /**
    * Executor-label decisions one task run may spend. Required whenever the
@@ -1292,6 +1294,65 @@ export interface DecisionHandoffConfig {
   readonly maxConversation?: number
   /** Character budget for one parent conversation entry; defaults to 4000. */
   readonly perConversationChars?: number
+}
+
+/** Opt-in construction and experiments at the automatic dispatch point. */
+export interface ContextPipelineConfig {
+  /** Enable configurable construction before a packaged child starts. */
+  readonly enabled?: boolean
+  /** Retain this many bytes of complete source records before chunking. Defaults to 1 MiB. */
+  readonly maxTrajectoryBytes?: number
+  /** Choose how a source record becomes independently selectable units. */
+  readonly chunker?: {
+    /** Chunking strategy. Defaults to tool_call. */
+    readonly strategy?: 'message' | 'tool_call' | 'code_block' | 'fixed_tokens'
+    /** Include visible parent text. Defaults to true for message and false otherwise. */
+    readonly includeAssistant?: boolean
+    /** Require at most this many local tokenizer tokens per fixed_tokens unit. */
+    readonly tokensPerUnit?: number
+  }
+  /** Optional local tokenizer for the builder and required for fixed_tokens. */
+  readonly tokenizer?: {
+    /** Path to tokenizer.json. */
+    readonly path?: string
+    /** Path to tokenizer_config.json. */
+    readonly configPath?: string
+  }
+  /** Choose how admitted candidates are ranked for the builder. */
+  readonly selector?: {
+    /** Rank by Jev, use the newest candidates, or use only the fixed task package. Defaults to jev. */
+    readonly strategy?: 'jev' | 'recent' | 'none'
+    /** Admit at most this many units to the ranking. Defaults to 8. */
+    readonly maxCandidates?: number
+    /** Replace {unitId} with one candidate ID in every Jev question. */
+    readonly question?: string
+    /** Minimum yes probability for a ranked Jev unit. Defaults to 0.7. */
+    readonly minProbability?: number
+  }
+  /** Admit ranked evidence under a rendered-text budget. */
+  readonly builder?: {
+    /** Required allowance for the rendered evidence section, including labels and separators. */
+    readonly maxEvidenceTokens?: number
+    /** Most evidence units sent to the child. Defaults to 12. */
+    readonly maxUnits?: number
+  }
+  /** Save one bounded workspace and construction record per dispatch when configured. */
+  readonly experiment?: {
+    /** Private artifact directory outside the execution workspace. */
+    readonly directory?: string
+    /** Dispatch snapshot to replay with a matching workspace and executor. */
+    readonly replayFrom?: string
+    /** Limit regular file bytes copied in a dispatch snapshot. Defaults to 64 MiB. */
+    readonly maxWorkspaceBytes?: number
+    /** Limit filesystem entries in a dispatch snapshot. Defaults to 10000. */
+    readonly maxWorkspaceEntries?: number
+  }
+  /** Most parent-authored instructions accepted in a task package. Defaults to 4. */
+  readonly instructionsCount?: number
+  /** Most code points in each parent-authored instruction. Defaults to 180. */
+  readonly instructionChars?: number
+  /** Most code points in the parent-authored deliverable. Defaults to 240. */
+  readonly deliverableChars?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-decision-routing -->

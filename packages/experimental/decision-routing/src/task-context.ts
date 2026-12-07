@@ -16,6 +16,8 @@ export interface TaskContextSelectionLimits {
 /** Context handed to the child and the host facts needed to inspect that handoff. */
 export interface TaskContext {
   readonly text: string
+  /** Separate slots for the user's instructions and the experimental evidence section. */
+  readonly parts?: { readonly task: string; readonly evidence: string }
   readonly audit: {
     readonly candidates: number
     readonly selected: readonly { readonly seq: number; readonly tool: string; readonly paths: readonly string[] }[]

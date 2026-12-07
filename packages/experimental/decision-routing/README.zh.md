@@ -15,6 +15,7 @@ kind: "package-bundle"
 
 - [使用本包](#use-this-package)
 - [执行标签](#execution-labels)
+- [上下文构造与回放](#context-construction-and-replay)
 - [工作意图声明](#work-intent-declaration)
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
@@ -142,6 +143,18 @@ delegation:
 
 宿主最多保留 `maxCandidates` 条父 Agent 本轮成功读取、搜索或测试的去重摘录。任务摘录、子任务目标、入口路径和候选片段通过一次相关性判断发送，受 `maxStateBytes` 和已配置的 Decision 超时约束。请求可以包含代码片段和测试输出。宿主给子 Agent 保留原始任务，并按相关性从高到低加入符合阈值的证据，整体受 `delegation.handoff.maxChars` 与 `maxTools` 限制。回答不可用时交接只携带原始任务。原始任务超出上限时使用短任务包。`delegation/start.contextSelection` 记录候选数、实际传递的结果序号和路径、交接大小以及回退原因。
 
+<a id="context-construction-and-replay"></a>
+#### 上下文构造与回放
+
+在生成前执行的 apply 路由上启用 `execution.package.contextPipeline`，可以配置如何分块、排序和渲染父 Agent 的观察结果。父 Agent 返回目标、入口路径、指令和交付要求，交接始终带上这份任务包和已接受的用户文本。`contextPipeline` 和 `contextSelection` 选用其一。
+
+`tool_call` 将一次已结算的读取、搜索或测试结果作为一块，包括完成但失败的测试。`message` 默认也收录父 Agent 的可见消息，可以用 `chunker.includeAssistant` 单独控制。`code_block` 拆分能识别的读取正文和 Markdown 围栏，并保留周围的文本。`fixed_tokens` 需要 `chunker.tokensPerUnit` 和两份本地 Hugging Face 文件 `tokenizer.path`、`tokenizer.configPath`。无法在窗口内无损拆分的来源会记录为省略。
+
+`selector.strategy` 支持 `jev`、`recent` 和 `none`。前两种策略共用候选数量和 Decision 状态预算。Jev 按含 `{unitId}` 的 `selector.question` 对每块给出一个 yes 概率。宿主按排名在 `builder.maxEvidenceTokens` 和 `builder.maxUnits` 限制内装入整块，再按父会话顺序拼接。预算计入渲染后的来源标签和分隔符。有本地 tokenizer 时使用其计数，否则用 DSH 的文本消息估算。Decision 请求失败时使用基础任务包。
+
+将 `experiment.directory` 设在工作区之外，即可保存每次派发。`dispatch.json` 保存冻结的任务、轨迹、执行配置和工作区摘要，`workspace/` 保存工作区副本。`selection.json` 记录候选、评分请求及回答和装包决定。`handoff.txt` 保存传给子会话的提示词，`delivery.json` 保存子会话实收消息、工具调用和模型用量。工作区副本保留文件内容和内部相对链接，排除 Git 管理数据，并受大小限制。回放启动子 Agent 前会核对恢复后的工作区摘要。
+
+<a id="aixdecision-handover-pilot"></a>
 #### aiXdecision 联测
 
 在已启用的执行路由配置中设置下列 Decision 字段。`AIXDECISION_ENDPOINT` 是以 `/v1/decisions` 结尾的完整网关地址。
@@ -168,13 +181,19 @@ pnpm run test:e2e packages/experimental/decision-routing/tests/aixdecision-conte
 
 ##### 运行一个 Headless Agent 任务
 
-在已构建的源码仓库中设置 `DEEPSEEK_API_KEY`、`AIXDECISION_ENDPOINT` 和 `AIXDECISION_API_KEY`，然后在仓库根目录运行示例。
+在已构建的源码仓库中设置 `DEEPSEEK_API_KEY`、`QWEN_TOKEN_PLAN_CN_API_KEY`、`AIXDECISION_ENDPOINT` 和 `AIXDECISION_API_KEY`，然后在仓库根目录运行示例。
 
 ```bash
 bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh
 ```
 
-示例在临时工作区启动一次 Headless 任务。DeepSeek 父子 Agent 查找接口调用方，aiXdecision 判断是否委派、向子 Agent 传哪些证据。脚本核对最终答案里的两个调用位置，并检查记录中的子 Agent 输入是否带上所选接口证据。父 Agent 直接完成时，任务可能通过，而分发选材这一项尚未触发。脚本打印的运行目录保存 `answer.txt`、`home/execution.jsonl`、`home/delegation.jsonl` 和会话日志。
+示例用 DeepSeek 主 Agent 和 Qwen 子 Agent 只读查找函数调用。脚本核对最终调用位置及子会话实收消息，并打印 `.artifacts/decision-routing-eval` 下的派发快照和运行目录。DeepSeek 直接完成时，检查会报告本次没有委派。
+
+做基线对照时，将打印的 `dispatch.json` 传给同一脚本。回放在第一次生成前用记录的任务包和新的工作区副本派发子 Agent，父 Agent 收到结果后继续。
+
+```bash
+DSH_CONTEXT_SELECTOR=recent bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh replay /path/to/dispatch.json
+```
 
 提交自己的任务时，从目标工作区运行已构建的 `apps/cli/lib/bin.js`，指定 `--profile headless`，并用 `--patch` 传入[示例配置](examples/aixdecision-headless/cordis.patch.yml)的绝对路径。
 
@@ -241,7 +260,7 @@ Work intent: goal <specific problem>; scope <code areas, or "unknown">; expected
 
 ### 原生请求与回答映射
 
-System One 请求提交 `model`、`state` 和按名称索引的 `questions`。[aiXdecision 路由](#aixdecision-联测)按文本 Decisions 协议编码同一组判断。`effort` 的候选是基线模型声明的 `ReasoningEffortId` 加 `keep_current`。`route` 的候选是 `current` 加每个已提交候选 ID。可选的 `route_fit` 是二元判断。启用 evidence state 时，`intent` 记录对 `progress.lastAssistantClaim` 的 `clear` 或 `unclear` 分类。回答缺失或格式错误只会让对应判断不可用。
+System One 请求提交 `model`、`state` 和按名称索引的 `questions`。[aiXdecision 路由](#aixdecision-handover-pilot)按文本 Decisions 协议编码同一组判断。`effort` 的候选是基线模型声明的 `ReasoningEffortId` 加 `keep_current`。`route` 的候选是 `current` 加每个已提交候选 ID。可选的 `route_fit` 是二元判断。启用 evidence state 时，`intent` 记录对 `progress.lastAssistantClaim` 的 `clear` 或 `unclear` 分类。回答缺失或格式错误只会让对应判断不可用。
 
 | 原生结果 | 生效结果 |
 |---|---|

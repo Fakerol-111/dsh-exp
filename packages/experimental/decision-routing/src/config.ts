@@ -15,7 +15,11 @@ import { DEFAULT_EXECUTION_LABELS } from './execution.ts'
 import type { HandoffLimits } from './handoff.ts'
 import type { TaskContextSelectionLimits } from './task-context.ts'
 import type { TaskPackageLimits } from './task-package.ts'
+import { loadContextTokenizer, type ContextChunker } from './context-chunker.ts'
+import { DEFAULT_CONTEXT_QUESTION, type ContextSelector } from './context-selector.ts'
+import type { ContextBuilder } from './context-builder.ts'
 import type {
+  ContextPipelineConfig,
   DecisionCandidateConfig,
   DecisionContinuationMode,
   DecisionDelegationConfig,
@@ -233,6 +237,35 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
         maxCandidates: z.number().step(1).min(1),
         minProbability: z.number().min(0).max(1),
       }),
+      contextPipeline: z.object({
+        enabled: z.boolean(),
+        maxTrajectoryBytes: z.number().step(1).min(1),
+        chunker: z.object({
+          strategy: z.union(['message', 'tool_call', 'code_block', 'fixed_tokens']),
+          includeAssistant: z.boolean(),
+          tokensPerUnit: z.number().step(1).min(1),
+        }),
+        tokenizer: z.object({ path: z.string(), configPath: z.string() }),
+        selector: z.object({
+          strategy: z.union(['jev', 'recent', 'none']),
+          maxCandidates: z.number().step(1).min(1),
+          question: z.string(),
+          minProbability: z.number().min(0).max(1),
+        }),
+        builder: z.object({
+          maxEvidenceTokens: z.number().step(1).min(0),
+          maxUnits: z.number().step(1).min(1),
+        }),
+        experiment: z.object({
+          directory: z.string(),
+          replayFrom: z.string(),
+          maxWorkspaceBytes: z.number().step(1).min(1),
+          maxWorkspaceEntries: z.number().step(1).min(1),
+        }),
+        instructionsCount: z.number().step(1).min(1),
+        instructionChars: z.number().step(1).min(1),
+        deliverableChars: z.number().step(1).min(1),
+      }),
     }),
     maxDecisionsPerTask: z.number().step(1).min(1),
     cooldownSteps: z.number().step(1).min(0),
@@ -316,10 +349,29 @@ export interface ResolvedExecutionConfig {
   readonly trigger: 'pre_generation' | 'tool_batch'
   readonly package: TaskPackageLimits
   readonly contextSelection?: TaskContextSelectionLimits
+  readonly contextPipeline?: ResolvedContextPipeline
   readonly maxDecisionsPerTask: number
   readonly cooldownSteps: number
   readonly labels: ExecutionLabels
   readonly auditPath: string | undefined
+}
+
+/** Resolved policies shared by live dispatch and experiment replay. */
+export interface ResolvedContextPipeline {
+  readonly maxTrajectoryBytes: number
+  readonly chunker: ContextChunker
+  readonly selector: ContextSelector
+  readonly builder: ContextBuilder
+  readonly experiment?: ResolvedContextExperiment
+  readonly packageDetails: NonNullable<TaskPackageLimits['details']>
+}
+
+/** Limits and output path for an isolated experiment capture or replay. */
+export interface ResolvedContextExperiment {
+  readonly directory: string
+  readonly replayFrom?: string
+  readonly maxWorkspaceBytes: number
+  readonly maxWorkspaceEntries: number
 }
 
 /** Validated switch limits with defaults applied. */
@@ -364,6 +416,73 @@ function positiveInteger(name: string, value: number): number {
     throw new Error(`decision-routing: ${name} must be a positive integer`)
   }
   return value
+}
+
+function resolveContextPipeline(config: ContextPipelineConfig): ResolvedContextPipeline {
+  const prefix = 'execution.package.contextPipeline'
+  const strategy = config.chunker?.strategy ?? 'tool_call'
+  const includeAssistant = config.chunker?.includeAssistant ?? strategy === 'message'
+  const path = config.tokenizer?.path?.trim()
+  const configPath = config.tokenizer?.configPath?.trim()
+  if (Boolean(path) !== Boolean(configPath)) {
+    throw new Error(`decision-routing: ${prefix}.tokenizer needs both path and configPath`)
+  }
+  const tokenizer = path && configPath ? loadContextTokenizer(path, configPath) : undefined
+  let chunker: ContextChunker
+  if (strategy === 'fixed_tokens') {
+    if (tokenizer === undefined || config.chunker?.tokensPerUnit === undefined) {
+      throw new Error(`decision-routing: ${prefix} fixed_tokens needs tokenizer files and chunker.tokensPerUnit`)
+    }
+    chunker = {
+      strategy, includeAssistant, tokenizer,
+      tokensPerUnit: positiveInteger(`${prefix}.chunker.tokensPerUnit`, config.chunker.tokensPerUnit),
+    }
+  } else {
+    chunker = { strategy, includeAssistant }
+  }
+  const question = config.selector?.question?.trim() ?? DEFAULT_CONTEXT_QUESTION
+  const minProbability = config.selector?.minProbability ?? 0.7
+  const selectorStrategy = config.selector?.strategy ?? 'jev'
+  if (selectorStrategy === 'jev' && !question.includes('{unitId}')) {
+    throw new Error(`decision-routing: ${prefix}.selector.question must contain {unitId}`)
+  }
+  if (!Number.isFinite(minProbability) || minProbability < 0 || minProbability > 1) {
+    throw new Error(`decision-routing: ${prefix}.selector.minProbability must be in [0, 1]`)
+  }
+  const maxEvidenceTokens = config.builder?.maxEvidenceTokens
+  if (maxEvidenceTokens === undefined || !Number.isSafeInteger(maxEvidenceTokens) || maxEvidenceTokens < 0) {
+    throw new Error(`decision-routing: ${prefix}.builder.maxEvidenceTokens must be a non-negative integer`)
+  }
+  const directory = config.experiment?.directory?.trim()
+  const replayFrom = config.experiment?.replayFrom?.trim() || undefined
+  if (replayFrom !== undefined && !directory) {
+    throw new Error(`decision-routing: ${prefix}.experiment.replayFrom requires experiment.directory`)
+  }
+  return {
+    maxTrajectoryBytes: positiveInteger(`${prefix}.maxTrajectoryBytes`, config.maxTrajectoryBytes ?? 1_048_576),
+    chunker,
+    selector: {
+      strategy: selectorStrategy,
+      question, minProbability,
+      maxCandidates: positiveInteger(`${prefix}.selector.maxCandidates`, config.selector?.maxCandidates ?? 8),
+    },
+    builder: {
+      maxEvidenceTokens,
+      maxUnits: positiveInteger(`${prefix}.builder.maxUnits`, config.builder?.maxUnits ?? 12),
+      ...tokenizer === undefined ? {} : { tokenizer },
+    },
+    packageDetails: {
+      instructionsCount: positiveInteger(`${prefix}.instructionsCount`, config.instructionsCount ?? 4),
+      instructionChars: positiveInteger(`${prefix}.instructionChars`, config.instructionChars ?? 180),
+      deliverableChars: positiveInteger(`${prefix}.deliverableChars`, config.deliverableChars ?? 240),
+    },
+    ...directory ? { experiment: {
+      directory,
+      ...replayFrom === undefined ? {} : { replayFrom },
+      maxWorkspaceBytes: positiveInteger(`${prefix}.experiment.maxWorkspaceBytes`, config.experiment?.maxWorkspaceBytes ?? 67_108_864),
+      maxWorkspaceEntries: positiveInteger(`${prefix}.experiment.maxWorkspaceEntries`, config.experiment?.maxWorkspaceEntries ?? 10_000),
+    } } : {},
+  }
 }
 
 /** Apply documented defaults to the optional switch limits. */
@@ -635,6 +754,17 @@ function resolveExecution(
   const trigger = config?.trigger ?? 'pre_generation'
   const packageEnabled = config?.package?.enabled ?? true
   const contextSelection = config?.package?.contextSelection
+  const pipelineConfig = config?.package?.contextPipeline
+  let contextPipeline: ResolvedContextPipeline | undefined
+  if (pipelineConfig?.enabled === true) {
+    if (!packageEnabled || trigger !== 'pre_generation' || mode !== 'apply' || delegation.mode !== 'apply') {
+      throw new Error('decision-routing: contextPipeline requires an enabled pre_generation package and apply modes')
+    }
+    if (contextSelection?.enabled === true) {
+      throw new Error('decision-routing: choose contextPipeline or contextSelection')
+    }
+    contextPipeline = resolveContextPipeline(pipelineConfig)
+  }
   let contextLimits: TaskContextSelectionLimits | undefined
   if (contextSelection?.enabled === true) {
     if (!packageEnabled || trigger !== 'pre_generation') {
@@ -657,8 +787,10 @@ function resolveExecution(
       timeoutMs: positiveInteger('execution.package.timeoutMs', config?.package?.timeoutMs ?? 30_000),
       goalChars: positiveInteger('execution.package.goalChars', config?.package?.goalChars ?? 200),
       maxFiles: positiveInteger('execution.package.maxFiles', config?.package?.maxFiles ?? 8),
+      ...contextPipeline === undefined ? {} : { details: contextPipeline.packageDetails },
     },
     ...contextLimits === undefined ? {} : { contextSelection: contextLimits },
+    ...contextPipeline === undefined ? {} : { contextPipeline },
     maxDecisionsPerTask,
     cooldownSteps,
     labels,

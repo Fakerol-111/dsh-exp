@@ -15,6 +15,7 @@ import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { boundHandoffText } from './handoff.ts'
 import { toolOperation, toolPaths, workspaceRelative } from './tool-meta.ts'
+import type { TrajectoryRecord } from './context-chunker.ts'
 
 export { workspaceRelative } from './tool-meta.ts'
 
@@ -86,6 +87,7 @@ export interface TaskEvidence {
 
 /** A tool call's whitelisted facts, held until its result arrives. */
 interface PendingCall {
+  readonly seq: number
   readonly tool: string
   readonly paths: readonly string[]
   readonly operation?: string
@@ -97,6 +99,21 @@ interface PendingCall {
 /** Tool names whose call can change a file's content. */
 const MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
 const EVIDENCE_READ_TOOLS = new Set(['read', 'grep', 'glob'])
+
+/** Current-turn observations captured before the configured chunker runs. */
+export interface ContextTrajectory {
+  readonly cutSeq: number
+  readonly userMessages: readonly string[]
+  readonly records: readonly TrajectoryRecord[]
+  readonly omittedRecords: number
+}
+
+interface RecordedTrajectory {
+  readonly userMessages: string[]
+  readonly records: { readonly record: TrajectoryRecord; readonly bytes: number }[]
+  bytes: number
+  omittedRecords: number
+}
 
 /**
  * Whether one tool call can change file contents. The host-triggered execution
@@ -232,11 +249,16 @@ export class SessionSignalTracker {
   private readonly bySession = new WeakMap<Session, SessionSignals>()
   private readonly calls = new WeakMap<Session, Map<string, PendingCall>>()
   private readonly evidence = new WeakMap<Session, readonly TaskEvidence[]>()
+  private readonly trajectories = new WeakMap<Session, RecordedTrajectory>()
 
   /**
    * @param evidenceLimits - opt-in bounds for retained tool excerpts.
+   * @param trajectoryBytes - opt-in byte allowance for unchunked observations.
    */
-  constructor(private readonly evidenceLimits?: { readonly maxCandidates: number; readonly perToolChars: number }) {}
+  constructor(
+    private readonly evidenceLimits?: { readonly maxCandidates: number; readonly perToolChars: number },
+    private readonly trajectoryBytes?: number,
+  ) {}
 
   /**
    * Read the current facts for one Session.
@@ -260,6 +282,7 @@ export class SessionSignalTracker {
     this.bySession.delete(session)
     this.calls.delete(session)
     this.evidence.delete(session)
+    this.trajectories.delete(session)
   }
 
   /**
@@ -269,6 +292,21 @@ export class SessionSignalTracker {
    */
   taskEvidence(session: Session): readonly TaskEvidence[] {
     return this.evidence.get(session) ?? []
+  }
+
+  /**
+   * Freeze inputs at the current dispatch cut without rereading historical events.
+   * @param session - parent that produced the observations.
+   * @returns current-turn records and messages detached from future appends.
+   */
+  contextTrajectory(session: Session): ContextTrajectory {
+    const trace = this.trajectories.get(session)
+    return {
+      cutSeq: Number(session.seq) - 1,
+      userMessages: [...trace?.userMessages ?? []],
+      records: trace?.records.map(entry => entry.record) ?? [],
+      omittedRecords: trace?.omittedRecords ?? 0,
+    }
   }
 
   /**
@@ -300,12 +338,26 @@ export class SessionSignalTracker {
         signals.claimStep = 0
         this.calls.set(session, new Map())
         this.evidence.delete(session)
+        if (this.trajectoryBytes !== undefined && session.header.origin !== 'subagent') {
+          this.trajectories.set(session, { userMessages: [], records: [], bytes: 0, omittedRecords: 0 })
+        }
         return
+      case 'user/message': {
+        const trace = this.trajectories.get(session)
+        if (trace !== undefined && event.surfaceOp === 'append' && event.data.source.kind === 'user') {
+          const text = resultText(event.data.content)
+          if (text.trim() !== '') trace.userMessages.push(text)
+        }
+        return
+      }
       case 'step/start':
         signals.step = event.data.step
         return
       case 'assistant/message': {
         const text = extractTextContent(event.data.message.content)
+        if (event.surfaceOp === 'append' && event.data.interrupted !== true) {
+          this.recordTrajectory(session, { kind: 'assistant', seq: event.seq, text })
+        }
         if (text.trim() !== '') {
           signals.lastAssistant = text.slice(0, 480)
           signals.claimStep = signals.step
@@ -348,6 +400,7 @@ export class SessionSignalTracker {
       this.calls.set(session, calls)
     }
     calls.set(event.data.callId, {
+      seq: event.seq,
       tool: event.data.name,
       paths,
       ...operation === undefined ? {} : { operation },
@@ -379,6 +432,7 @@ export class SessionSignalTracker {
       ...tests === undefined ? {} : { tests },
     }
     if (pending !== undefined && outcome.ok) this.retainEvidence(session, event.seq, pending, text)
+    if (pending !== undefined) this.recordToolTrajectory(session, event, pending, text, outcome)
     const batch = signals.batches.find(entry => entry.step === event.data.step)
     if (batch === undefined) {
       signals.batches.push({ step: event.data.step, outcomes: [outcome] })
@@ -413,5 +467,45 @@ export class SessionSignalTracker {
     const previous = this.taskEvidence(session).filter(item =>
       item.tool !== call.tool || item.paths.join('\u0000') !== call.paths.join('\u0000') || item.excerpt !== excerpt)
     this.evidence.set(session, [{ seq, tool: call.tool, paths: call.paths, excerpt }, ...previous].slice(0, limits.maxCandidates))
+  }
+
+  private recordToolTrajectory(
+    session: Session, event: Extract<SessionEvent, { type: 'tool/result' }>, call: PendingCall, text: string, outcome: ToolOutcome,
+  ): void {
+    if (this.trajectoryBytes === undefined) return
+    const isTest = call.commandClass === 'test'
+    if (!EVIDENCE_READ_TOOLS.has(call.tool) && !isTest) return
+    const meta = event.data.meta
+    const shell = meta !== null && typeof meta === 'object' && !Array.isArray(meta) ? meta : undefined
+    const exitCode = shell?.['exitCode']
+    const failedTest = isTest && event.data.error === undefined
+      && (typeof exitCode === 'number' && exitCode !== 0 || (outcome.tests?.failed ?? 0) > 0
+        || /\[exit code: [1-9]\d*\]/u.test(text))
+    if (isTest && (shell?.['timedOut'] === true || shell?.['aborted'] === true
+      || shell?.['kind'] === 'background' || shell?.['kind'] === 'promoted')) return
+    if (!outcome.ok && !failedTest) return
+    this.recordTrajectory(session, {
+      kind: 'tool_result', seq: event.seq, callSeq: call.seq, tool: call.tool, paths: call.paths,
+      outcome: failedTest ? 'test_failed' : 'success', text: text.trim(),
+    })
+  }
+
+  private recordTrajectory(session: Session, record: TrajectoryRecord): void {
+    const trace = this.trajectories.get(session)
+    const limit = this.trajectoryBytes
+    if (trace === undefined || limit === undefined || record.text.trim() === '') return
+    const bytes = Buffer.byteLength(JSON.stringify(record), 'utf8') + 1
+    if (bytes > limit) {
+      trace.omittedRecords += 1
+      return
+    }
+    while (trace.bytes + bytes > limit) {
+      const oldest = trace.records.shift()
+      if (oldest === undefined) break
+      trace.bytes -= oldest.bytes
+      trace.omittedRecords += 1
+    }
+    trace.records.push({ record, bytes })
+    trace.bytes += bytes
   }
 }

@@ -128,6 +128,15 @@ export interface NativeAuditCorrelation {
   readonly decisionId: string
   /** Stage that submitted the call. */
   readonly stage: string
+  /** Opt-in capture of the business payloads without HTTP credential headers. */
+  readonly capture?: (exchange: NativeDecisionExchange) => void
+}
+
+/** Encoded request and original provider response body. */
+export interface NativeDecisionExchange {
+  readonly requestBody: string
+  readonly httpStatus?: number
+  readonly responseBody?: string
 }
 
 /**
@@ -225,7 +234,7 @@ export class AlibabaDecisionClient {
     interpret?: (result: NativeDecisionResult) => NativeAuditMapping | undefined,
     correlation?: NativeAuditCorrelation,
   ): Promise<NativeDecisionResult> {
-    const result = await this.#request(request, signal, external, deadline)
+    const result = await this.#request(request, signal, external, deadline, correlation?.capture)
     let mapped: NativeAuditMapping | undefined
     try {
       mapped = interpret?.(result)
@@ -285,6 +294,7 @@ export class AlibabaDecisionClient {
     signal: AbortSignal,
     external: AbortSignal,
     deadline: AbortSignal,
+    capture?: NativeAuditCorrelation['capture'],
   ): Promise<NativeDecisionResult> {
     const apiKey = process.env[this.#route.apiKeyEnv]
     if (apiKey === undefined || apiKey.trim() === '') {
@@ -292,6 +302,7 @@ export class AlibabaDecisionClient {
     }
     const aixDecision = this.#route.protocol === 'aixdecision'
     const body = JSON.stringify(aixDecision ? encodeAixDecision(request) : request)
+    capture?.({ requestBody: body })
     let response: Response
     try {
       response = await fetch(this.#route.endpoint, {
@@ -328,6 +339,7 @@ export class AlibabaDecisionClient {
         message: error instanceof Error ? error.message : String(error),
       }
     }
+    capture?.({ requestBody: body, httpStatus: response.status, responseBody: text.replaceAll(apiKey, '[redacted]') })
     if (!response.ok) {
       return {
         kind: 'failure',

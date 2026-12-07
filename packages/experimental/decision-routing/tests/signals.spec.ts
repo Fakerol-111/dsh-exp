@@ -30,6 +30,24 @@ function result(callId: string, text: string, error?: { name: string; code: stri
 }
 
 describe('SessionSignalTracker', () => {
+  it('captures completed failing tests and resets the observations for a new turn', () => {
+    const s = session()
+    const tracker = new SessionSignalTracker(undefined, 4096)
+    tracker.observe(s, event('turn/start', { turn: 1 }))
+    tracker.observe(s, call('shell', 'bash', { command: 'ls' }))
+    tracker.observe(s, result('shell', 'irrelevant listing'))
+    tracker.observe(s, call('test', 'bash', { command: 'pnpm test' }))
+    tracker.observe(s, result('test', 'FAIL batch.test.ts\n[exit code: 1]'))
+    const trajectory = tracker.contextTrajectory(s)
+    expect(trajectory.records).toEqual([{
+      kind: 'tool_result', seq: 0, callSeq: 0, tool: 'bash', paths: [],
+      outcome: 'test_failed', text: 'FAIL batch.test.ts\n[exit code: 1]',
+    }])
+    tracker.observe(s, event('turn/start', { turn: 2 }))
+    expect(tracker.contextTrajectory(s).records).toEqual([])
+    expect(trajectory.records).toHaveLength(1)
+  })
+
   it('records changed paths and test counts without retaining bodies', () => {
     const tracker = new SessionSignalTracker()
     const s = session()

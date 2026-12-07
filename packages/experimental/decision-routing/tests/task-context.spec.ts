@@ -6,7 +6,7 @@ const input: Parameters<typeof selectTaskContext>[0] = {
   task: '兼容旧调用方式',
   pkg: { goal: 'Find parser callers', files: ['src/parser.ts'] },
   evidence: [
-    { seq: 12, tool: 'read', paths: ['docs/theme.md'], excerpt: 'Color palette' },
+    { seq: 12, tool: 'read', paths: ['notes/theme.txt'], excerpt: 'Color palette' },
     { seq: 8, tool: 'read', paths: ['src/parser.ts'], excerpt: 'Retain the current parser signature' },
   ],
   selection: { maxCandidates: 2, minProbability: 0.7 },

@@ -15,7 +15,7 @@
   disabled: true
 - id: session-persistence-jsonl
   config:
-    root: './.sessions'
+    root: !!js "process.env.DECISION_ROUTING_SESSION_LOG_DIR || './.sessions'"
     compression: none
 - insert:
     - id: decision-routing-mock-llm
@@ -41,13 +41,24 @@
         maxToolSummaryBytes: 1024
         execution:
           mode: apply
-          maxDecisionsPerTask: !!js "process.env.DECISION_ROUTING_CONTEXT_TEST === '1' ? 2 : 1"
-          auditPath: './execution.jsonl'
+          maxDecisionsPerTask: !!js "process.env.DECISION_ROUTING_CONTEXT_TEST === '1' || process.env.DECISION_ROUTING_PIPELINE_TEST === '1' ? 2 : 1"
+          auditPath: !!js "process.env.DECISION_ROUTING_EXECUTION_LOG || './execution.jsonl'"
           package:
             contextSelection:
               enabled: !!js "process.env.DECISION_ROUTING_CONTEXT_TEST === '1'"
               maxCandidates: 2
               minProbability: 0.7
+            contextPipeline:
+              enabled: !!js "process.env.DECISION_ROUTING_PIPELINE_TEST === '1'"
+              selector:
+                strategy: !!js "process.env.DECISION_ROUTING_PIPELINE_SELECTOR || 'jev'"
+                question: "Is {unitId} helpful for the frozen task?"
+              builder:
+                maxEvidenceTokens: 200
+                maxUnits: 1
+              experiment:
+                directory: !!js process.env.DECISION_ROUTING_PIPELINE_ARTIFACTS
+                replayFrom: !!js process.env.DECISION_ROUTING_PIPELINE_REPLAY
         delegation:
           mode: apply
           continuation: shared_workspace
@@ -65,4 +76,4 @@
               provider: decision-routing-test
               model: candidate-model
               effort: high
-          auditPath: './delegation.jsonl'
+          auditPath: !!js "process.env.DECISION_ROUTING_DELEGATION_LOG || './delegation.jsonl'"

@@ -17,6 +17,7 @@ import type { ResolvedDelegationConfig, ResolvedSegmentBudget, ResolvedWrapUpCon
 import { boundHandoffText, buildHandoff, type ConversationEntry, type Handoff, type HandoffStats, type HandoffLimits, type PriorSegmentDelivery } from './handoff.ts'
 import { toolPaths } from './tool-meta.ts'
 import type { TaskContext } from './task-context.ts'
+import type { ContextExperimentRun } from './context-experiment.ts'
 import type { TaskPackage, TaskPackageAudit } from './task-package.ts'
 import type {
   DecisionCandidateConfig,
@@ -336,6 +337,8 @@ export interface ExplicitSegment {
   readonly packageAudit?: TaskPackageAudit
   /** Original task and selected evidence for a packaged executor. */
   readonly taskContext?: TaskContext
+  /** Opt-in capture of the assembled and delivered messages. */
+  readonly contextExperiment?: ContextExperimentRun
   /** Apply automatic executor tool limits, including package failures; false for the A/B control. */
   readonly restrictTools?: boolean
   /**
@@ -677,12 +680,25 @@ export class DelegationController {
     const started = performance.now()
     const runId = randomUUID()
     const brief = taskPackage !== undefined && plan !== undefined
-      ? buildTaskPackageBrief(taskPackage, cwd, changedFiles, plan, explicit?.taskContext?.text)
+      ? explicit?.taskContext?.parts === undefined
+        ? buildTaskPackageBrief(taskPackage, cwd, changedFiles, plan, explicit?.taskContext?.text)
+        : buildContextPipelineBrief(taskPackage, cwd, changedFiles, plan, explicit.taskContext.parts, this.config.childTools.allow)
       : explicit === undefined || plan === undefined || handoff === undefined
         ? buildBrief(intent, cwd, changedFiles)
         : shared
           ? buildContinuationBrief(explicit, cwd, changedFiles, handoff, plan)
           : buildPackageBrief(explicit, cwd, changedFiles, handoff, plan)
+    if (explicit?.contextExperiment !== undefined) {
+      try {
+        explicit.contextExperiment.writePrompt(brief)
+      } catch (error: unknown) {
+        this.audit({
+          kind: 'delegation/blocked', decisionId, turn, step, runId, reason: 'context_artifact_write_failed',
+          detail: messageOf(error), contextExperimentDir: explicit.contextExperiment.directory,
+        })
+        return this.blocked(option, 'context_artifact_write_failed')
+      }
+    }
     this.budgets.set(session, (this.budgets.get(session) ?? 0) + 1)
     let activation: Awaited<ReturnType<SubagentRuntimePort['startActivation']>>
     try {
@@ -712,6 +728,7 @@ export class DelegationController {
       ...explicit === undefined ? {} : { segmentOrigin: explicit.origin ?? 'tool' },
       ...explicit?.packageAudit === undefined ? {} : { package: explicit.packageAudit },
       ...explicit?.taskContext === undefined ? {} : { contextSelection: explicit.taskContext.audit },
+      ...explicit?.contextExperiment === undefined ? {} : { contextExperimentDir: explicit.contextExperiment.directory },
       ...plan === undefined ? {} : { plan },
       ...handoff === undefined ? {} : { context: handoff.stats },
     })
@@ -950,6 +967,29 @@ export class DelegationController {
           ...handoff === undefined ? {} : { handoff },
         })
       const message = settlementMessage(settlement)
+      if (explicit.contextExperiment !== undefined) {
+        const initial = childEvents.find(event => event.type === 'user/message' && String(event.data.source.kind) === 'agent-message')
+        const observed = initial?.type === 'user/message' ? initial.data.content : undefined
+        try {
+          explicit.contextExperiment.write('delivery.json', {
+            childSessionId, stop: settlement.stop, answer: settlement.delivery.answer, files: settlement.files,
+            handoff: observed, handoffMatches: observed !== undefined && extractTextContent(observed.slice(1)) === brief,
+            requestHeaders: childEvents.filter(event => event.type === 'request/header').map(event => event.data.header),
+            system: childEvents.filter(event => event.type === 'system/message').map(event => event.data.message),
+            runtimeMessages: childEvents.filter(event => event.type === 'user/message' && String(event.data.source.kind) === 'runtime-context'),
+            usage: childEvents.filter(event => event.type === 'assistant/message').map(event => ({
+              step: event.data.step, usage: event.data.usage,
+            })),
+            toolCalls: settlement.delivery.toolCalls, requests: settlement.requests,
+            tokens: settlement.tokens, unknownUsageRequests: settlement.unknownUsageRequests, durationMs: settlement.durationMs,
+          })
+        } catch (error: unknown) {
+          this.audit({
+            kind: 'delegation/context-artifact-write-failed', decisionId, runId, childSessionId,
+            contextExperimentDir: explicit.contextExperiment.directory, detail: messageOf(error),
+          })
+        }
+      }
       this.recordDelivery(session, step, settlement)
       this.audit({
         ...settlement,
@@ -1819,6 +1859,32 @@ export function buildTaskPackageBrief(
     '你不需要做完整任务，也不需要写正式报告。到自然停顿点或额度上限就停；宿主会保留工作区、你的工具结果和你留下的答复，交给父模型判断。',
     '',
     `额度：${String(plan.requests.total)} 次模型请求，约 ${String(plan.tokens.total)} tokens，${String(Math.round(plan.ms.total / 1000))} 秒。宿主到限即停。`,
+  ].join('\n')
+}
+
+function buildContextPipelineBrief(
+  pkg: TaskPackage, cwd: string, changedFiles: readonly string[], plan: SegmentPlan,
+  parts: NonNullable<TaskContext['parts']>, allowedTools: readonly string[],
+): string {
+  const instructions = pkg.instructions?.map((instruction, index) => `${index + 1}. ${instruction}`) ?? []
+  return [
+    '你接手父 Agent 交给你的一小步工作。',
+    '',
+    '原始用户任务与约束：',
+    parts.task,
+    '',
+    `短期目的：${pkg.goal}`,
+    ...instructions.length === 0 ? [] : ['父 Agent 指令：', ...instructions],
+    `值得先读的入口：${pkg.files.length === 0 ? '未指定，自行定位入口文件' : pkg.files.join(', ')}`,
+    `仓库路径：${cwd}`,
+    `已改动文件：${changedFiles.length === 0 ? '宿主未报告' : changedFiles.join(', ')}`,
+    '',
+    `允许的工具：${allowedTools.join(', ')}`,
+    '按用户约束完成本次子任务。若指令冲突，向父 Agent 报告。已观察证据作为参考。',
+    `额度：${plan.requests.total} 次模型请求，约 ${plan.tokens.total} tokens，${Math.round(plan.ms.total / 1000)} 秒。`,
+    '',
+    `交回结果：${pkg.deliverable ?? '报告该子任务的发现和相关证据。'}`,
+    ...parts.evidence === '' ? [] : ['', parts.evidence],
   ].join('\n')
 }
 

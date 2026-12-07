@@ -15,6 +15,7 @@ The plugin asks Alibaba `decision-model-preview` for a native System One decisio
 
 - [Use this package](#use-this-package)
 - [Execution labels](#execution-labels)
+- [Context construction and replay](#context-construction-and-replay)
 - [Work intent declaration](#work-intent-declaration)
 - [Understand the implementation](#understand-the-implementation)
 - [Further Exploration](#further-exploration)
@@ -140,6 +141,16 @@ delegation:
 
 The host retains up to `maxCandidates` distinct successful read, search, or test excerpts from the parent's current turn. It sends a bounded task excerpt, the subtask goal, entry paths, and candidate excerpts in one relevance batch under `maxStateBytes` and the configured Decision deadline. This request can contain source excerpts and test output. The child receives the original task and the highest-scored eligible results under `delegation.handoff.maxChars` and `maxTools`. An unavailable answer keeps the task-only handover. If the original task cannot fit, the host uses the short package. `delegation/start.contextSelection` records how many candidates were submitted, which result sequences and paths reached the child, the added size, and any fallback reason.
 
+#### Context construction and replay
+
+Enable `execution.package.contextPipeline` on a pre-generation apply route to choose how parent observations are split, ranked, and rendered. The parent returns a goal, entry paths, instructions, and a deliverable. The handover always carries that task package and the accepted user text. Select one of `contextPipeline` and `contextSelection`.
+
+`tool_call` keeps each settled read, search, or test result together, including completed failing tests. `message` also includes visible parent messages by default. `chunker.includeAssistant` controls those messages independently of chunking. `code_block` splits recognized read content and Markdown fences while retaining surrounding text. `fixed_tokens` takes `chunker.tokensPerUnit` and two local Hugging Face files, `tokenizer.path` and `tokenizer.configPath`. Sources that cannot be split losslessly within the window are recorded as omitted.
+
+`selector.strategy` accepts `jev`, `recent`, or `none`. The first two share the candidate and Decision-state limits. Jev uses one yes probability per unit with a configurable `selector.question` containing `{unitId}`. The builder admits whole units by ranking under `builder.maxEvidenceTokens` and `builder.maxUnits`, then restores their order in the parent trajectory. Budget measurement includes the rendered evidence labels and separators. The meter uses the configured tokenizer when present or the DSH estimate for a text message. A failed Decision request keeps the fixed task package.
+
+Set `experiment.directory` outside the workspace to capture the dispatch. Each directory contains `dispatch.json` with the frozen task, trajectory, executor settings, and workspace digest, plus a `workspace/` copy. `selection.json` holds the candidate units, scoring request and response, and budget decisions. `handoff.txt` records the actual prompt supplied to spawn, and `delivery.json` records the resulting child message, tool calls, and provider usage. Workspace capture excludes Git administrative entries and preserves local file contents and internal relative links. Capture limits bound its size. Replay verifies a restored workspace against the digest before starting the child.
+
 #### aiXdecision handover pilot
 
 Set these route fields in the active execution-routing configuration. `AIXDECISION_ENDPOINT` is the complete gateway URL ending in `/v1/decisions`.
@@ -166,13 +177,19 @@ The pilot compares the newest result against aiXdecision selection with the same
 
 ##### Run a Headless agent task
 
-From a built source checkout, export `DEEPSEEK_API_KEY`, `AIXDECISION_ENDPOINT`, and `AIXDECISION_API_KEY`, then run the example from the repository root.
+From a built source checkout, export `DEEPSEEK_API_KEY`, `QWEN_TOKEN_PLAN_CN_API_KEY`, `AIXDECISION_ENDPOINT`, and `AIXDECISION_API_KEY`, then run the example from the repository root.
 
 ```bash
 bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh
 ```
 
-The example starts a Headless turn in a temporary workspace. The configured DeepSeek parent and child perform a read-only caller lookup, while aiXdecision handles executor selection and evidence selection. The script checks the two final caller locations and inspects the recorded child Session for the selected interface evidence. If the parent completes the task directly, the task can pass while the context check reports that delegation did not run. The printed run directory holds `answer.txt`, `home/execution.jsonl`, `home/delegation.jsonl`, and the Session logs.
+The example starts a read-only caller lookup with DeepSeek as parent and Qwen as child. The script checks the final caller locations and verifies the dispatched message against the recorded child message. It prints the dispatch snapshot and run directory under `.artifacts/decision-routing-eval`. If DeepSeek completes directly, the check reports that delegation did not run.
+
+To compare a baseline, pass the printed `dispatch.json` to the same script. The replay uses the recorded task package and a fresh workspace copy at the first generation boundary. The parent resumes with the child's result after the replay.
+
+```bash
+DSH_CONTEXT_SELECTOR=recent bash packages/experimental/decision-routing/examples/aixdecision-headless/run.sh replay /path/to/dispatch.json
+```
 
 To submit a different task, run the built `apps/cli/lib/bin.js` from the target workspace with `--profile headless` and the absolute path to [the example patch](examples/aixdecision-headless/cordis.patch.yml).
 

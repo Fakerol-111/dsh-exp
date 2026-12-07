@@ -12,8 +12,8 @@
   en: ff9226eb5b02de64
   zh: b2f5fb085dd6729f
 /deepseek-ai-dsh-decision-routing/table-of-contents:
-  en: e02b04c835220c24
-  zh: 31daae955a1308fb
+  en: 9afcdf9efc0cb8fe
+  zh: c6869771b0200612
 /deepseek-ai-dsh-decision-routing/use-this-package:
   en: 4747fcc45a225626
   zh: dc1eb6da0afc0fdb
@@ -22,13 +22,16 @@
   zh: b006fbcab09ef0b5
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff:
   en: 614b1c54d7f60a77
-  zh: 246a24b8b3a730f0
+  zh: f7a2bab519ad49c4
+/deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff/context-construction-and-replay:
+  en: 460752d92a1c76aa
+  zh: 8e4d1ad85437f27d
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff/aixdecision-handover-pilot:
   en: cb42a29f4d148675
   zh: a826f1cdf48875ad
 /deepseek-ai-dsh-decision-routing/use-this-package/execution-context-handoff/aixdecision-handover-pilot/run-a-headless-agent-task:
-  en: e9b939344ca0541c
-  zh: aa6099359013937d
+  en: cae2a900e0ccb4ea
+  zh: 346558161c7a6538
 /deepseek-ai-dsh-decision-routing/use-this-package/budget-wrap-up:
   en: 66d7166985aa3f6f
   zh: 793df1d37d4c9439
@@ -43,7 +46,7 @@
   zh: 3beeee450696f250
 /deepseek-ai-dsh-decision-routing/use-this-package/native-request-and-answer-mapping:
   en: 5a3637bc8e77cec1
-  zh: 38a9fabe73af74b8
+  zh: 38b0015cb9c80690
 /deepseek-ai-dsh-decision-routing/use-this-package/agent-loop-integration:
   en: d6960fa9a8340f99
   zh: bd656d228e01b4db

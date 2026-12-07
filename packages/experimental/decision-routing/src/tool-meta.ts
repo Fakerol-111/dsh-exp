@@ -10,7 +10,7 @@
  * @module @deepseek-ai/dsh-decision-routing/tool-meta
  */
 
-import { isAbsolute, relative } from 'node:path'
+import { isAbsolute, relative, win32 } from 'node:path'
 
 /** Argument keys a tool uses to name one target path. */
 const SINGLE_PATH_KEYS = ['path', 'file_path', 'filePath'] as const
@@ -48,9 +48,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * @returns the bounded POSIX path used in Decision input and scope checks.
  */
 export function workspaceRelative(cwd: string | undefined, path: string): string {
-  const normalized = (cwd === undefined || cwd === '' || !isAbsolute(path) ? path : relative(cwd, path))
-    .replaceAll('\\', '/')
-  return (normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, MAX_TOOL_PATH_CHARS)
+  let target = path
+  if (cwd !== undefined && cwd !== '') {
+    if (win32.isAbsolute(cwd) && win32.isAbsolute(path) && !cwd.startsWith('/')) {
+      target = win32.relative(cwd, path)
+    } else if (isAbsolute(path) && isAbsolute(cwd)) {
+      target = relative(cwd, path)
+    }
+  }
+  const normalized = target.replaceAll('\\', '/')
+  return (normalized === '..' || normalized.startsWith('../') ? path.replaceAll('\\', '/') : normalized).slice(0, MAX_TOOL_PATH_CHARS)
 }
 
 /**

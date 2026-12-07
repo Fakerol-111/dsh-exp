@@ -183,7 +183,13 @@ class RecordingAdapter extends LlmAdapter {
         : {},
     })}\n`)
     if (env('DECISION_ROUTING_PACKAGE_TEST') === '1' && options.purpose === 'decision-task-package') {
-      const text = JSON.stringify({ goal: 'Fix the probe parser.', files: ['probe.txt'] })
+      const text = JSON.stringify({
+        goal: 'Fix the probe parser.', files: ['probe.txt'],
+        ...env('DECISION_ROUTING_PIPELINE_TEST') !== '1' ? {} : {
+          instructions: ['Inspect the parser contract with read access.'],
+          deliverable: 'Report the parser constraint.',
+        },
+      })
       yield { type: 'reasoning-delta', index: 0, text: 'Choose a small outcome.' }
       yield { type: 'text-delta', index: 1, text }
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -212,7 +218,8 @@ class RecordingAdapter extends LlmAdapter {
     }
     if (toolCall && this.#toolCallsRemaining > 0) {
       this.#toolCallsRemaining -= 1
-      const files = env('DECISION_ROUTING_CONTEXT_TEST') === '1' ? ['probe.txt', 'unrelated.txt'] : ['probe.txt']
+      const context = env('DECISION_ROUTING_CONTEXT_TEST') === '1' || env('DECISION_ROUTING_PIPELINE_TEST') === '1'
+      const files = context ? ['probe.txt', 'unrelated.txt'] : ['probe.txt']
       for (const [index, file] of files.entries()) {
         const callId = brandString<ToolCallId>(index === 0 ? 'decision-routing-probe' : 'decision-routing-unrelated')
         const args = JSON.stringify({ file_path: file })

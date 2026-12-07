@@ -1,7 +1,18 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      qwen-token-plan-cn:
+        apiKeyEnv: QWEN_TOKEN_PLAN_CN_API_KEY
+        api: openai-completions
+        baseURL: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+        compat:
+          supportsDeveloperRole: false
+        models:
+          - id: qwen3.6-flash
 - id: agent-default-model
   config:
     provider: deepseek-official
-    model: deepseek-v4-pro
+    model: deepseek-flash
 - id: session-persistence-jsonl
   config:
     root: !!js dshHomePath('sessions')
@@ -35,10 +46,24 @@
             cheap: After a successful read of the interface or search for its callers, delegate a bounded read-only caller lookup.
           auditPath: !!js dshHomePath('execution.jsonl')
           package:
-            contextSelection:
+            contextPipeline:
               enabled: true
-              maxCandidates: 8
-              minProbability: 0.7
+              chunker:
+                strategy: !!js "process.env.DSH_CONTEXT_CHUNKER || 'tool_call'"
+                tokensPerUnit: !!js "Number(process.env.DSH_CONTEXT_TOKENS_PER_UNIT || 192)"
+              tokenizer:
+                path: !!js process.env.DSH_CONTEXT_TOKENIZER
+                configPath: !!js process.env.DSH_CONTEXT_TOKENIZER_CONFIG
+              selector:
+                strategy: !!js "process.env.DSH_CONTEXT_SELECTOR || 'jev'"
+                maxCandidates: 8
+                minProbability: 0.7
+              builder:
+                maxEvidenceTokens: !!js "Number(process.env.DSH_CONTEXT_EVIDENCE_TOKENS || 220)"
+                maxUnits: 2
+              experiment:
+                directory: !!js dshHomePath('context-experiments')
+                replayFrom: !!js process.env.DSH_CONTEXT_REPLAY_FROM
         delegation:
           mode: apply
           continuation: shared_workspace
@@ -49,10 +74,8 @@
           timeoutMs: 90000
           childTools:
             allow: [read, grep, glob]
-          handoff:
-            maxTools: 1
           auditPath: !!js dshHomePath('delegation.jsonl')
           candidates:
             - id: caller-scout
-              provider: deepseek-official
-              model: deepseek-flash
+              provider: qwen-token-plan-cn
+              model: qwen3.6-flash

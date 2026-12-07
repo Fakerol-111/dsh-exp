@@ -417,7 +417,7 @@ describe('parent task packages', () => {
       'Parent conversation', 'Parent tool results', 'Execution context']) expect(brief).not.toContain(text)
     expect(brief.length).toBeLessThan(900)
     expect(brief.length).toBeLessThan(readFileSync(new URL('./fixtures/legacy-continuation-brief.txt', import.meta.url), 'utf8').length / 2)
-    await expect(brief.replaceAll(h.workspace, '<cwd>')).toMatchFileSnapshot('./fixtures/task-package-brief.txt')
+    await expect(`${brief.replaceAll(h.workspace, '<cwd>')}\n`).toMatchFileSnapshot('./fixtures/task-package-brief.txt')
     expect(h.activationSpecs[0]).toMatchObject({
       toolFilter: { allow: ['read', 'grep', 'glob', 'edit', 'write', 'pwsh'] },
     })
