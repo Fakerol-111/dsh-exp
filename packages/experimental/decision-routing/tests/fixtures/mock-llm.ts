@@ -216,6 +216,24 @@ class RecordingAdapter extends LlmAdapter {
       }
       return
     }
+    const clarification = env('DECISION_ROUTING_CLARIFICATION_TEST') === '1'
+    if (clarification && this.#calls === 1) {
+      const name = 'resolve_requirement_option'
+      const callId = brandString<ToolCallId>('requirements-option')
+      const args = JSON.stringify({
+        question: 'Which format should the report use?',
+        observations: 'The consumer runs jq.',
+        options: [
+          { label: 'Markdown', description: 'Use a human-readable Markdown table.' },
+          { label: 'JSON', description: 'Emit a JSON array.' },
+        ],
+      })
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id: callId, name, argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name, arguments: args } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
     if (toolCall && this.#toolCallsRemaining > 0) {
       this.#toolCallsRemaining -= 1
       const context = env('DECISION_ROUTING_CONTEXT_TEST') === '1' || env('DECISION_ROUTING_PIPELINE_TEST') === '1'
@@ -235,7 +253,10 @@ class RecordingAdapter extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
     }
-    const text = 'fixture answer'
+    const text = clarification
+      ? options.messages.findLast(message => message.role === 'tool')?.content
+        .flatMap(block => block.type === 'text' ? [block.text] : []).join('') ?? 'missing clarification result'
+      : 'fixture answer'
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text }
     yield { type: 'block-end', index: 0, block: { type: 'text', text } }

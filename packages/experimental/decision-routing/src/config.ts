@@ -111,6 +111,13 @@ export interface DecisionRoutingConfig {
   readonly delegation?: DecisionDelegationConfig
   /** Host-triggered execution-label routing; independent of the task-start and loop stages. */
   readonly execution?: DecisionExecutionConfig
+  /** Let the parent ask Jev to resolve one bounded requirements choice. */
+  readonly clarification?: {
+    /** Expose the requirements-choice tool. */
+    readonly enabled?: boolean
+    /** Minimum probability on a valid option for automatic selection. Defaults to 0.85. */
+    readonly minProbability?: number
+  }
 }
 
 /**
@@ -186,6 +193,10 @@ export const Config: z<DecisionRoutingConfig, DecisionRoutingRuntimeConfig> = z.
   maxToolSummaryBytes: z.number().step(1).min(1),
   evidence: z.boolean().volatile(),
   requireToolBatch: z.boolean().volatile(),
+  clarification: z.object({
+    enabled: z.boolean(),
+    minProbability: z.number().min(0).max(1),
+  }),
   delegation: z.object({
     mode: modeSchema,
     continuation: z.union(['legacy', 'shared_workspace']),
@@ -299,6 +310,8 @@ export interface ResolvedDecisionConfig {
   readonly delegation: ResolvedDelegationConfig | undefined
   /** Resolved host-triggered execution routing; absent when its mode is `off`. */
   readonly execution: ResolvedExecutionConfig | undefined
+  /** Automatic requirements choice policy, when opted in. */
+  readonly clarification?: { readonly minProbability: number }
 }
 
 /** Validated delegation policy. */
@@ -848,6 +861,14 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
 
   const active = enabled && mode !== 'off'
+  const minClarificationProbability = config.clarification?.minProbability ?? 0.85
+  if (config.clarification?.enabled === true
+    && (!Number.isFinite(minClarificationProbability) || minClarificationProbability < 0 || minClarificationProbability > 1)) {
+    throw new Error('decision-routing: clarification.minProbability must be in [0, 1]')
+  }
+  const clarification = config.clarification?.enabled === true
+    ? { clarification: { minProbability: minClarificationProbability } }
+    : {}
   const taskStart = config.stages?.taskStart ?? true
   const effortSelection = config.effortSelection ?? 'shadow'
   const modelSwitch = config.modelSwitch ?? 'shadow'
@@ -872,6 +893,7 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
     if (active) throw new Error('decision-routing: decision is required when routing is enabled')
     return {
       ...liveSwitches,
+      ...clarification,
       taskStart,
       agentLoop,
       decision: undefined,
@@ -919,6 +941,7 @@ export function resolveConfig(config: DecisionRoutingRuntimeConfig): ResolvedDec
   }
   return {
     ...liveSwitches,
+    ...clarification,
     taskStart,
     agentLoop,
     decision: {

@@ -14,6 +14,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { registerAutoExecution } from './auto.ts'
+import { registerClarificationTool } from './clarification.ts'
 import { agentLoopEnabled, executionEnabled, Config as ConfigSchema, resolveConfig, type DecisionRoutingRuntimeConfig } from './config.ts'
 import { createStepAdmissionHook, createStepFallbackHook, createStepModelHook } from './hook.ts'
 import { registerPreStepExecution } from './pre-step.ts'
@@ -50,6 +51,7 @@ declare module '@deepseek-ai/cordis' {
 export function apply(ctx: Context, config: Config): void {
   const resolved = resolveConfig(config)
   const service = new DecisionRoutingService(ctx, resolved)
+  if (resolved.clarification !== undefined) registerClarificationTool(ctx, resolved)
   ctx.on('agent/resolve-step-model', createStepModelHook(service))
   ctx.on('agent/step-model-admission', createStepAdmissionHook(service))
   ctx.on('agent/step-model-fallback', createStepFallbackHook(service))

@@ -16,6 +16,7 @@ kind: "package-bundle"
 - [使用本包](#use-this-package)
 - [执行标签](#execution-labels)
 - [上下文构造与回放](#context-construction-and-replay)
+- [需求澄清](#requirements-clarification)
 - [工作意图声明](#work-intent-declaration)
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
@@ -207,6 +208,18 @@ DSH_CONTEXT_SELECTOR=recent bash packages/experimental/decision-routing/examples
 选取是确定性的，并受 `handoff.maxChars` 约束：完全相同的 (tool, target, text) 结果只保留最新一次出现，同一个目标最多贡献两次读取，最多携带 `maxTools` 条结果，任何超过 `perToolChars` 的正文都会在首尾截短，并用一条标明原始大小与展示大小的标记说明，头部还会说明省略了多少条结果。更早的回答受 `perAnswerChars` 约束，只携带最新两条。每个条目都保留工具名与目标，因此某个值绝不会被呈现为父 Agent 自己的消息，也不会被呈现为宿主推断出的结论。完整文本及其统计写入工作段产物中的 `context.md` 与 `context.json`，结算则报告交付的大小、条目数量，以及是否有内容被截断。
 
 因此，一个只读的早期工作段会把交付的回答贡献给下一个工作段，父 Agent 自己的读取、搜索与命令输出以内容形式携带，而不是作为一串文件名。交接不会从其它 provider 的 replay state、签名或原生响应结构中复制任何内容：它是用 Session 自身记录构造的纯文本。
+
+<a id="requirements-clarification"></a>
+### 需求澄清
+
+在 apply 模式下启用 `clarification.enabled`，主 Agent 就可以调用 `resolve_requirement_option`。它提交一个问题、两到四个不同选项和已有观察。DSH 把这些内容连同已接受的用户任务发送给 Decision 端点。Jev 可以选中已有选项，或者交回用户决定。DSH 只接受概率唯一最高且达到 `clarification.minProbability` 的选项，默认阈值是 `0.85`。依据不足、Jev 弃权或请求失败时返回 `ask_user`，主 Agent 可以继续使用 `ask_user_question`。权限与计划审批走原有的人工确认入口。
+
+[Headless 需求澄清配置](examples/aixdecision-clarification/cordis.patch.yml)使用 DeepSeek 和 aiXdecision。在已构建的仓库中设置 `DEEPSEEK_API_KEY`、`AIXDECISION_API_KEY` 和 `AIXDECISION_ENDPOINT`。配置会在所选 DSH home 下的 `clarification.jsonl` 保存决策请求和回答。
+
+```bash
+node apps/cli/lib/bin.js --profile headless --patch packages/experimental/decision-routing/examples/aixdecision-clarification/cordis.patch.yml \
+  '这次只做方案选择。CI 会用 jq 读取报告。请调用 resolve_requirement_option 在 JSON 和 Markdown 中选择，最后用纯文本输出选项名称这个单词。'
+```
 
 <a id="budget-wrap-up"></a>
 ### 预算收尾

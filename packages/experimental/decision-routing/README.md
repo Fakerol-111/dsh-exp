@@ -16,6 +16,7 @@ The plugin asks Alibaba `decision-model-preview` for a native System One decisio
 - [Use this package](#use-this-package)
 - [Execution labels](#execution-labels)
 - [Context construction and replay](#context-construction-and-replay)
+- [Requirements clarification](#requirements-clarification)
 - [Work intent declaration](#work-intent-declaration)
 - [Understand the implementation](#understand-the-implementation)
 - [Further Exploration](#further-exploration)
@@ -203,6 +204,17 @@ The legacy handoff, used when packages are disabled or fail and on explicit tool
 Selection is deterministic and bounded by `handoff.maxChars`: an identical (tool, target, text) result keeps only its newest occurrence, one target contributes at most two reads, at most `maxTools` results are carried, every body over `perToolChars` is shortened at both ends with a marker that states the original and shown sizes, and the header states how many results were omitted. Earlier answers are bounded by `perAnswerChars` and only the two newest are carried. Each entry keeps its tool name and target, so a value is never presented as the parent's own message or as a conclusion the host inferred. The exact text and its statistics are written to `context.md` and `context.json` in the segment artifact, and the settlement reports the delivered size, entry counts, and whether anything was truncated.
 
 A read-only earlier segment therefore contributes its delivered answer to the next segment, and the parent's own reads, searches, and command output are carried as content rather than as a list of file names. Nothing is copied from another provider's replay state, signatures, or native response structures: the handoff is plain text built from the Session's own records.
+
+### Requirements clarification
+
+Enable `clarification.enabled` in apply mode to expose `resolve_requirement_option`. The parent supplies one question, two to four distinct options, and any relevant observations. DSH sends those fields and the accepted user task to the configured Decision endpoint. Jev can select an offered option or ask the user. DSH accepts a unique highest-scored option at or above `clarification.minProbability`, which defaults to `0.85`. Missing evidence, abstention, and request failure return `ask_user` so the parent can use `ask_user_question`. Permissions and plan approval use their normal user-facing controls.
+
+The [Headless clarification overlay](examples/aixdecision-clarification/cordis.patch.yml) runs this tool with DeepSeek and aiXdecision. From a built checkout, set `DEEPSEEK_API_KEY`, `AIXDECISION_API_KEY`, and `AIXDECISION_ENDPOINT`. The overlay records the Decision request and response in `clarification.jsonl` under the selected DSH home.
+
+```bash
+node apps/cli/lib/bin.js --profile headless --patch packages/experimental/decision-routing/examples/aixdecision-clarification/cordis.patch.yml \
+  '这次只做方案选择。CI 会用 jq 读取报告。请调用 resolve_requirement_option 在 JSON 和 Markdown 中选择，最后用纯文本输出选项名称这个单词。'
+```
 
 ### Budget wrap-up
 

@@ -1023,7 +1023,7 @@ export interface Config extends CuaConfig {
 
 - `inject`: `llm`
 - `refs`: `Volatile` (`@deepseek-ai/cosmokit`)
-- `source`: [`packages/experimental/decision-routing/src/index.ts:34`](../packages/experimental/decision-routing/src/index.ts)
+- `source`: [`packages/experimental/decision-routing/src/index.ts:35`](../packages/experimental/decision-routing/src/index.ts)
 
 ```ts config-catalog
 /** Plugin configuration accepted from the Loader; editable switches arrive as live references. */
@@ -1079,6 +1079,13 @@ export interface DecisionRoutingConfig {
   readonly delegation?: DecisionDelegationConfig
   /** Host-triggered execution-label routing; independent of the task-start and loop stages. */
   readonly execution?: DecisionExecutionConfig
+  /** Let the parent ask Jev to resolve one bounded requirements choice. */
+  readonly clarification?: {
+    /** Expose the requirements-choice tool. */
+    readonly enabled?: boolean
+    /** Minimum probability on a valid option for automatic selection. Defaults to 0.85. */
+    readonly minProbability?: number
+  }
 }
 
 /**

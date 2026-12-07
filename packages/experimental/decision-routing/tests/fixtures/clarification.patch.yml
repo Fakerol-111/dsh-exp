@@ -1,0 +1,32 @@
+- id: headless-startup
+  disabled: true
+- id: headless-runner
+  config:
+    task: Generate the report for a CI step that reads it with jq.
+- id: agent-default-model
+  config:
+    provider: decision-routing-test
+    model: baseline-model
+- id: session-title-llm
+  disabled: true
+- insert:
+    - id: decision-routing-mock-llm
+      name: './mock-llm.ts'
+    - id: decision-routing
+      name: '../../src/index.ts'
+      config:
+        enabled: true
+        mode: apply
+        stages:
+          taskStart: false
+        decision:
+          provider: aixdecision
+          protocol: aixdecision
+          model: decision-model-preview
+          endpoint: !!js process.env.DECISION_ROUTING_ENDPOINT
+          apiKeyEnv: DECISION_ROUTING_API_KEY
+          timeoutMs: 2000
+        maxStateBytes: 8192
+        clarification:
+          enabled: true
+          minProbability: 0.85

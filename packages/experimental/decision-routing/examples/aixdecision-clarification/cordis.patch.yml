@@ -1,0 +1,29 @@
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions')
+    compression: none
+- insert:
+    - id: decision-routing
+      name: '../../lib/index.js'
+      config:
+        enabled: true
+        mode: apply
+        stages:
+          taskStart: false
+          agentLoop: false
+        decision:
+          provider: aixdecision
+          protocol: aixdecision
+          model: aiXdecision-261115
+          endpoint: !!js process.env.AIXDECISION_ENDPOINT
+          apiKeyEnv: AIXDECISION_API_KEY
+          timeoutMs: 12000
+          auditPath: !!js dshHomePath('clarification.jsonl')
+        maxStateBytes: 8192
+        clarification:
+          enabled: true
+          minProbability: 0.85
