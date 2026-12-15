@@ -64,7 +64,7 @@ async function setup(options: {
     return new Response(JSON.stringify({ model: body.model, answers: body.questions.map(question => ({ type: 'choice', name: question.name,
       choice: options.rejectAll ? question.choices.at(-1)?.value : question.choices[0]?.value })), usage: { input_tokens: 17 } }))
   })
-  const config: explorer.Config = { enabled: !options.disabled, endpoint: 'https://fixture.invalid/decisions', model: 'fixture-jev',
+  const config: explorer.Config = { handoffMode: 'source', enabled: !options.disabled, endpoint: 'https://fixture.invalid/decisions', model: 'fixture-jev',
     apiKeyEnv: 'JEV_PLUGIN_FIXTURE_KEY', requestTimeoutMs: 1000, timeoutMs: 5000,
     promptsDirectory: fileURLToPath(new URL('../src/prompts/', import.meta.url)), auditDirectory: join(folder, 'audit'),
     concurrency: 2, batchObjects: 2, maxRequestBytes: 65536, maxFileBytes: 100000, maxSourceBytes: 1000000,

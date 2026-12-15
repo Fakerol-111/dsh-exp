@@ -43,6 +43,8 @@ Git 路径枚举使用 NUL 分隔符，仅对配置排除规则允许的路径�
 
 文件和导入关系同样使用 yes/no 问题。源码范围交接使用一次 Choice，选项为 `modify`、`context`、`test` 和 `defer`。前三项保留原始范围并赋予一个主要用途。程序直接执行所选值。概率和用量只用于观察，允许未知。新导入证据可以重新打开此前暂缓的文件。每条已观察导入关系只判断一次，从而约束循环。
 
+`handoffMode: locations` 只交接路径和行号范围，以及简短的覆盖提示。主 Agent 自己选择要读取的范围。每个条目包含仓库相对路径和行号范围。两种交接模式使用相同的 Jev 探索与选择流程。默认 `handoffMode: source` 保留源码片段。
+
 位置索引在 `maxHandoffIndexBytes` 内保留所选路径、范围、用途和词法声明名称。源码原文与该索引、覆盖说明共同受完整的 `maxHandoffBytes` 限制。剩余空间不足以容纳的完整源码块保留在 `omittedFromHandoff` 中。超出索引预算的位置保留在 `omittedFromIndex` 中。`complete` 表示探索前沿已耗尽且没有报告缺口，相关性判断仍可能遗漏必要代码。
 
 <a id="inspect-inputs-and-output"></a>
@@ -52,7 +54,7 @@ Git 路径枚举使用 NUL 分隔符，仅对配置排除规则允许的路径�
 
 每次审计运行包含 `trajectory.jsonl`、按序号排列的 JSON 记录、`result.json` 和 `main-agent-context.md`。请求记录同时保留原生请求体和解码后的状态。响应保留凭据脱敏后的原始文本、计时和服务报告的用量。选择与操作记录连接模型决策和宿主执行。相同事实也会追加为仅日志用途的 Session（会话）插件记录。审计记录排除认证请求头。主上下文携带源码与位置提示，源码哈希和运行身份保留在审计记录中。
 
-`locations` 记录全部所选范围，`selected` 记录完整原文能放入主上下文的范围。加载计数描述宿主保留的源码观察。发送计数包括预览和词法声明行，完整源码计数单独区分完整片段。响应或请求失败时，已发送材料尚未确认被模型处理。实际交付必须核对后续模型请求。[对照工具](examples/deepswe-compare/run.py) 分别记录该请求、流式 token 计时、任务结果和官方评分。
+`locations` 记录全部所选范围，`selected` 记录完整原文能放入主上下文的范围，位置模式下为空。位置模式的 `omittedFromHandoff` 记录零个源码块，`omittedFromIndex` 记录索引遗漏。加载计数描述宿主保留的源码观察。发送计数包括预览和词法声明行，完整源码计数单独区分完整片段。响应或请求失败时，已发送材料尚未确认被模型处理。实际交付必须核对后续模型请求。对照实验采用总运行时间限制。代理在转发 Flash 请求时移除输出预算字段，包括压缩请求，并保存收到与实际转发的请求供核验。[对照工具](examples/deepswe-compare/run.py) 分别记录该请求、流式 token 计时、任务结果和官方评分。
 
 <a id="dev-note"></a>
 ## 开发备注
@@ -85,7 +87,7 @@ Jev 接收当前结构化状态和可编辑 Choice 问题。每个问题看到�
 
 #### 模型看到什么
 
-首次接纳的请求接收所选位置提示，以及带行号和主要用途标记的原始源码。其固定开头如下，覆盖说明包含原文 `These excerpts may not cover every required change.`。
+`handoffMode: source` 下，首次接纳的请求接收所选位置提示，以及带行号和主要用途标记的原始源码。`handoffMode: locations` 下，只接收 `path:startLine-endLine` 条目与覆盖提示。源码模式的固定开头如下，其覆盖说明包含原文 `These excerpts may not cover every required change.`。
 
 ##### 证据消息开头
 

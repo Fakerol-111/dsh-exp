@@ -10,7 +10,7 @@ import type { Config } from '../src/config.ts'
 import { loadPrompts, renderQuestion } from '../src/prompts.ts'
 
 const directory = fileURLToPath(new URL('../src/prompts/', import.meta.url))
-const config = { enabled: true, endpoint: 'https://example.invalid/decision', model: 'fixture-jev',
+const config = { handoffMode: 'source', enabled: true, endpoint: 'https://example.invalid/decision', model: 'fixture-jev',
   apiKeyEnv: 'JEV_FIXTURE_KEY', requestTimeoutMs: 1000, timeoutMs: 5000, promptsDirectory: directory,
   auditDirectory: fileURLToPath(new URL('../audit/', import.meta.url)), concurrency: 2, batchObjects: 2,
   maxRequestBytes: 64000, maxFileBytes: 100000, maxSourceBytes: 1000000, maxChunkBytes: 12000,

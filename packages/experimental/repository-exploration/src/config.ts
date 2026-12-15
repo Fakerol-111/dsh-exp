@@ -25,6 +25,7 @@ export interface Config extends ExplorationLimits {
 /** Loader validation keeps deployment-varying values explicit. */
 export const Config: z<Config> = z.object({
   enabled: z.boolean().default(false),
+  handoffMode: z.union(['source', 'locations']).default('source'),
   endpoint: z.string().required(), model: z.string().required(), apiKeyEnv: z.string().required(),
   requestTimeoutMs: z.number().step(1).min(1).required(), timeoutMs: z.number().step(1).min(1).required(),
   promptsDirectory: z.string().required(), auditDirectory: z.string().required(),

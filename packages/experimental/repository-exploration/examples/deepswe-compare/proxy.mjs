@@ -43,6 +43,17 @@ const server = createServer(async (request, response) => {
     }
     const bytes = Buffer.concat(chunks)
     const body = JSON.parse(bytes.toString())
+    if (kind === 'main') {
+      record.receivedRequestFile = `${id}.received.request.json`
+      writeFileSync(join(directory, record.receivedRequestFile), JSON.stringify(body, null, 2) + '\n', { mode: 0o600 })
+      record.removedOutputCaps = {}
+      for (const field of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
+        if (Object.hasOwn(body, field)) record.removedOutputCaps[field] = body[field]
+        delete body[field]
+      }
+    }
+    const forwarded = Buffer.from(JSON.stringify(body))
+    record.forwardedRequestBytes = forwarded.length
     if (kind === 'main' && body.model !== 'deepseek-v4-flash') throw new Error('Only DeepSeek Flash is authorized in this experiment')
     if (kind === 'jev' && body.model !== 'aiXdecision-261115') throw new Error('Unexpected Jev model')
     record.requestedModel = body.model
@@ -50,7 +61,7 @@ const server = createServer(async (request, response) => {
     writeFileSync(join(directory, record.rawFile), '', { mode: 0o600 })
     const upstream = await fetch(kind === 'main' ? casdaoBaseUrl.replace(/\/$/, '') + '/chat/completions' : jevEndpoint,
       { method: 'POST', headers: { authorization: `Bearer ${kind === 'main' ? casdaoKey : jevKey}`, 'content-type': 'application/json' },
-        body: bytes, signal: controller.signal })
+        body: forwarded, signal: controller.signal })
     record.headersMs = performance.now() - started
     record.httpStatus = upstream.status
     response.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-cache' })

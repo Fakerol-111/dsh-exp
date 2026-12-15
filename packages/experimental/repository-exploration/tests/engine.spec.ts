@@ -7,7 +7,7 @@ import { loadPrompts } from '../src/prompts.ts'
 import type { Decide, RepositoryEntry, ExplorationIO, ExplorationLimits, Question, Trace } from '../src/types.ts'
 
 const prompts = await loadPrompts(fileURLToPath(new URL('../src/prompts/', import.meta.url)))
-const limits: ExplorationLimits = { model: 'aiXdecision-test', concurrency: 3, batchObjects: 3, maxRequestBytes: 65536,
+const limits: ExplorationLimits = { handoffMode: 'source', model: 'aiXdecision-test', concurrency: 3, batchObjects: 3, maxRequestBytes: 65536,
   maxFileBytes: 100000, maxSourceBytes: 1000000, maxChunkBytes: 1000, maxHandoffBytes: 30000, maxHandoffIndexBytes: 4000,
   maxInventoryEntries: 10000, previewLines: 2, treeDepth: 2, maxRounds: 8,
   excludedDirectoryNames: ['.git'], protectedFilePatterns: ['(^|/)\\.env($|\\.)'] }
@@ -125,6 +125,40 @@ describe('source exploration', () => {
     const exact = await run(sources, undefined, { maxChunkBytes: 150, maxHandoffBytes: Buffer.byteLength(full.context) })
     expect(exact.context).toBe(full.context)
     expect(exact.omittedFromHandoff).toEqual([])
+  })
+
+  it('hands off locations without source while preserving the same native decisions', async () => {
+    const sources = { 'one.py': 'def example():\n    return 123456789\n'.repeat(20) }
+    const sourceStates: unknown[] = []
+    const locationStates: unknown[] = []
+    const good = decisions(() => true)
+    const observe = (states: unknown[]): Decide => (state, questions, signal, stage) => {
+      states.push({ state, questions })
+      return good(state, questions, signal, stage)
+    }
+    const source = await run(sources, observe(sourceStates), { maxChunkBytes: 150 })
+    const locations = await run(sources, observe(locationStates), { maxChunkBytes: 150, handoffMode: 'locations' })
+    expect(locationStates).toEqual(sourceStates)
+    expect(locations.locations).toEqual(source.locations)
+    expect(locations.context).toContain('- one.py:1-')
+    expect(locations.context).not.toMatch(/123456789|def example|\(modify\)|example,|source blocks/)
+    expect(locations.handoffMode).toBe('locations')
+    expect(locations.status).toBe('complete')
+    expect(locations.selected).toEqual([])
+    expect(locations.omittedFromHandoff).toEqual([])
+    expect(locations.stats.selectedLines).toBe(0)
+    expect(locations.stats.indexedRanges).toBe(locations.locations.length)
+    const exact = await run(sources, undefined, { maxChunkBytes: 150, handoffMode: 'locations', maxHandoffBytes: Buffer.byteLength(locations.context) })
+    expect(exact.context).toBe(locations.context)
+    const limited = await run(sources, undefined, { maxChunkBytes: 150, handoffMode: 'locations', maxHandoffIndexBytes: 80 })
+    expect(limited.status).toBe('partial')
+    expect(limited.omittedFromIndex.length).toBeGreaterThan(0)
+    expect(limited.context).toContain('selected locations do not fit the location index')
+    expect(Buffer.byteLength(limited.context)).toBeLessThanOrEqual(limits.maxHandoffBytes)
+    const tiny = await run(sources, undefined, { handoffMode: 'locations', maxHandoffBytes: 1 })
+    expect(tiny.context).toBe('')
+    expect(tiny.omittedFromHandoff).toEqual([])
+    expect(tiny.omittedFromIndex.length).toBeGreaterThan(0)
   })
 
   it('reports an oversized shared state without sending an invalid request', async () => {

@@ -24,6 +24,7 @@
         maxFileBytes: 100000
         maxSourceBytes: 1000000
         maxChunkBytes: 12000
+        handoffMode: !!js process.env.REPOSITORY_EXPLORATION_HANDOFF_MODE || 'source'
         maxHandoffBytes: 30000
         maxHandoffIndexBytes: 4000
         maxInventoryEntries: 10000

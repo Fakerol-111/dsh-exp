@@ -7,6 +7,8 @@ export type ExplorationRunId = Branded<'RepositoryExplorationRunId'>
 
 /** Explicit deployment limits; batches page the inventory without deleting deferred objects. */
 export interface ExplorationLimits {
+  /** Main-agent delivery format. Both modes retain the same native exploration. */
+  handoffMode: 'source' | 'locations'
   /** Native model identifier included when measuring the complete request envelope. */
   model: string
   /** Maximum parallel native requests and source-cache loads within one stage. */
@@ -99,6 +101,7 @@ export interface SourceLocation {
 
 /** Final handoff and analysis counters, including unfulfilled selections. */
 export interface ExplorationResult {
+  handoffMode: ExplorationLimits['handoffMode']
   status: 'complete' | 'partial'
   stopReason: string
   context: string

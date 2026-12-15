@@ -43,6 +43,8 @@ The host mechanically inventories repository paths and presents a directory tree
 
 File and import-edge questions also use yes/no. Source-range handoff uses one Choice with `modify`, `context`, `test`, and `defer`. The first three retain the original range with one primary role. Question values are executed directly. Probability and usage metadata remain observational and may be unknown. New import evidence can reopen a previously deferred file. Each observed import edge is considered once, which bounds cycles.
 
+`handoffMode: locations` delivers only paths and line ranges, with a short coverage notice. The main agent chooses which ranges to read. Each entry contains its repository path and line range. Jev exploration and selection are identical in both delivery modes. The default `handoffMode: source` retains source excerpts.
+
 The location index preserves selected paths, ranges, roles, and lexical declaration names within `maxHandoffIndexBytes`. Original source excerpts share the complete `maxHandoffBytes` envelope with this index and coverage notes. Whole source blocks that exceed the remaining space stay in `omittedFromHandoff`. Locations beyond the index budget stay in `omittedFromIndex`. `complete` describes the exhausted exploration frontier without reported gaps. Relevance judgments can still miss required code.
 
 <a id="inspect-inputs-and-output"></a>
@@ -52,7 +54,7 @@ Edit the four [prompt files](src/prompts) before starting the process. Their act
 
 Each audit run contains `trajectory.jsonl`, numbered JSON records, `result.json`, and `main-agent-context.md`. Request records contain the exact native body and decoded state. Responses retain raw credential-redacted text, timing, and reported usage. Selection and operation records connect choices to host execution. The same facts are appended as log-only Session plugin records. Authorization headers are excluded from audit records. The main context carries source and location hints. Source hashes and run identities stay in audit records.
 
-`locations` records all selected ranges. `selected` records ranges whose complete original source fits the main context. Loaded-source counters describe retained host observations. Sent-source counters include previews and lexical declaration lines. Full-source counters distinguish complete passages. A response or request failure leaves sent material unconfirmed. Actual delivery requires checking the subsequent model request. The [comparison harness](examples/deepswe-compare/run.py) captures that request, streaming token timing, task outcomes, and official grading separately.
+`locations` records all selected ranges. `selected` records ranges whose complete original source fits the main context and is empty in locations mode. In locations mode, `omittedFromHandoff` counts zero source blocks and `omittedFromIndex` tracks index omissions. Loaded-source counters describe retained host observations. Sent-source counters include previews and lexical declaration lines. Full-source counters distinguish complete passages. A response or request failure leaves sent material unconfirmed. Actual delivery requires checking the subsequent model request. The comparison uses a wall-clock deadline. Its proxy omits output-budget fields from every forwarded Flash request, including compaction, and stores the received and forwarded bodies for verification. The [comparison harness](examples/deepswe-compare/run.py) captures that request, streaming token timing, task outcomes, and official grading separately.
 
 <a id="dev-note"></a>
 ## Dev Note
@@ -85,7 +87,7 @@ Requests are independent. The package supplies complete required state and makes
 
 #### What the model sees
 
-The first admitted request receives selected location hints and line-numbered original source with primary-role tags. Its stable opening is shown below. Coverage notes include the literal `These excerpts may not cover every required change.`
+With `handoffMode: source`, the first admitted request receives selected location hints and line-numbered original source with primary-role tags. With `handoffMode: locations`, it receives only `path:startLine-endLine` entries and coverage notes. The source-mode opening is shown below. Source-mode coverage notes include the literal `These excerpts may not cover every required change.`
 
 ##### Evidence message opening
 

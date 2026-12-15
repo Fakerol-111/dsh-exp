@@ -13,6 +13,8 @@ import re
 import statistics
 import xml.etree.ElementTree as ElementTree
 
+from read_overlap import audit_reads
+
 
 def load(path):
     return json.loads(path.read_text())
@@ -160,6 +162,12 @@ def is_edit(name, arguments):
     return name.lower() == 'bash' and bool(re.search(r'write_text\(|write_bytes\(|sed\s+-i|perl\s+-i|cat\s*>|open\([^\n]*[\'\"]w', arguments.get('command', '')))
 
 
+def completed_normally(result, finals):
+    """Recognize the CLI completion marker after checking the deadline and launcher exit."""
+    return (not result['timedOut'] and result['launcherExitCode'] == 0 and bool(finals)
+        and (finals[-1].get('reason') or {}).get('kind') == 'completed')
+
+
 def case(root, item):
     folder = root / item['id']
     run = folder / 'run'
@@ -181,8 +189,15 @@ def case(root, item):
     first_successful_main = None
     observed_models = set()
     missing_settlements = []
+    forwarded_main_requests = []
     for directory in sorted((root / 'proxy').glob('*/' + item['id'])):
         for request_path in directory.glob('*.request.json'):
+            if not re.fullmatch(r'\d+\.request\.json', request_path.name):
+                continue
+            sent = load(request_path)
+            if sent.get('model') == 'deepseek-v4-flash':
+                forwarded_main_requests.append({'file': str(request_path.relative_to(root)),
+                    'fields': {field: sent[field] for field in ('max_tokens', 'max_completion_tokens', 'max_output_tokens') if field in sent}})
             if not request_path.with_name(request_path.name.replace('.request.json', '.metrics.json')).exists():
                 missing_settlements.append(str(request_path.relative_to(root)))
         for metrics_path in sorted(directory.glob('*.metrics.json')):
@@ -190,7 +205,7 @@ def case(root, item):
             proxy_records.append(record)
             body = load(directory / record['requestFile'])
             if record['kind'] == 'main':
-                record['phase'] = 'compaction' if body.get('max_tokens') == 4096 else 'agent'
+                record['forwardedOutputCaps'] = {field: body[field] for field in ('max_tokens', 'max_completion_tokens', 'max_output_tokens') if field in body}
                 if first_main is None or record['startedAtEpochMs'] < first_main[0]['startedAtEpochMs']:
                     first_main = (record, body, directory)
                 if record['httpStatus'] == 200 and record.get('firstTokenMs') is not None:
@@ -211,6 +226,7 @@ def case(root, item):
                     'objects': [obj.get('path') for obj in state.get(key, [])], 'questions': len(body['questions']),
                     'requestBytes': record['requestBytes'], 'inputTokens': (record.get('usage') or {}).get('input_tokens'),
                     'elapsedMs': record['elapsedMs'], 'httpStatus': record['httpStatus'], 'validChoiceResponse': valid,
+                    'choices': [{'name': answer.get('name'), 'choice': answer.get('choice')} for answer in load(directory / record['rawFile']).get('answers', [])] if valid else [],
                     'error': record['error'], 'stateBytesByField': {key: len(json.dumps(value, ensure_ascii=False).encode()) for key, value in state.items()},
                     'rawRequest': os.path.relpath(directory / record['requestFile'], run),
                     'rawResponse': os.path.relpath(directory / record['rawFile'], run)})
@@ -218,6 +234,28 @@ def case(root, item):
                 'firstReasoningMs', 'elapsedMs', 'requestBytes', 'responseBytes', 'done', 'error')}, 'usage': record.get('usage')})
     session = session_records(run)
     event_counts = Counter(record['type'] for record in session)
+    compaction_intervals = []
+    compaction_start = None
+    for event in session:
+        if event['type'] == 'compaction/start':
+            compaction_start = event['time']
+        elif event['type'] == 'compaction/end' and compaction_start is not None:
+            compaction_intervals.append((compaction_start, event['time']))
+            compaction_start = None
+    if compaction_start is not None:
+        compaction_intervals.append((compaction_start, result['startedAtEpochMs'] + result['elapsedSeconds'] * 1000))
+    for record, request_row in zip(proxy_records, request_rows):
+        if record['kind'] == 'main':
+            record['phase'] = 'compaction' if any(start <= record['startedAtEpochMs'] <= end for start, end in compaction_intervals) else 'agent'
+            request_row['phase'] = record['phase']
+    output_budget_proof = {'requests': len(forwarded_main_requests),
+        'allForwardedOutputCapsAbsent': all(not request['fields'] for request in forwarded_main_requests),
+        'forwardedRequests': forwarded_main_requests,
+        'removedIncomingCaps': [{'id': record['id'], 'phase': record['phase'], 'fields': record['removedOutputCaps']}
+            for record in proxy_records if record['kind'] == 'main' and record.get('removedOutputCaps')]}
+    if load(root / 'manifest.json').get('outputCapPolicy') and not output_budget_proof['allForwardedOutputCapsAbsent']:
+        raise RuntimeError('Time-only experiment forwarded an output token cap')
+    write_json(run / 'output-budget-proof.json', output_budget_proof)
     tools = []
     for record in session:
         if record['type'] != 'tool/call':
@@ -262,7 +300,8 @@ def case(root, item):
     failures = [record['data'].get('error') for record in session if record['type'] == 'compaction/end' and record['data'].get('error')]
     data = {**result, 'mainUsage': main_usage, 'jevUsage': jev_usage, 'agentUsage': agent_usage,
         'compactionUsage': compaction_usage,
-        'phaseClassification': 'The locked overlay uses max_tokens=4096 for compaction and 16384 for the execution agent.',
+        'phaseClassification': 'Requests are classified by their start time within Session compaction start/end intervals.',
+        'outputBudgetProof': output_budget_proof,
         'requestLatency': latency_summary(proxy_records), 'officialFailedTests': failed_tests(run),
         'actualResponseModels': sorted(observed_models), 'endToEndFirstTokenMs': end_to_end,
         'firstRequestTokenMs': first_main[0]['firstTokenMs'] if first_main else None,
@@ -274,9 +313,14 @@ def case(root, item):
         'compactionErrors': failures, 'assistantAttempts': event_counts['assistant/attempt'],
         'firstEditStepHeuristic': next((tool['step'] for tool in tools if tool['editHeuristic']), None),
         'actorFinishReason': (finals[-1].get('reason') or {}).get('kind') if finals else None,
+        'naturalCompletion': completed_normally(result, finals),
         'missingGatewaySettlements': missing_settlements,
-        'observedUsageComplete': main_usage['usageComplete'] and jev_usage['usageComplete'] and not missing_settlements,
+        'observedUsageComplete': main_usage['usageComplete'] and jev_usage['usageComplete'] and not missing_settlements
+            and not any((event.get('reason') or {}).get('error', {}).get('code') == 'TRANSPORT' for event in finals),
         'apiRequests': request_rows, 'nativeRequests': native_rows}
+    read_audit = audit_reads(session, exploration, context, folder / 'workspace', load(root / 'manifest.json')['tasks'][item['task']]['baseCommit'])
+    data['readAudit'] = read_audit
+    write_json(run / 'read-overlap.json', read_audit)
     write_json(run / 'analysis.json', data)
     return data, journal, context
 
@@ -295,9 +339,9 @@ def write_case_view(root, data, journal, context):
         ('所有已发请求的 usage 均已观测', data['observedUsageComplete'])]:
         lines.append(f'| {label} | {value} |')
     lines += ['', '缺失 usage 的请求保留为未知，累计值是已观测下限。Jev 为非流式服务，不把响应头时延当作首 token。', '', '## Jev 请求', '',
-        '| 请求 | 阶段 | 对象 | 输入 token | 耗时毫秒 | 返回有效 Choice |', '| --- | --- | --- | --- | --- | --- |']
+        '| 请求 | 阶段 | 对象 | 输入 token | 耗时毫秒 | 实际 Choice |', '| --- | --- | --- | --- | --- | --- |']
     for request in data['nativeRequests']:
-        lines.append(f"| {request['requestId']} | {request['stage']} | {', '.join(request['objects'])} | {request['inputTokens']} | {request['elapsedMs']:.2f} | {request['validChoiceResponse']} |")
+        lines.append(f"| {request['requestId']} | {request['stage']} | {', '.join(request['objects'])} | {request['inputTokens']} | {request['elapsedMs']:.2f} | {', '.join(str(answer['choice']) for answer in request['choices']) or '无有效回答'} |")
     lines += ['', '## 主 agent 工具轨迹', '', '| 步骤 | 工具 | 实际参数节选 |', '| --- | --- | --- |']
     for tool in data['toolCalls']:
         arguments = json.dumps(tool['arguments'], ensure_ascii=False).replace('|', '\\|').replace('\n', ' ')[:600]
@@ -318,18 +362,18 @@ def summarize(root, results, partial):
     manifest = load(root / 'manifest.json')
     repetitions = manifest['repeats']
     task_count = len(manifest['tasks'])
-    fields = ['id', 'task', 'arm', 'repetition', 'passed', 'f2pPassed', 'f2pTotal', 'p2pPassed', 'p2pTotal', 'timedOut', 'actorFinishReason',
+    fields = ['id', 'task', 'arm', 'repetition', 'passed', 'f2pPassed', 'f2pTotal', 'p2pPassed', 'p2pTotal', 'timedOut', 'actorFinishReason', 'naturalCompletion',
         'elapsedSeconds', 'containerExecutionSeconds', 'launcherOverheadSeconds', 'deadlineOverrunSeconds',
         'endToEndFirstTokenMs', 'firstRequestTokenMs', 'mainRequests', 'uncachedInputTokens', 'cacheReadTokens', 'outputTokens',
         'reasoningTokens', 'jevRequests', 'jevInputTokens', 'confirmedFullSourceLines', 'sourceBodyFiles', 'sourceBodyLines', 'locationRanges',
-        'mainContextBytes', 'delivered', 'compactionRequests', 'compactionErrors', 'firstEditStepHeuristic', 'observedUsageComplete']
+        'mainContextBytes', 'delivered', 'allForwardedOutputCapsAbsent', 'verifiedReadLines', 'sourceOverlapLines', 'mainRepeatedLines', 'compactionRequests', 'compactionErrors', 'firstEditStepHeuristic', 'observedUsageComplete']
     with (root / 'comparison.csv').open('w', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for data in results:
             reward = data['officialGrade'].get('reward', {})
             stats = (data['exploration'] or {}).get('stats', {})
-            writer.writerow({**{key: data[key] for key in ('id', 'task', 'arm', 'repetition', 'timedOut', 'actorFinishReason', 'elapsedSeconds',
+            writer.writerow({**{key: data[key] for key in ('id', 'task', 'arm', 'repetition', 'timedOut', 'actorFinishReason', 'naturalCompletion', 'elapsedSeconds',
                 'containerExecutionSeconds', 'launcherOverheadSeconds', 'deadlineOverrunSeconds',
                 'endToEndFirstTokenMs', 'firstRequestTokenMs', 'confirmedFullSourceLines', 'compactionRequests', 'firstEditStepHeuristic', 'observedUsageComplete')},
                 'passed': data['officialGrade'].get('passed'), 'f2pPassed': reward.get('f2p_passed'), 'f2pTotal': reward.get('f2p_total'),
@@ -339,16 +383,20 @@ def summarize(root, results, partial):
                 'jevRequests': data['jevUsage']['requests'], 'jevInputTokens': data['jevUsage']['promptTokens'],
                 'sourceBodyFiles': stats.get('selectedFiles', 0), 'sourceBodyLines': stats.get('selectedLines', 0),
                 'locationRanges': stats.get('locatedRanges', 0), 'mainContextBytes': stats.get('handoffBytes', 0),
-                'delivered': data['deliveryProof']['delivered'], 'compactionErrors': len(data['compactionErrors'])})
+                'allForwardedOutputCapsAbsent': data['outputBudgetProof']['allForwardedOutputCapsAbsent'],
+                'verifiedReadLines': data['readAudit']['verifiedReadLines'], 'sourceOverlapLines': data['readAudit']['sourceOverlapLines'],
+                'mainRepeatedLines': data['readAudit']['mainRepeatedLines'], 'delivered': data['deliveryProof']['delivered'], 'compactionErrors': len(data['compactionErrors'])})
     report = ['# Jev 代码探索与 Flash 对照', '', '状态为进行中。' if partial else '全部预定运行和官方评分已完成。', '',
         f'执行与压缩摘要均使用 Casdao `deepseek-v4-flash`，决策模型为 `aiXdecision-261115`。主 agent 从同一原始需求启动，Jev 组先执行独立探索。每题每组 {repetitions} 次，总时限均包含探索阶段。', '',
-        '## 逐次结果', '', '| 题目 | 组别 | 重复 | 新增通过 | 回归通过 | 完整解决 | 容器秒 | 编排秒 | 超时 |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+        '## 逐次结果', '', '| 题目 | 组别 | 重复 | 新增通过 | 回归通过 | 补丁通过 | 自然结束 | 容器秒 | 编排秒 | 超时 |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+    if manifest.get('outputCapPolicy'):
+        report.insert(4, '运行总时限为 ' + str(manifest['timeoutSecondsPerArmIncludingExploration']) + ' 秒。实际转发的执行与压缩请求省略输出 token 预算字段，每次运行的 output-budget-proof.json 逐项列出原始请求文件。')
     for data in results:
         reward = data['officialGrade'].get('reward', {})
-        report.append(f"| {data['task']} | {data['arm']} | {data['repetition']} | {reward.get('f2p_passed')}/{reward.get('f2p_total')} | {reward.get('p2p_passed')}/{reward.get('p2p_total')} | {data['officialGrade'].get('passed')} | {data['containerExecutionSeconds']:.1f} | {data['elapsedSeconds']:.1f} | {data['timedOut']} |")
+        report.append(f"| {data['task']} | {data['arm']} | {data['repetition']} | {reward.get('f2p_passed')}/{reward.get('f2p_total')} | {reward.get('p2p_passed')}/{reward.get('p2p_total')} | {data['officialGrade'].get('passed')} | {data['naturalCompletion']} | {data['containerExecutionSeconds']:.1f} | {data['elapsedSeconds']:.1f} | {data['timedOut']} |")
     report += ['', '## 已观测用量', '', '包含执行、压缩摘要和失败请求。reasoning 已包含在输出中。缓存输入、非缓存输入和 Jev 输入具有不同成本含义。未核实账户单价，因此不换算货币费用。缺失 usage 时累计值是已观测下限。', '',
         '| 组别 | 已评分运行 | 完整解决 | Flash 请求 | 非缓存输入 | 缓存读取 | 输出 | Jev 请求 | Jev 输入 |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
-    for arm in ('baseline', 'jev'):
+    for arm in dict.fromkeys(item['arm'] for item in manifest['order']):
         selected = [data for data in results if data['arm'] == arm]
         sums = {key: sum(data['mainUsage'][key] for data in selected) for key in ('requests', 'uncachedInputTokens', 'cacheReadTokens', 'outputTokens')}
         report.append(f"| {arm} | {len(selected)} | {sum(data['officialGrade'].get('passed') is True for data in selected)} | {sums['requests']} | {sums['uncachedInputTokens']:,} | {sums['cacheReadTokens']:,} | {sums['outputTokens']:,} | {sum(data['jevUsage']['requests'] for data in selected)} | {sum(data['jevUsage']['promptTokens'] for data in selected):,} |")
@@ -358,12 +406,17 @@ def summarize(root, results, partial):
         stats = (data['exploration'] or {}).get('stats', {})
         value = data['endToEndFirstTokenMs']
         report.append(f"| {data['id']} | {data['confirmedFullSourceLines']} | {stats.get('selectedLines', 0)} | {stats.get('indexedRanges', 0)} | {data['deliveryProof']['delivered']} | {value:.1f} |" if value is not None else f"| {data['id']} | {data['confirmedFullSourceLines']} | {stats.get('selectedLines', 0)} | {stats.get('indexedRanges', 0)} | {data['deliveryProof']['delivered']} | 未观测 |")
+    report += ['', '## 主 Agent 的源码展开', '', '仅统计首次可能写入之前、可静态识别且原文确实出现在工具返回中的读取。未解析命令保留在各次 read-overlap.json，以下数值是可验证子集。', '',
+        '| 运行 | 确认读取行次 | 与已交接源码重叠 | 展开其他源码 | 主 Agent 自身重复读取 | 展开位置提示的独立行 |', '| --- | --- | --- | --- | --- | --- |']
+    for data in results:
+        audit = data['readAudit']
+        report.append(f"| {data['id']} | {audit['verifiedReadLines']} | {audit['sourceOverlapLines']} | {audit['outsideHandoffReadLines']} | {audit['mainRepeatedLines']} | {audit['uniqueHintLinesExpanded']} |")
     report += ['', '## 阅读入口', '', '[机器对照表](comparison.csv) · [完整汇总](analysis.json) · [锁定配置](manifest.json) · [文件与网络隔离验收](isolation-preflight.json)', '']
     for data in results:
         report.append(f"- `{data['id']}` 的[可读轨迹]({data['id']}/run/trajectory.zh.md)、[交互回放]({data['id']}/run/trace-view.html)和[官方评分]({data['id']}/run/official)。")
     report += ['', '## 解释限制', '',
         f'这是 {task_count} 个任务、每组 {repetitions} 次的小样本。相邻重复的结果可能反向变化，不能据此证明稳定收益或非劣性。达到总时限的运行具有时间删失。当前策略没有进行 SFT、GRPO 或其他 RL 训练。', '',
-        '容器执行时间来自 Docker 的开始与结束时间，编排时间还包含容器启动、停止和状态检查等待。预定时限是 1200 秒，停止宽限和调度可能产生超出，原始值逐项保留。开发机为共享的 8 GiB 内存宿主环境，端到端时间包含容器启动与宿主调度噪声。', '',
+        '容器执行时间来自 Docker 的开始与结束时间，编排时间还包含容器启动、停止和状态检查等待。预定时限来自 manifest.json 的 timeoutSecondsPerArmIncludingExploration 字段，停止宽限和调度可能产生超出，原始值逐项保留。开发机为共享的 8 GiB 内存宿主环境，端到端时间包含容器启动与宿主调度噪声。', '',
         '源码确认行数来自返回有效 Choice 的实际请求。词法声明和预览与完整源码分开计量。位置索引可能覆盖未提供完整原文的范围。主 agent 后续仍可能重新阅读，具体工具轨迹全部保留。', '',
         '开发期的启动失败、权限适配和大批次超时保存在相邻诊断目录，未混入这份锁定配置的对照。其用量需要单独计入开发成本。', '']
     (root / ('report.in-progress.zh.md' if partial else 'report.zh.md')).write_text('\n'.join(report))

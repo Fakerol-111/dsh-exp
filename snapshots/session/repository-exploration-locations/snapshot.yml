@@ -1,0 +1,10 @@
+version: 1
+scenario: repository-exploration-locations
+profile: headless
+composition: default
+recording: authored
+header:
+  class: repository-exploration-locations
+  pin: true
+  systemPromptSource: text-turn
+platform: posix

@@ -3584,6 +3584,8 @@ export interface Config extends ExplorationLimits {
 
 /** Explicit deployment limits; batches page the inventory without deleting deferred objects. */
 export interface ExplorationLimits {
+  /** Main-agent delivery format. Both modes retain the same native exploration. */
+  handoffMode: 'source' | 'locations'
   /** Native model identifier included when measuring the complete request envelope. */
   model: string
   /** Maximum parallel native requests and source-cache loads within one stage. */
