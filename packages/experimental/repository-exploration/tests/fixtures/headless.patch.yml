@@ -1,0 +1,34 @@
+- id: agent-default-model
+  config:
+    provider: repository-exploration-test
+    model: main-test
+- id: session-title-llm
+  disabled: true
+- insert:
+    - id: repository-exploration-fixture-model
+      name: './model.ts'
+    - id: repository-exploration
+      name: '../../src/index.ts'
+      config:
+        enabled: !!js process.env.REPOSITORY_EXPLORATION_ENABLED === '1'
+        endpoint: !!js process.env.REPOSITORY_EXPLORATION_ENDPOINT
+        model: aiXdecision-test
+        apiKeyEnv: REPOSITORY_EXPLORATION_KEY
+        requestTimeoutMs: 2000
+        timeoutMs: 10000
+        promptsDirectory: !!js process.env.REPOSITORY_EXPLORATION_PROMPTS
+        auditDirectory: !!js process.env.REPOSITORY_EXPLORATION_AUDIT
+        concurrency: 2
+        batchObjects: 4
+        maxRequestBytes: 65536
+        maxFileBytes: 100000
+        maxSourceBytes: 1000000
+        maxChunkBytes: 12000
+        maxHandoffBytes: 30000
+        maxHandoffIndexBytes: 4000
+        maxInventoryEntries: 10000
+        previewLines: 40
+        treeDepth: 2
+        maxRounds: 8
+        excludedDirectoryNames: ['.git', '.dsh', '.agents']
+        protectedFilePatterns: ['(^|/)\.env($|\.)']

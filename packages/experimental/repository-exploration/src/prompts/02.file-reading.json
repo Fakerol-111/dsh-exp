@@ -1,0 +1,15 @@
+{
+  "type": "choice",
+  "name": "read_{id}",
+  "instructions": "只判断文件与任务的相关性。files[{index}] 的类型、函数、公开接口或实现逻辑是否与 task.raw 要求的功能有关？根据当前路径、全部声明和原文预览判断。yes 表示相关并继续检查完整原文，no 表示当前没有发现关联并暂缓。",
+  "choices": [
+    {
+      "value": "yes",
+      "description": "将本文件纳入源码范围判断，复用或补齐原文。"
+    },
+    {
+      "value": "no",
+      "description": "本轮暂缓该文件，保留后续再次访问。"
+    }
+  ]
+}

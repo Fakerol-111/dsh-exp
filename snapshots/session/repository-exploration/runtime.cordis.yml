@@ -1,0 +1,3 @@
+- insert:
+    - id: repository-exploration-snapshot
+      name: './native-fixture.mjs'

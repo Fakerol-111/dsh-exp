@@ -1,0 +1,67 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      casdao:
+        displayName: Casdao
+        apiKeyEnv: CASDAO_API_KEY
+        api: openai-completions
+        baseURL: !!js process.env.CASDAO_BASE_URL
+        compat:
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+        retryPolicy:
+          mode: normal
+          maxRetries: 0
+        models:
+          - id: deepseek-v4-flash
+            contextWindow: 131072
+            maxTokens: 16384
+- id: agent-default-model
+  config:
+    provider: casdao
+    model: deepseek-v4-flash
+- id: session-title-llm
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions')
+    compression: none
+- id: compaction-basic
+  config:
+    auto: true
+    thresholdRatio: 0.4
+    headroomTokens: 4096
+    retainRatio: 0.16
+    maxTokens: 4096
+    summarizationProvider: casdao
+    summarizationModel: deepseek-v4-flash
+    compactionRetries: 0
+    maxOverflowRetries: 1
+- insert:
+    - id: repository-exploration
+      name: '../../src/index.ts'
+      config:
+        enabled: !!js process.env.JEV_EXPLORATION_ENABLED === '1'
+        endpoint: !!js process.env.AIXDECISION_ENDPOINT
+        model: aiXdecision-261115
+        apiKeyEnv: AIXDECISION_API_KEY
+        requestTimeoutMs: 90000
+        timeoutMs: 300000
+        promptsDirectory: !!js process.env.JEV_PROMPTS_DIRECTORY
+        auditDirectory: !!js process.env.JEV_AUDIT_DIRECTORY
+        concurrency: 4
+        batchObjects: 1
+        maxRequestBytes: 120000
+        maxFileBytes: 1000000
+        maxSourceBytes: 64000000
+        maxChunkBytes: 12000
+        maxHandoffBytes: 40000
+        maxHandoffIndexBytes: 8000
+        maxInventoryEntries: 100000
+        previewLines: 48
+        treeDepth: 2
+        maxRounds: 12
+        excludedDirectoryNames: ['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.nox', '.artifacts', '.dsh', '.agents', '.eggs', 'dist', 'build']
+        protectedFilePatterns: ['(^|/)\.env($|\.)', '(^|/)id_(rsa|ed25519)$', '\.(pem|key|p12|pfx)$']

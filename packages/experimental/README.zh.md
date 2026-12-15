@@ -38,6 +38,7 @@ kind: "package-group"
 |---|---|---|
 | [`action-cards`](action-cards/README.zh.md) | 回答下方的可选操作卡片：`action-card` 代码块、卡片状态、用户操作与状态通知 | `ctx.actionCards` |
 | [`decision-routing`](decision-routing/README.zh.md) | 可选的任务起点 Decision 路由：阿里云原生思考档位/模型建议，支持 off、shadow 与 apply | `ctx.decisionRouting` |
+| [`repository-exploration`](repository-exploration/README.zh.md) | 新建根 agent 首次生成前，通过原生 Jev Choice 探索目录、文件和源码范围 | — |
 | [`client-ui-action-cards`](client-ui-action-cards/README.zh.md) | 已完成回答下方的卡片框架、种类正文，以及隐藏卡片代码块的层 | — |
 | [`creation-recommendations`](creation-recommendations/README.zh.md) | 针对明确需求创建持续可用、可移除的界面插件 | — |
 | [`client-ui-creation-recommendations`](client-ui-creation-recommendations/README.zh.md) | 个性化页面卡片正文、位置选择和撤销 | — |

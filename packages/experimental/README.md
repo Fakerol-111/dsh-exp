@@ -38,6 +38,7 @@ Promotion requires a named product role, documented public behavior and limitati
 |---|---|---|
 | [`action-cards`](action-cards/README.md) | Optional action cards below answers: `action-card` blocks, card state, user actions and status notices | `ctx.actionCards` |
 | [`decision-routing`](decision-routing/README.md) | Optional pre-task Decision routing: native Alibaba effort/model suggestions with off, shadow, and apply modes | `ctx.decisionRouting` |
+| [`repository-exploration`](repository-exploration/README.md) | Directory, file, and source-range exploration through native Jev choices before a fresh root agent's first generation | — |
 | [`client-ui-action-cards`](client-ui-action-cards/README.md) | Card frame below completed answers, kind bodies and the layer that hides card blocks | — |
 | [`creation-recommendations`](creation-recommendations/README.md) | Explicit-need creation of persistent removable interface plugins | — |
 | [`client-ui-creation-recommendations`](client-ui-creation-recommendations/README.md) | Personalized page card body with location selection and undo | — |

@@ -1,0 +1,64 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/repository-exploration/README.md
+/:
+  en: bbd7000555dfe4a7
+  zh: dab5aaaa858eea93
+/deepseek-ai-dsh-repository-exploration:
+  en: 1173baeb04b8edd1
+  zh: 6f7b9562da3216fb
+/deepseek-ai-dsh-repository-exploration/summary:
+  en: ddc09529a150e296
+  zh: 64192b16f0394efb
+/deepseek-ai-dsh-repository-exploration/table-of-contents:
+  en: c88162d57d6699c9
+  zh: 5c72bffacb7ae74f
+/deepseek-ai-dsh-repository-exploration/use-this-package:
+  en: 7066c13228b7a9ae
+  zh: cc4463a86ee7b2ca
+/deepseek-ai-dsh-repository-exploration/explore-and-hand-off-source:
+  en: 28333315dca076e7
+  zh: 167ef445a3b86b70
+/deepseek-ai-dsh-repository-exploration/inspect-inputs-and-output:
+  en: f0410a61faeb80d2
+  zh: 71abcfa2a7ff24c1
+/deepseek-ai-dsh-repository-exploration/dev-note:
+  en: 52adaea9a91da8f7
+  zh: 43c451ea3d49ddb5
+/deepseek-ai-dsh-repository-exploration/further-exploration:
+  en: 50640a891437422d
+  zh: 2089ff036d06d6cf
+/deepseek-ai-dsh-repository-exploration/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-repository-exploration/model-experience/native-decision-requests:
+  en: 880ebedb4cd03ee2
+  zh: b2eeb448ed774ed1
+/deepseek-ai-dsh-repository-exploration/model-experience/native-decision-requests/what-the-model-sees:
+  en: d77ec33c73a06976
+  zh: 815e32e0ab48a09f
+/deepseek-ai-dsh-repository-exploration/model-experience/native-decision-requests/token-effect:
+  en: d7b4582d10bcd26d
+  zh: c97c79275746edaf
+/deepseek-ai-dsh-repository-exploration/model-experience/native-decision-requests/kv-cache-effect:
+  en: 6c12dc412382dc4d
+  zh: b492a50bf98263c5
+/deepseek-ai-dsh-repository-exploration/model-experience/first-main-agent-source-context:
+  en: 107514ce0ced14be
+  zh: 8a1541addc6fa5b6
+/deepseek-ai-dsh-repository-exploration/model-experience/first-main-agent-source-context/what-the-model-sees:
+  en: 7d7a1a3ee4749831
+  zh: 7f6172b4002c2dea
+/deepseek-ai-dsh-repository-exploration/model-experience/first-main-agent-source-context/what-the-model-sees/evidence-message-opening:
+  en: dc3894979b638998
+  zh: 47e93c344a3b6ee1
+/deepseek-ai-dsh-repository-exploration/model-experience/first-main-agent-source-context/token-effect:
+  en: d7a580ae7fb8928e
+  zh: fb90024250cf88a0
+/deepseek-ai-dsh-repository-exploration/model-experience/first-main-agent-source-context/kv-cache-effect:
+  en: b89c08e17d9a5038
+  zh: 8b357a59876e03fb
+/deepseek-ai-dsh-repository-exploration/known-limitations-and-deferred-work:
+  en: 1f46ea7674dd0ed7
+  zh: d74fec6629c5e1f0

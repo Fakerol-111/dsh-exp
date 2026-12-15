@@ -304,6 +304,7 @@
   "references": [
     { "path": "./packages/experimental/action-cards" },
     { "path": "./packages/experimental/decision-routing" },
+    { "path": "./packages/experimental/repository-exploration" },
     { "path": "./packages/experimental/creation-recommendations" },
     { "path": "./packages/experimental/plugin-recommendations" },
     { "path": "./packages/experimental/personalized-recommendations" },

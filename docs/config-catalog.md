@@ -3553,6 +3553,69 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-repeat-tool-reminder -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-repository-exploration -->
+<a id="deepseek-aidsh-repository-exploration"></a>
+
+## `@deepseek-ai/dsh-repository-exploration`
+
+- `inject`: `fs` · `shell` · `workingDirectory` · `agents` · `sandboxPolicy`
+- `source`: [`packages/experimental/repository-exploration/src/config.ts:8`](../packages/experimental/repository-exploration/src/config.ts)
+
+```ts config-catalog
+/** Native service, editable prompt path, audit path, and bounded exploration resources. */
+export interface Config extends ExplorationLimits {
+  /** Opt in to the first-request source producer. */
+  enabled?: boolean
+  /** Absolute HTTP or HTTPS native decision endpoint. */
+  endpoint: string
+  /** Environment variable containing the native service's bearer credential. */
+  apiKeyEnv: string
+  /** Per-request deadline in milliseconds, including reading the complete response. */
+  requestTimeoutMs: number
+  /** Whole-exploration deadline in milliseconds, retaining already selected evidence. */
+  timeoutMs: number
+  /** Absolute prompt directory in the Harness process's local filesystem. */
+  promptsDirectory: string
+  /** Absolute private audit directory in the Harness process's local filesystem. */
+  auditDirectory: string
+}
+
+/** Explicit deployment limits; batches page the inventory without deleting deferred objects. */
+export interface ExplorationLimits {
+  /** Native model identifier included when measuring the complete request envelope. */
+  model: string
+  /** Maximum parallel native requests and source-cache loads within one stage. */
+  concurrency: number
+  /** Maximum candidate objects sharing one request, with one Choice per object. */
+  batchObjects: number
+  /** Inclusive UTF-8 byte cap on the complete native JSON request. */
+  maxRequestBytes: number
+  /** Inclusive byte cap on one complete source-file read. */
+  maxFileBytes: number
+  /** Byte cap on accepted source observations retained in the per-run cache. */
+  maxSourceBytes: number
+  /** Inclusive UTF-8 byte cap on a whole-line source block. */
+  maxChunkBytes: number
+  /** Inclusive UTF-8 byte cap on the complete main-model context. */
+  maxHandoffBytes: number
+  /** Byte cap on location-index headings and entries inside the handoff envelope. */
+  maxHandoffIndexBytes: number
+  /** Maximum inspected filesystem entries before returning a partial inventory. */
+  maxInventoryEntries: number
+  /** Maximum original lines in each project profile or file preview. */
+  previewLines: number
+  /** Directory depth whose child lists enter the common request context. */
+  treeDepth: number
+  /** Separate upper bounds for directory expansion rounds and file-relation rounds. */
+  maxRounds: number
+  /** Directory basenames excluded wherever they occur in the inventory. */
+  excludedDirectoryNames: string[]
+  /** Case-insensitive regular expressions excluding repository-relative file paths. */
+  protectedFilePatterns: string[]
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-repository-exploration -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-sandbox-local -->
 <a id="deepseek-aidsh-sandbox-local"></a>
 
